@@ -3265,10 +3265,6 @@
     <string name="import_detail_list_separator">、</string>
     <string name="import_rule_configured_unverified">已配置未验证</string>
     <string name="import_rule_not_configured">未配置</string>
-    <string name="import_progress_reading">正在读取导入内容…</string>
-    <string name="import_progress_parsing">正在解析书源内容…</string>
-    <string name="import_progress_checking">正在检查书源是否重复…</string>
-    <string name="import_progress_preview">正在生成导入预览…</string>
     <string name="import_status_incomplete_import">导入规则较少</string>
     <string name="import_status_incomplete_local">本地规则较少</string>
     <string name="import_network_title">网络导入</string>

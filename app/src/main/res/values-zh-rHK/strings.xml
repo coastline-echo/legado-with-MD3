@@ -2894,10 +2894,6 @@
     <string name="import_detail_list_separator">、</string>
     <string name="import_rule_configured_unverified">已配置未驗證</string>
     <string name="import_rule_not_configured">未配置</string>
-    <string name="import_progress_reading">正在讀取導入內容…</string>
-    <string name="import_progress_parsing">正在解析書源內容…</string>
-    <string name="import_progress_checking">正在檢查書源是否重複…</string>
-    <string name="import_progress_preview">正在生成導入預覽…</string>
     <string name="import_status_incomplete_import">導入規則較少</string>
     <string name="import_status_incomplete_local">本地規則較少</string>
     <string name="import_network_title">網絡導入</string>

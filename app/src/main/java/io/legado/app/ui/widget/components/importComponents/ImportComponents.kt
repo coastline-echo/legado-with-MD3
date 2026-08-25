@@ -137,7 +137,7 @@ fun <T> BatchImportDialog(
 ) {
     val loadingState = importState as? BaseImportUiState.Loading
     if (showLoadingState) {
-        // 通用导入保留原有的加载弹窗；书源页面通过 showLoadingState=false 单独改用文字提示。
+        // 通用导入保留原有的加载弹窗；书源页面通过 showLoadingState=false 单独关闭加载弹窗。
         AppAlertDialog(
             data = loadingState,
             onDismissRequest = onDismissRequest,

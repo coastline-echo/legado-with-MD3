@@ -659,7 +659,7 @@ class BookSourceViewModel(
     }
 
     private fun importSources(input: String) {
-        importState.value = BaseImportUiState.Loading(application.getString(io.legado.app.R.string.import_progress_reading))
+        importState.value = BaseImportUiState.Loading()
         launch {
             runCatching {
                 // 大文件读取、JSON 解析、数据库查询和冲突预览都在 IO 线程完成，
@@ -679,10 +679,8 @@ class BookSourceViewModel(
                         .bufferedReader()
                         .use { it.readText() }
                 } else input
-                importState.value = BaseImportUiState.Loading(application.getString(io.legado.app.R.string.import_progress_parsing))
                 val sources = parseImportSources(text, application)
                 val settings = otherSettingsGateway.currentSettings
-                importState.value = BaseImportUiState.Loading(application.getString(io.legado.app.R.string.import_progress_checking))
                 val localSources = repository.getAll()
                 val localByUrl = localSources.associateBy { it.bookSourceUrl }
                 val localIdentities = localSources.mapNotNull { normalizeBookSourceUrl(it.bookSourceUrl) }
@@ -812,7 +810,6 @@ class BookSourceViewModel(
                             originalIndex = entry.originalIndex,
                     )
                 }
-                importState.value = BaseImportUiState.Loading(application.getString(io.legado.app.R.string.import_progress_preview))
                 BaseImportUiState.Success(
                     source = input,
                     items = wrappers.sortedWith(

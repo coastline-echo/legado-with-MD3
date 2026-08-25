@@ -209,7 +209,6 @@ fun BookSourceScreen(
         }
     }
     val cancelLabel = stringResource(R.string.cancel)
-    val importLoadingFallback = stringResource(R.string.loading)
     LaunchedEffect(state.checkProgress) {
         val progress = state.checkProgress ?: return@LaunchedEffect
         val result = snackbarHostState.showSnackbar(
@@ -220,16 +219,6 @@ fun BookSourceScreen(
         )
         if (result == androidx.compose.material3.SnackbarResult.ActionPerformed) {
             onIntent(BookSourceIntent.CancelCheck)
-        }
-    }
-    LaunchedEffect(state.importState) {
-        val loading = state.importState as? BaseImportUiState.Loading
-        snackbarHostState.currentSnackbarData?.dismiss()
-        if (loading != null) {
-            snackbarHostState.showSnackbar(
-                message = loading.message ?: importLoadingFallback,
-                duration = androidx.compose.material3.SnackbarDuration.Indefinite,
-            )
         }
     }
     val importDocument =

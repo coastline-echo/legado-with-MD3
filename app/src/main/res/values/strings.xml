@@ -2511,10 +2511,6 @@
     <string name="import_detail_list_separator">, </string>
     <string name="import_rule_configured_unverified">Configured, not verified</string>
     <string name="import_rule_not_configured">Not configured</string>
-    <string name="import_progress_reading">Reading import content…</string>
-    <string name="import_progress_parsing">Parsing source content…</string>
-    <string name="import_progress_checking">Checking whether sources are duplicated…</string>
-    <string name="import_progress_preview">Generating import preview…</string>
     <string name="details">Details</string>
     <string name="error_details">Error Details</string>
     <string name="reload">Reload</string>
