@@ -334,7 +334,7 @@ fun BookSourceScreen(
         itemTitle = { it.bookSourceName },
         itemSubtitle = { it.bookSourceUrl },
         itemConflictSubtitle = { item ->
-            val conflictDetails = appendBookSourceImportConflictDetails(item)
+            val conflictDetails = appendBookSourceImportRowConflictDetails(item)
             buildString {
                 append(item.data.bookSourceUrl)
                 append(conflictDetails)
@@ -342,49 +342,47 @@ fun BookSourceScreen(
         },
         itemDetailText = { item ->
             val source = item.data
-            val conflictDetails = appendBookSourceImportConflictDetails(item)
             val detailText = StringBuilder()
-            detailText.appendLine(stringResource(R.string.import_detail_name, source.bookSourceName.ifBlank { "-" }))
-            detailText.appendLine(stringResource(R.string.import_detail_address, source.bookSourceUrl))
-            detailText.appendLine(stringResource(R.string.import_detail_score, item.valueScore))
-            detailText.appendLine(stringResource(R.string.import_detail_status,
-                stringResource(
-                    when (item.status) {
-                        ImportStatus.New -> R.string.import_status_new
-                        ImportStatus.Update -> R.string.import_status_update
-                        ImportStatus.Existing -> R.string.import_status_existing
-                        ImportStatus.RawSourceKeyConflict -> R.string.import_status_raw_source_key_conflict
-                        ImportStatus.NormalizedConflict -> R.string.import_status_normalized_conflict
-                        ImportStatus.HostConflict -> R.string.import_status_host_conflict
-                        ImportStatus.InternalDuplicate -> R.string.import_status_internal_duplicate
-                        ImportStatus.InvalidUrl -> R.string.import_status_invalid_url
-                        ImportStatus.InvalidPattern -> R.string.import_status_invalid_pattern
-                        ImportStatus.MissingSourceKey -> R.string.import_status_missing_source_key
-                        ImportStatus.IncompleteImport -> R.string.import_status_incomplete_import
-                        ImportStatus.IncompleteLocal -> R.string.import_status_incomplete_local
-                        ImportStatus.Error -> R.string.import_status_error
-                    }
-                )
-            ))
             val sourceType = when (source.bookSourceType) {
                 1 -> stringResource(R.string.import_source_type_audio)
                 2 -> stringResource(R.string.import_source_type_image)
                 3 -> stringResource(R.string.import_source_type_file)
                 else -> stringResource(R.string.import_source_type_text)
             }
+            detailText.appendLine(stringResource(R.string.import_detail_import_section))
+            detailText.appendLine(stringResource(R.string.import_detail_name, source.bookSourceName.ifBlank { "-" }))
+            detailText.appendLine(stringResource(R.string.import_detail_address, source.bookSourceUrl))
             detailText.appendLine(stringResource(R.string.import_detail_type_group, sourceType, source.bookSourceGroup ?: "-"))
-            val configured = stringResource(R.string.import_rule_configured_unverified)
-            val notConfigured = stringResource(R.string.import_rule_not_configured)
-            val rules = listOf(
-                stringResource(R.string.import_detail_rule_item, stringResource(R.string.source_tab_search), if (source.ruleSearch != null) configured else notConfigured),
-                stringResource(R.string.import_detail_rule_item, stringResource(R.string.source_tab_find), if (source.ruleExplore != null) configured else notConfigured),
-                stringResource(R.string.import_detail_rule_item, stringResource(R.string.source_tab_info), if (source.ruleBookInfo != null) configured else notConfigured),
-                stringResource(R.string.import_detail_rule_item, stringResource(R.string.source_tab_toc), if (source.ruleToc != null) configured else notConfigured),
-                stringResource(R.string.import_detail_rule_item, stringResource(R.string.source_tab_content), if (source.ruleContent != null) configured else notConfigured),
-                stringResource(R.string.import_detail_rule_item, stringResource(R.string.login), if (!source.loginUrl.isNullOrBlank()) configured else notConfigured),
-            ).joinToString(stringResource(R.string.import_detail_list_separator))
-            detailText.appendLine(stringResource(R.string.import_detail_rules, rules))
-            detailText.append(conflictDetails)
+            detailText.appendLine()
+            detailText.appendLine(stringResource(R.string.import_detail_result_section))
+            appendBookSourceImportResultDetails(detailText, item)
+            if (item.status !in setOf(
+                    ImportStatus.InvalidUrl,
+                    ImportStatus.InvalidPattern,
+                    ImportStatus.MissingSourceKey,
+                    ImportStatus.RawSourceKeyConflict,
+                )
+            ) {
+                val ruleStates = listOf(
+                    stringResource(R.string.source_tab_search) to (source.ruleSearch != null),
+                    stringResource(R.string.source_tab_find) to (source.ruleExplore != null),
+                    stringResource(R.string.source_tab_info) to (source.ruleBookInfo != null),
+                    stringResource(R.string.source_tab_toc) to (source.ruleToc != null),
+                    stringResource(R.string.source_tab_content) to (source.ruleContent != null),
+                    stringResource(R.string.login) to (!source.loginUrl.isNullOrBlank()),
+                )
+                val missingRules = ruleStates.filterNot { it.second }.map { it.first }
+                detailText.appendLine()
+                detailText.appendLine(stringResource(R.string.import_detail_rules_section))
+                detailText.appendLine(
+                    stringResource(
+                        R.string.import_detail_rule_configured_count,
+                        ruleStates.count { it.second },
+                        if (missingRules.isEmpty()) stringResource(R.string.import_detail_none)
+                        else missingRules.joinToString(stringResource(R.string.import_detail_list_separator)),
+                    )
+                )
+            }
             detailText.toString()
         },
         onSetItemDecision = { index, decision ->
@@ -840,13 +838,11 @@ fun BookSourceScreen(
 }
 
 @Composable
-private fun appendBookSourceImportConflictDetails(
+private fun appendBookSourceImportRowConflictDetails(
     item: ImportItemWrapper<BookSource>,
 ): String {
-    val details = StringBuilder()
-    val conflictReason = item.conflictReason
-    if (conflictReason != null) {
-        val reason = when (conflictReason) {
+    val reason = item.conflictReason?.let { conflictReason ->
+        when (conflictReason) {
             io.legado.app.ui.widget.components.importComponents.ImportConflictReason.NormalizedUrl ->
                 stringResource(R.string.import_conflict_normalized_url)
             io.legado.app.ui.widget.components.importComponents.ImportConflictReason.SameHost ->
@@ -856,7 +852,7 @@ private fun appendBookSourceImportConflictDetails(
             io.legado.app.ui.widget.components.importComponents.ImportConflictReason.RawSourceKey ->
                 stringResource(R.string.import_conflict_raw_source_key)
             io.legado.app.ui.widget.components.importComponents.ImportConflictReason.ExistingUrl ->
-                stringResource(R.string.import_conflict_existing_url)
+                stringResource(R.string.import_status_existing)
             io.legado.app.ui.widget.components.importComponents.ImportConflictReason.InvalidUrl ->
                 stringResource(R.string.import_status_invalid_url)
             io.legado.app.ui.widget.components.importComponents.ImportConflictReason.MissingSourceKey ->
@@ -868,78 +864,119 @@ private fun appendBookSourceImportConflictDetails(
             io.legado.app.ui.widget.components.importComponents.ImportConflictReason.IncompleteLocal ->
                 stringResource(R.string.import_status_incomplete_local)
         }
-        details.append("\n").append(reason)
     }
-    val normalizedUrl = item.normalizedUrl
-    if (normalizedUrl != null) {
-        details.append("\n").append(stringResource(R.string.import_detail_normalized, normalizedUrl))
-    }
-    val host = item.host
-    if (host != null) {
-        details.append("\n").append(stringResource(R.string.import_detail_host, host))
-    }
-    val searchUrlHint = item.searchUrlHint
-    if (searchUrlHint != null) {
-        details.append("\n").append(stringResource(R.string.import_detail_search_url_hint, searchUrlHint))
-    }
-    val local = item.oldData as? BookSource ?: return details.toString()
-    details.append("\n").append(stringResource(R.string.import_detail_local_source, local.bookSourceName))
+    return reason?.let { "\n$it" }.orEmpty()
+}
+
+@Composable
+private fun appendBookSourceImportResultDetails(
+    details: StringBuilder,
+    item: ImportItemWrapper<BookSource>,
+) {
     val imported = item.data
-    val changed = mutableListOf<String>()
-    if (imported.bookSourceName != local.bookSourceName) changed += stringResource(R.string.import_diff_name)
-    if (imported.bookSourceGroup != local.bookSourceGroup) changed += stringResource(R.string.import_diff_group)
-    if (imported.bookSourceType != local.bookSourceType) changed += stringResource(R.string.import_diff_type)
-    if (imported.lastUpdateTime != local.lastUpdateTime) changed += stringResource(R.string.import_diff_update_time)
-    if ((imported.ruleSearch != null) != (local.ruleSearch != null)) changed += stringResource(R.string.import_diff_search_rule)
-    if ((imported.ruleExplore != null) != (local.ruleExplore != null)) changed += stringResource(R.string.import_diff_explore_rule)
-    if ((imported.ruleBookInfo != null) != (local.ruleBookInfo != null)) changed += stringResource(R.string.import_diff_info_rule)
-    if ((imported.ruleToc != null) != (local.ruleToc != null)) changed += stringResource(R.string.import_diff_toc_rule)
-    if ((imported.ruleContent != null) != (local.ruleContent != null)) changed += stringResource(R.string.import_diff_content_rule)
-    if (changed.isNotEmpty()) {
-        details.append("\n").append(
-            stringResource(
-                R.string.import_detail_differences,
-                changed.joinToString(stringResource(R.string.import_detail_list_separator)),
-            )
-        )
-    }
-    val incompleteSource = when (item.status) {
-        ImportStatus.IncompleteImport -> imported
-        ImportStatus.IncompleteLocal -> local
+    val local = item.oldData as? BookSource
+    val duplicateItems = item.duplicateItems
+    val blockedReason = when (item.status) {
+        ImportStatus.InvalidUrl -> stringResource(R.string.import_status_invalid_url)
+        ImportStatus.InvalidPattern -> stringResource(R.string.import_status_invalid_pattern)
+        ImportStatus.MissingSourceKey -> stringResource(R.string.import_status_missing_source_key)
+        ImportStatus.RawSourceKeyConflict -> stringResource(R.string.import_status_raw_source_key_conflict)
         else -> null
     }
-    val missingRules = mutableListOf<String>()
-    for (ruleId in incompleteSource?.missingRuleResIds().orEmpty()) {
-        missingRules += stringResource(ruleId)
+    if (item.status == ImportStatus.RawSourceKeyConflict) {
+        if (local != null) {
+            details.appendLine(stringResource(R.string.import_detail_same_source_key_section))
+            details.appendLine(stringResource(R.string.import_detail_import_identifier, imported.bookSourceUrl))
+            details.appendLine(stringResource(R.string.import_detail_local_source_name, local.bookSourceName))
+            details.appendLine(stringResource(R.string.import_detail_local_identifier, local.bookSourceUrl))
+            item.localMetadata?.let { metadata ->
+                details.appendLine(stringResource(
+                    R.string.import_detail_local_usage,
+                    metadata.bookReferenceCount,
+                    if (metadata.hasCookie) stringResource(R.string.yes) else stringResource(R.string.no),
+                    if (metadata.hasVariablesOrCache) stringResource(R.string.yes) else stringResource(R.string.no),
+                ))
+            }
+        } else {
+            details.appendLine(blockedReason ?: stringResource(R.string.import_status_raw_source_key_conflict))
+        }
+        return
     }
-    if (missingRules.isNotEmpty()) {
-        details.append("\n").append(
-            stringResource(
-                R.string.import_missing_rules,
-                missingRules.joinToString(stringResource(R.string.import_detail_list_separator)),
-            )
+    if (blockedReason != null) {
+        details.appendLine(blockedReason)
+        return
+    }
+    if (duplicateItems.isNotEmpty()) {
+        if (item.status == ImportStatus.New) {
+            details.appendLine(stringResource(R.string.import_detail_new_source_can_import))
+            details.appendLine()
+        }
+        details.appendLine(stringResource(R.string.import_detail_file_duplicate_section))
+        duplicateItems.forEach { duplicate ->
+            details.appendLine(stringResource(R.string.import_detail_duplicate_item, duplicate.index, duplicate.name))
+            details.appendLine(stringResource(R.string.import_detail_address, duplicate.url))
+        }
+    }
+    if (local != null && item.conflictReason == io.legado.app.ui.widget.components.importComponents.ImportConflictReason.SameHost) {
+        details.appendLine()
+        details.appendLine(stringResource(R.string.import_detail_same_host_section))
+        details.appendLine(stringResource(R.string.import_detail_local_source_name, local.bookSourceName))
+        details.appendLine(stringResource(R.string.import_detail_address, local.bookSourceUrl))
+    } else if (local != null) {
+        details.appendLine()
+        details.appendLine(stringResource(R.string.import_detail_local_existing_section))
+        if (item.conflictReason == io.legado.app.ui.widget.components.importComponents.ImportConflictReason.NormalizedUrl) {
+            details.appendLine(stringResource(R.string.import_detail_normalized_match))
+        }
+        details.appendLine(stringResource(R.string.import_detail_local_source_name, local.bookSourceName))
+        if (imported.bookSourceUrl == local.bookSourceUrl) {
+            details.appendLine(stringResource(R.string.import_detail_same_address))
+        } else {
+            details.appendLine(stringResource(R.string.import_detail_address_diff_section))
+            details.appendLine(stringResource(R.string.import_detail_import_address, imported.bookSourceUrl))
+            details.appendLine(stringResource(R.string.import_detail_local_address, local.bookSourceUrl))
+        }
+        val changed = mutableListOf<String>()
+        if (imported.bookSourceName != local.bookSourceName) changed += stringResource(R.string.import_diff_name)
+        if (imported.bookSourceGroup != local.bookSourceGroup) changed += stringResource(R.string.import_diff_group)
+        if (imported.bookSourceType != local.bookSourceType) changed += stringResource(R.string.import_diff_type)
+        if ((imported.ruleSearch != null) != (local.ruleSearch != null)) changed += stringResource(R.string.import_diff_search_rule)
+        if ((imported.ruleExplore != null) != (local.ruleExplore != null)) changed += stringResource(R.string.import_diff_explore_rule)
+        if ((imported.ruleBookInfo != null) != (local.ruleBookInfo != null)) changed += stringResource(R.string.import_diff_info_rule)
+        if ((imported.ruleToc != null) != (local.ruleToc != null)) changed += stringResource(R.string.import_diff_toc_rule)
+        if ((imported.ruleContent != null) != (local.ruleContent != null)) changed += stringResource(R.string.import_diff_content_rule)
+        details.appendLine()
+        if (item.status == ImportStatus.Update) {
+            details.appendLine(stringResource(R.string.import_detail_update_reason))
+        }
+        details.appendLine(stringResource(R.string.import_detail_diff_section))
+        details.appendLine(
+            when {
+                item.status == ImportStatus.Update && changed.isEmpty() -> stringResource(R.string.import_detail_no_other_difference)
+                changed.isEmpty() -> stringResource(R.string.import_detail_no_difference)
+                else -> stringResource(
+                    R.string.import_detail_differences,
+                    changed.joinToString(stringResource(R.string.import_detail_list_separator)),
+                )
+            }
         )
-    }
-    val metadata = item.localMetadata
-    if (metadata != null) {
-        details.append("\n").append(
-            stringResource(
+        item.localMetadata?.let { metadata ->
+            details.appendLine(stringResource(
                 R.string.import_detail_local_usage,
                 metadata.bookReferenceCount,
                 if (metadata.hasCookie) stringResource(R.string.yes) else stringResource(R.string.no),
                 if (metadata.hasVariablesOrCache) stringResource(R.string.yes) else stringResource(R.string.no),
-            )
-        )
+            ))
+        }
     }
-    return details.toString()
-}
-
-private fun BookSource.missingRuleResIds(): List<Int> = buildList {
-    if (ruleSearch == null) add(R.string.source_tab_search)
-    if (ruleExplore == null) add(R.string.source_tab_find)
-    if (ruleBookInfo == null) add(R.string.source_tab_info)
-    if (ruleToc == null) add(R.string.source_tab_toc)
-    if (ruleContent == null) add(R.string.source_tab_content)
+    if (item.searchUrlHint != null && local == null) {
+        details.appendLine()
+        details.appendLine(stringResource(R.string.import_detail_search_hint_section))
+        details.appendLine(stringResource(R.string.import_detail_local_source_name, item.searchUrlHint))
+    }
+    if (duplicateItems.isEmpty() && local == null && item.searchUrlHint == null) {
+        details.appendLine(stringResource(R.string.import_detail_can_add))
+    }
 }
 
 @Composable

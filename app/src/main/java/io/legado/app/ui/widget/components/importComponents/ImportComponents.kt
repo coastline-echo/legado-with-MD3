@@ -38,6 +38,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.text.selection.SelectionContainer
 import com.google.gson.JsonElement
 import com.google.gson.JsonNull
 import com.google.gson.JsonObject
@@ -310,7 +311,29 @@ fun <T> BatchImportDialog(
         show = infoItem != null,
         onDismissRequest = { infoIndex = null },
         title = infoItem?.let { itemTitle(it.data) },
-        text = infoItem?.let { itemDetailText(it) },
+        contentScrollable = false,
+        content = {
+            val detailLines = infoItem?.let { itemDetailText(it).orEmpty().lines() }.orEmpty()
+            val detailListState = rememberLazyListState()
+            LaunchedEffect(infoIndex) { detailListState.scrollToItem(0) }
+            SelectionContainer {
+                FastScrollLazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(LocalConfiguration.current.screenHeightDp.dp * 0.28f),
+                    state = detailListState,
+                    contentPadding = PaddingValues(vertical = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    itemsIndexed(
+                        detailLines,
+                        key = { index, _ -> index },
+                    ) { _, line ->
+                        AppText(line)
+                    }
+                }
+            }
+        },
         confirmText = stringResource(R.string.edit),
         onConfirm = {
             editingIndex = infoIndex

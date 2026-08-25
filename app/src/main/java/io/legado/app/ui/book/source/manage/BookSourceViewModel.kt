@@ -33,6 +33,7 @@ import io.legado.app.help.http.text
 import io.legado.app.help.source.SourceHelp
 import io.legado.app.ui.widget.components.importComponents.BaseImportUiState
 import io.legado.app.ui.widget.components.importComponents.ImportItemWrapper
+import io.legado.app.ui.widget.components.importComponents.ImportDuplicateItem
 import io.legado.app.ui.widget.components.importComponents.ImportStatus
 import io.legado.app.ui.widget.components.importComponents.ImportConflictReason
 import io.legado.app.ui.widget.components.importComponents.ImportDecision
@@ -689,6 +690,9 @@ class BookSourceViewModel(
                 val localByNormalizedUrl = localSources.mapNotNull { source ->
                     normalizeBookSourceUrl(source.bookSourceUrl)?.normalizedUrl?.let { it to source }
                 }.toMap()
+                val localByHost = localSources.mapNotNull { source ->
+                    normalizeBookSourceUrl(source.bookSourceUrl)?.host?.let { it to source }
+                }.toMap()
                 val localBySearchHint = localSources.mapNotNull { source ->
                     normalizeSearchUrlHint(source.searchUrl)?.let { it to source }
                 }.toMap()
@@ -725,6 +729,16 @@ class BookSourceViewModel(
                 val canonicalIndexes = importEntries.groupBy { it.duplicateGroupKey }
                     .mapValues { (_, entries) -> entries.maxWithOrNull(compareBy<ImportSourceEntry> { it.valueScore }.thenByDescending { -it.originalIndex })?.originalIndex }
                 val duplicateGroupSizes = importEntries.groupingBy { it.duplicateGroupKey }.eachCount()
+                val duplicateItemsByKey = importEntries.groupBy { it.duplicateGroupKey }
+                    .mapValues { (_, entries) ->
+                        entries.map { entry ->
+                            ImportDuplicateItem(
+                                index = entry.originalIndex + 1,
+                                name = entry.source.bookSourceName,
+                                url = entry.source.bookSourceUrl,
+                            )
+                        }.toImmutableList()
+                    }
                 val wrappers = importEntries.map { entry ->
                     val source = entry.source
                     val old = localByUrl[source.bookSourceUrl]
@@ -755,6 +769,7 @@ class BookSourceViewModel(
                     }
                     val comparisonSource = old ?: when (conflict) {
                         BookSourceUrlConflict.Normalized -> identity?.normalizedUrl?.let(localByNormalizedUrl::get)
+                        BookSourceUrlConflict.SameHost -> identity?.host?.let(localByHost::get)
                         else -> null
                     }
                     val searchUrlHint = normalizeSearchUrlHint(source.searchUrl)
@@ -804,6 +819,10 @@ class BookSourceViewModel(
                                     hasVariablesOrCache = database.cacheDao.hasSourceData(local.bookSourceUrl),
                                 )
                             },
+                            duplicateItems = duplicateItemsByKey[entry.duplicateGroupKey]
+                                .orEmpty()
+                                .filterNot { it.index == entry.originalIndex + 1 }
+                                .toImmutableList(),
                             duplicateGroupKey = entry.duplicateGroupKey,
                             displayGroupKey = displayGroupKeys[entry.originalIndex],
                             valueScore = entry.valueScore,

@@ -37,6 +37,7 @@ fun AppAlertDialog(
     title: String? = null,
     text: String? = null,
     content: (@Composable () -> Unit)? = null,
+    contentScrollable: Boolean = true,
     confirmText: String = "确定", // 默认文字
     onConfirm: (() -> Unit)? = null,
     dismissText: String = "取消",
@@ -56,7 +57,7 @@ fun AppAlertDialog(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(top = 12.dp)
-                                .verticalScroll(rememberScrollState())
+                                .let { if (contentScrollable) it.verticalScroll(rememberScrollState()) else it }
                         ) {
                             content()
                         }
@@ -106,7 +107,9 @@ fun AppAlertDialog(
                 text = {
                     ProvideAppDensity {
                         Column(
-                            modifier = Modifier.verticalScroll(rememberScrollState())
+                            modifier = Modifier.let {
+                                if (contentScrollable) it.verticalScroll(rememberScrollState()) else it
+                            }
                         ) {
                             if (text != null) {
                                 SelectionContainer {

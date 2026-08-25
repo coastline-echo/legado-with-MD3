@@ -3,6 +3,7 @@ package io.legado.app.ui.widget.components.importComponents
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.Stable
 import kotlinx.collections.immutable.ImmutableList
+import kotlinx.collections.immutable.persistentListOf
 
 // 单个条目的状态包装
 @Stable
@@ -20,6 +21,8 @@ data class ImportItemWrapper<T>(
     val searchUrlHint: String? = null,
     val decision: ImportDecision? = null,
     val localMetadata: ImportLocalMetadata? = null,
+    /** 导入文件中与当前条目使用相同地址的其他条目。 */
+    val duplicateItems: ImmutableList<ImportDuplicateItem> = persistentListOf(),
     /** 导入文件内用于连续展示的书源身份。 */
     val duplicateGroupKey: String? = null,
     /** 仅用于按名称、地址和搜索入口的关联关系连续展示。 */
@@ -27,6 +30,13 @@ data class ImportItemWrapper<T>(
     /** 仅用于同组排序，不代表验证结果。 */
     val valueScore: Int = 0,
     val originalIndex: Int = 0,
+)
+
+@Immutable
+data class ImportDuplicateItem(
+    val index: Int,
+    val name: String,
+    val url: String,
 )
 
 @Immutable
