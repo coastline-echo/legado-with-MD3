@@ -3,10 +3,12 @@ package io.legado.app
 import androidx.room.Room
 import androidx.room.migration.Migration
 import androidx.room.testing.MigrationTestHelper
+import androidx.room.migration.AutoMigrationSpec
 import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import io.legado.app.data.AppDatabase
+import io.legado.app.data.DatabaseMigrations
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -17,14 +19,13 @@ class MigrationTest {
 
     private val TEST_DB = "migration-test"
 
-    private val ALL_MIGRATIONS = arrayOf<Migration>(
-
-    )
+    private val ALL_MIGRATIONS = DatabaseMigrations.migrations
 
     @get:Rule
     val helper: MigrationTestHelper = MigrationTestHelper(
         InstrumentationRegistry.getInstrumentation(),
-        AppDatabase::class.java.canonicalName,
+        AppDatabase::class.java,
+        emptyList<AutoMigrationSpec>(),
         FrameworkSQLiteOpenHelperFactory()
     )
 

@@ -228,6 +228,10 @@ interface BookSourceDao {
     @get:Query("select * from book_sources order by customOrder asc")
     val all: List<BookSource>
 
+    /** 删除预览查找规范化地址时只读取 URL，避免加载完整书源规则。 */
+    @Query("select bookSourceUrl from book_sources order by customOrder asc")
+    fun allUrls(): List<String>
+
     @get:Query("select * from book_sources_part order by customOrder asc")
     val allPart: List<BookSourcePart>
 

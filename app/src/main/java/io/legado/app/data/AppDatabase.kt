@@ -19,6 +19,7 @@ import io.legado.app.data.dao.BookGroupDao
 import io.legado.app.data.dao.BookKnowledgeDao
 import io.legado.app.data.dao.BookMarkingDao
 import io.legado.app.data.dao.BookSourceDao
+import io.legado.app.data.dao.BookSourceCheckRecordDao
 import io.legado.app.data.dao.BookmarkDao
 import io.legado.app.data.dao.CacheDao
 import io.legado.app.data.dao.ChapterSpeechDao
@@ -63,6 +64,7 @@ import io.legado.app.data.entities.BookContentProcess
 import io.legado.app.data.entities.BookGroup
 import io.legado.app.data.entities.BookKnowledgeEntry
 import io.legado.app.data.entities.BookMarking
+import io.legado.app.data.entities.BookSourceCheckRecord
 import io.legado.app.data.entities.BookOutlineNode
 import io.legado.app.data.entities.BookSource
 import io.legado.app.data.entities.BookSourcePart
@@ -112,7 +114,7 @@ val appDb by lazy {
 }
 
 @Database(
-    version = 103,
+    version = 104,
     exportSchema = true,
     entities = [Book::class, BookGroup::class, BookSource::class, BookChapter::class,
         ReplaceRule::class, SearchBook::class, SearchKeyword::class, Cookie::class,
@@ -129,7 +131,7 @@ val appDb by lazy {
         BookOutlineNode::class, ReadAloudVoiceEntity::class, BookVoiceBindingEntity::class,
         ChapterSpeechAnalysisEntity::class, ChapterSpeechSegmentEntity::class,
         CloudTtsEngineEntity::class, ExactChapterPageCountEntity::class,
-        BookMarking::class],
+        BookMarking::class, BookSourceCheckRecord::class],
     views = [BookSourcePart::class],
     autoMigrations = [
         AutoMigration(from = 43, to = 44),
@@ -188,7 +190,7 @@ val appDb by lazy {
         AutoMigration(from = 96, to = 97),
         AutoMigration(from = 97, to = 98),
         AutoMigration(from = 100, to = 101, spec = DatabaseMigrations.Migration_100_101::class),
-        // book_marks 新表：Room AutoMigration 支持新增表，自动 CREATE TABLE
+        // book_marks 新表：Room 自动迁移会自动创建该表
         AutoMigration(from = 101, to = 102)
     ]
 )
@@ -197,6 +199,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract val bookDao: BookDao
     abstract val bookGroupDao: BookGroupDao
     abstract val bookSourceDao: BookSourceDao
+    abstract val bookSourceCheckRecordDao: BookSourceCheckRecordDao
     abstract val bookChapterDao: BookChapterDao
     abstract val bookContentProcessDao: BookContentProcessDao
     abstract val bookKnowledgeDao: BookKnowledgeDao

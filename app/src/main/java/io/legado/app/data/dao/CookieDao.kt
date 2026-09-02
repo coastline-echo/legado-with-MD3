@@ -10,8 +10,14 @@ interface CookieDao {
     @Query("SELECT EXISTS(SELECT 1 FROM cookies WHERE url = :url)")
     fun hasUrl(url: String): Boolean
 
+    @Query("SELECT DISTINCT url FROM cookies")
+    fun allUrls(): List<String>
+
     @Query("SELECT * FROM cookies Where url = :url")
     fun get(url: String): Cookie?
+
+    @Query("SELECT * FROM cookies WHERE url IN (:urls)")
+    fun getByUrls(urls: List<String>): List<Cookie>
 
     @Query("select * from cookies where url like '%|%'")
     fun getOkHttpCookies(): List<Cookie>

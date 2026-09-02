@@ -17,10 +17,28 @@ enum class BookSourceCheckFailure {
     Incomplete,
 }
 
+enum class BookSourceCheckStage {
+    Search,
+    Explore,
+    Info,
+    Toc,
+    Content,
+    SearchInfo,
+    ExploreInfo,
+    SearchToc,
+    ExploreToc,
+    SearchContent,
+    ExploreContent,
+    Login,
+}
+
 data class BookSourceCheckResult(
     val status: BookSourceCheckStatus,
     val failure: BookSourceCheckFailure? = null,
     val detail: String? = null,
+    val stageStatuses: Map<BookSourceCheckStage, BookSourceCheckStatus> = emptyMap(),
+    val sourceFingerprint: String? = null,
+    val checkedAt: Long = 0L,
 )
 
 data class BookSourceCheckState(
@@ -29,18 +47,20 @@ data class BookSourceCheckState(
     val completed: Int = 0,
     val currentSourceName: String = "",
     val results: Map<String, BookSourceCheckResult> = emptyMap(),
+    val checkedSourceIds: Set<String> = emptySet(),
 ) {
     val succeededCount: Int
-        get() = results.values.count { it.status == BookSourceCheckStatus.Succeeded }
+        get() = checkedSourceIds.count { results[it]?.status == BookSourceCheckStatus.Succeeded }
 
     val failedCount: Int
-        get() = results.values.count { it.status == BookSourceCheckStatus.Failed }
+        get() = checkedSourceIds.count { results[it]?.status == BookSourceCheckStatus.Failed }
 
     val cancelledCount: Int
-        get() = results.values.count { it.status == BookSourceCheckStatus.Cancelled }
+        get() = checkedSourceIds.count { results[it]?.status == BookSourceCheckStatus.Cancelled }
 }
 
 interface BookSourceCheckGateway {
     val state: StateFlow<BookSourceCheckState>
     suspend fun check(sourceIds: Set<String>, keyword: String)
+    suspend fun clearResults(sourceIds: Set<String>)
 }

@@ -14,6 +14,7 @@ import io.legado.app.data.dao.BookGroupDao
 import io.legado.app.data.dao.BookKnowledgeDao
 import io.legado.app.data.dao.BookMarkingDao
 import io.legado.app.data.dao.BookSourceDao
+import io.legado.app.data.dao.BookSourceCheckRecordDao
 import io.legado.app.data.dao.BookmarkDao
 import io.legado.app.data.dao.CacheDao
 import io.legado.app.data.dao.ChapterSpeechDao
@@ -60,6 +61,7 @@ val appDatabaseModule = module {
     factory<AiPromptPresetDao> { get<AppDatabase>().aiPromptPresetDao }
     factory<BookGroupDao> { get<AppDatabase>().bookGroupDao }
     factory<BookSourceDao> { get<AppDatabase>().bookSourceDao }
+    factory<BookSourceCheckRecordDao> { get<AppDatabase>().bookSourceCheckRecordDao }
     factory<BookChapterDao> { get<AppDatabase>().bookChapterDao }
     factory<BookContentProcessDao> { get<AppDatabase>().bookContentProcessDao }
     factory<BookMarkingDao> { get<AppDatabase>().bookMarkingDao }

@@ -22,6 +22,8 @@ data class GroupBookCount(
     val count: Int
 )
 
+data class SourceBookCount(val origin: String, val count: Int)
+
 private const val PRIVATE_GROUP_MASK =
     "(SELECT COALESCE(SUM(groupId), 0) FROM book_groups WHERE groupId > 0 AND isPrivate = 1)"
 
@@ -37,6 +39,9 @@ interface BookDao {
     /** 导入冲突预览使用：统计引用该书源的书籍数量，不修改任何书籍数据。 */
     @Query("SELECT count(*) FROM books WHERE origin = :origin")
     fun countByOrigin(origin: String): Int
+
+    @Query("SELECT origin, count(*) AS count FROM books GROUP BY origin")
+    fun countByOrigins(): List<SourceBookCount>
 
     @Query("SELECT * FROM books WHERE origin = :origin ORDER BY name COLLATE LOCALIZED, author COLLATE LOCALIZED")
     fun getByOrigin(origin: String): List<Book>

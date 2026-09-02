@@ -13,8 +13,17 @@ interface CacheDao {
     @Query("SELECT EXISTS(SELECT 1 FROM caches WHERE `key` = :sourceUrl OR `key` = 'sourceVariable_' || :sourceUrl OR `key` LIKE 'v_' || :sourceUrl || '_%' OR `key` = 'userInfo_' || :sourceUrl OR `key` = 'loginHeader_' || :sourceUrl)")
     fun hasSourceData(sourceUrl: String): Boolean
 
+    @Query("SELECT `key` FROM caches")
+    fun allKeys(): List<String>
+
+    @Query("SELECT * FROM caches WHERE `key` = :sourceUrl OR `key` = 'sourceVariable_' || :sourceUrl OR `key` LIKE 'v_' || :sourceUrl || '_%' OR `key` = 'userInfo_' || :sourceUrl OR `key` = 'loginHeader_' || :sourceUrl")
+    fun getSourceData(sourceUrl: String): List<Cache>
+
     @Query("select * from caches where `key` = :key")
     fun get(key: String): Cache?
+
+    @Query("select * from caches where `key` in (:keys)")
+    fun getByKeys(keys: List<String>): List<Cache>
 
     @Query("select value from caches where `key` = :key and (deadline = 0 or deadline > :now)")
     fun get(key: String, now: Long): String?

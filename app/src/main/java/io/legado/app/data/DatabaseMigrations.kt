@@ -21,7 +21,7 @@ object DatabaseMigrations {
             migration_35_36, migration_36_37, migration_37_38, migration_38_39,
             migration_39_40, migration_40_41, migration_41_42, migration_42_43,
             migration_82_83, migration_98_99, migration_99_100,
-            migration_102_103,
+            migration_102_103, migration_103_104,
         )
     }
 
@@ -550,6 +550,37 @@ object DatabaseMigrations {
     private val migration_99_100 = object : Migration(99, 100) {
         override fun migrate(database: SupportSQLiteDatabase) {
             database.execSQL("ALTER TABLE highlightRules ADD COLUMN fontSizeOffset INTEGER NOT NULL DEFAULT 0")
+        }
+    }
+
+    /** 创建 104 版本新增的书源检测结果缓存表。 */
+    private val migration_103_104 = object : Migration(103, 104) {
+        override fun migrate(database: SupportSQLiteDatabase) {
+            database.execSQL(
+                """CREATE TABLE IF NOT EXISTS `book_source_check_records` (
+                    `sourceUrl` TEXT NOT NULL,
+                    `checkedAt` INTEGER NOT NULL,
+                    `sourceFingerprint` TEXT NOT NULL,
+                    `overallStatus` TEXT NOT NULL,
+                    `searchStatus` TEXT,
+                    `exploreStatus` TEXT,
+                    `infoStatus` TEXT,
+                    `tocStatus` TEXT,
+                    `contentStatus` TEXT,
+                    `searchInfoStatus` TEXT,
+                    `exploreInfoStatus` TEXT,
+                    `searchTocStatus` TEXT,
+                    `exploreTocStatus` TEXT,
+                    `searchContentStatus` TEXT,
+                    `exploreContentStatus` TEXT,
+                    `loginStatus` TEXT,
+                    `responseTime` INTEGER NOT NULL,
+                    `errorMessage` TEXT,
+                    `keyword` TEXT NOT NULL,
+                    `settingsJson` TEXT NOT NULL,
+                    PRIMARY KEY(`sourceUrl`)
+                )""".trimIndent()
+            )
         }
     }
 

@@ -1,9 +1,10 @@
 package io.legado.app
 
-import io.legado.app.help.config.AppConfig
+import io.legado.app.domain.gateway.ReadAloudSettingsGateway
 import io.legado.app.model.analyzeRule.AnalyzeUrl
 import kotlinx.coroutines.runBlocking
 import org.junit.Test
+import org.koin.core.context.GlobalContext
 
 class HttpTtsTest {
 
@@ -15,8 +16,8 @@ class HttpTtsTest {
                 "body": "tex={{java.encodeURI(java.encodeURI(speakText))}}&spd={{(speakSpeed + 5) / 10 + 4}}&per=4114&cuid=baidu_speech_demo&idx=1&cod=2&lan=zh&ctp=1&pdt=220&vol=5&aue=6&pit=5&_res_tag_=audio"
             }
         """.trimIndent()
-        val analyzeUrl =
-            AnalyzeUrl(url, speakText = "魔神", speakSpeed = AppConfig.speechRatePlay + 5)
+        val speechRate = GlobalContext.get().get<ReadAloudSettingsGateway>().currentSettings.ttsSpeechRate
+        val analyzeUrl = AnalyzeUrl(url, speakText = "魔神", speakSpeed = speechRate + 5)
         runBlocking {
             val response = analyzeUrl.getResponseAwait()
             response.headers
