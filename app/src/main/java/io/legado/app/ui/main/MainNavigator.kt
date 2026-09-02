@@ -50,6 +50,7 @@ object MainNavigator {
             is MainRouteWebView -> backStack.add(route)
 
             is MainRouteBookSourceManage,
+            MainRouteBookSourceDedup,
             is MainRouteBookSourceEdit,
             MainRouteRssSourceManage,
             is MainRouteRssSourceEdit,

@@ -35,6 +35,9 @@ data class MainRouteBookSourceManage(
 ) : MainRoute
 
 @Serializable
+data object MainRouteBookSourceDedup : MainRoute
+
+@Serializable
 data class MainRouteBookSourceEdit(val sourceUrl: String? = null) : MainRoute
 
 @Serializable

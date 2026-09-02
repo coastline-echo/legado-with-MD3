@@ -5,7 +5,9 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.Stable
 import io.legado.app.data.entities.BookSource
 import io.legado.app.domain.usecase.BookSourceMatchType
+import io.legado.app.domain.usecase.BookSourceAvailabilityCapability
 import io.legado.app.domain.usecase.BookSourceRecommendationReason
+import io.legado.app.domain.usecase.BookSourceRelationshipEvidence
 import io.legado.app.domain.usecase.BookSourceRuleProfile
 import io.legado.app.ui.widget.components.importComponents.BaseImportUiState
 import io.legado.app.ui.widget.components.importComponents.ImportStatus
@@ -14,6 +16,7 @@ import io.legado.app.ui.widget.components.list.InteractionState
 import io.legado.app.ui.widget.components.list.ListUiState
 import io.legado.app.ui.widget.components.list.SelectableItem
 import kotlinx.collections.immutable.ImmutableList
+import kotlinx.collections.immutable.ImmutableMap
 import kotlinx.collections.immutable.ImmutableSet
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.persistentSetOf
@@ -55,6 +58,11 @@ data class BookSourceDedupSourceUi(
     val hasVariablesOrCache: Boolean,
     val rules: BookSourceRuleProfile,
     val retained: Boolean = false,
+    val availabilityScore: Int = 0,
+    val retentionValue: Int = 0,
+    val evidenceTypes: ImmutableList<BookSourceMatchType> = persistentListOf(),
+    val relationshipEvidence: ImmutableList<BookSourceRelationshipEvidence> = persistentListOf(),
+    val availabilityCapabilities: ImmutableList<BookSourceAvailabilityCapability> = persistentListOf(),
 )
 
 @Immutable
@@ -63,6 +71,7 @@ data class BookSourceDedupGroupUi(
     val sources: ImmutableList<BookSourceDedupSourceUi>,
     val recommendedSourceUrl: String,
     val ignored: Boolean = false,
+    val groupId: String = "",
 )
 
 @Immutable
@@ -71,10 +80,22 @@ data class BookSourceDeletePreviewUi(
     val referencedBookCount: Int = 0,
     val hasCookie: Boolean = false,
     val hasVariablesOrCache: Boolean = false,
+    val cookieUrls: ImmutableList<String> = persistentListOf(),
+    val sharedCookieSourceUrls: ImmutableList<String> = persistentListOf(),
+    val sourceDataKeys: ImmutableList<String> = persistentListOf(),
+    val sourceDataItems: ImmutableList<io.legado.app.domain.usecase.BookSourceDataPreview> = persistentListOf(),
+    val unknownSourceDataItems: ImmutableList<io.legado.app.domain.usecase.BookSourceDataPreview> = persistentListOf(),
+    val fileCacheItems: ImmutableList<io.legado.app.domain.usecase.BookSourceFileCachePreview> = persistentListOf(),
+    val unknownFileCacheItems: ImmutableList<io.legado.app.domain.usecase.BookSourceFileCachePreview> = persistentListOf(),
+    val keepUnknownCacheConfirmed: Boolean = false,
     val recommendedTargetSourceUrl: String? = null,
+    val migrationTargets: ImmutableMap<String, String?> = kotlinx.collections.immutable.persistentMapOf(),
     val targetSourceUrls: ImmutableList<String> = persistentListOf(),
     val loading: Boolean = false,
 )
+
+internal fun BookSourceDeletePreviewUi.canMigrateAllSources(): Boolean =
+    migrationTargets.isEmpty() || migrationTargets.values.all { it != null }
 
 @Stable
 data class BookSourceUiState(
@@ -91,8 +112,6 @@ data class BookSourceUiState(
     val checkProgress: String? = null,
     val checkOptions: BookSourceCheckOptionsUi = BookSourceCheckOptionsUi(),
     val interaction: InteractionState = InteractionState(isLoading = true),
-    val dedupGroups: ImmutableList<BookSourceDedupGroupUi> = persistentListOf(),
-    val dedupScanning: Boolean = false,
     val deletePreview: BookSourceDeletePreviewUi? = null,
 ) : ListUiState<BookSourceItemUi> {
     override val isSearch get() = interaction.isSearchMode
@@ -153,9 +172,6 @@ sealed interface BookSourceIntent {
     data class SetImportCustomGroup(val group: String?, val add: Boolean) : BookSourceIntent
     data object CancelImport : BookSourceIntent
     data object SaveImportedSources : BookSourceIntent
-    data object ScanDuplicateSources : BookSourceIntent
-    data class ToggleDedupRetained(val sourceUrl: String) : BookSourceIntent
-    data class IgnoreDedupGroup(val sourceUrl: String) : BookSourceIntent
 }
 
 sealed interface BookSourceEffect {

@@ -100,6 +100,8 @@ import io.legado.app.ui.book.searchContent.SearchContentRouteScreen
 import io.legado.app.ui.book.searchContent.SearchContentViewModel
 import io.legado.app.ui.book.source.debug.BookSourceDebugRoute
 import io.legado.app.ui.book.source.debug.BookSourceDebugViewModel
+import io.legado.app.ui.book.source.dedup.BookSourceDedupRouteScreen
+import io.legado.app.ui.book.source.dedup.BookSourceDedupViewModel
 import io.legado.app.ui.book.source.edit.BookSourceEditRoute
 import io.legado.app.ui.book.source.edit.BookSourceEditViewModel
 import io.legado.app.ui.book.source.manage.BookSourceRouteScreen
@@ -222,6 +224,15 @@ fun MainActivity.mainEntryProvider(
             onDebugSource = { sourceUrl ->
                 onNavigateToRoute(MainRouteBookSourceDebug(sourceUrl))
             },
+            onOpenDedup = { onNavigateToRoute(MainRouteBookSourceDedup) },
+        )
+    }
+    entry<MainRouteBookSourceDedup> {
+        val viewModel = koinViewModel<BookSourceDedupViewModel>()
+        BookSourceDedupRouteScreen(
+            viewModel = viewModel,
+            onBackClick = onNavigateBack,
+            onEditSource = { onNavigateToRoute(MainRouteBookSourceEdit(it)) },
         )
     }
     entry<MainRouteBookSourceEdit> { route ->

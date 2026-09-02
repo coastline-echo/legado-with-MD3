@@ -129,7 +129,11 @@ fun BookSourceEditScreen(
             )
         },
     ) { padding ->
-        HorizontalPager(
+        if (state.loading) {
+            AppText(text = stringResource(R.string.loading), modifier = Modifier.padding(padding))
+        } else if (state.errorMessage != null) {
+            AppText(text = state.errorMessage.orEmpty(), modifier = Modifier.padding(padding))
+        } else HorizontalPager(
             state = pagerState,
             modifier = Modifier.fillMaxSize(),
         ) { page ->

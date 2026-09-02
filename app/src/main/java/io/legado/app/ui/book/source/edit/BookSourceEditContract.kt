@@ -28,6 +28,7 @@ data class BookSourceEditFieldUi(
 @Stable
 data class BookSourceEditUiState(
     val loading: Boolean = true,
+    val errorMessage: String? = null,
     val saving: Boolean = false,
     val selectedTab: BookSourceEditTab = BookSourceEditTab.Base,
     val fieldGroups: ImmutableMap<BookSourceEditTab, ImmutableList<BookSourceEditFieldUi>> = persistentMapOf(),
