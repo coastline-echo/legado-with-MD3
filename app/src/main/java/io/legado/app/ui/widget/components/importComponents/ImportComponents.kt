@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.PredictiveBackHandler
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -26,6 +27,7 @@ import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -114,6 +116,7 @@ fun SourceInputDialog(
 //TODO: 动画
 @SuppressLint("ConfigurationScreenWidthHeight")
 @OptIn(ExperimentalMaterial3Api::class)
+/** 批量导入预览弹窗：渲染选择、冲突决策、重复组和详情编辑。 */
 @Composable
 fun <T> BatchImportDialog(
     title: String,
@@ -130,7 +133,16 @@ fun <T> BatchImportDialog(
     itemConflictSubtitle: @Composable (item: ImportItemWrapper<T>) -> String? = { itemSubtitle(it.data) },
     itemDetailText: @Composable (item: ImportItemWrapper<T>) -> String? = itemConflictSubtitle,
     onSetItemDecision: ((index: Int, decision: ImportDecision) -> Unit)? = null,
-    itemDecisionLabel: @Composable (decision: ImportDecision?) -> String? = { null },
+    onNextItemDecision: (item: ImportItemWrapper<T>, decision: ImportDecision?) -> ImportDecision = { item, decision ->
+        when (decision) {
+            ImportDecision.KeepLocal -> ImportDecision.UseImport
+            ImportDecision.UseImport -> if (item.canKeepBoth) ImportDecision.KeepBoth else ImportDecision.Skip
+            ImportDecision.KeepBoth -> ImportDecision.Skip
+            ImportDecision.Skip, null -> ImportDecision.KeepLocal
+        }
+    },
+    itemDecisionLabel: @Composable (item: ImportItemWrapper<T>, decision: ImportDecision?) -> String? = { _, _ -> null },
+    itemDecisionEnabled: (item: ImportItemWrapper<T>) -> Boolean = { true },
     itemCanKeepBoth: (item: ImportItemWrapper<T>) -> Boolean = { true },
     itemCanSelect: (item: ImportItemWrapper<T>) -> Boolean = { true },
     onItemBlockedClick: (item: ImportItemWrapper<T>) -> Unit = {},
@@ -151,6 +163,12 @@ fun <T> BatchImportDialog(
                     contentAlignment = Alignment.Center,
                 ) {
                     AppCircularProgressIndicator()
+                    loadingState?.let { state ->
+                        val progress = state.stage?.takeIf { it.isNotBlank() }?.let { stage ->
+                            if (state.total > 0) "$stage ${state.current} / ${state.total}" else stage
+                        }
+                        progress?.let { AppText(it, modifier = Modifier.padding(top = 56.dp)) }
+                    }
                 }
             },
         )
@@ -180,13 +198,17 @@ fun <T> BatchImportDialog(
     LaunchedEffect(currentState.source) { listState.scrollToItem(0) }
     var editingIndex by remember(currentState.source) { mutableStateOf<Int?>(null) }
     var infoIndex by remember(currentState.source) { mutableStateOf<Int?>(null) }
+    var expandedDuplicateGroups by remember(currentState.source) { mutableStateOf<Set<String>>(emptySet()) }
     val editingItem = editingIndex?.let { currentState.items.getOrNull(it) }
     val infoItem = infoIndex?.let { currentState.items.getOrNull(it) }
     val isEditing = editingItem != null
     val selectedCount = currentState.items.count { it.isSelected }
     val totalCount = currentState.items.size
-    val selectableCount = currentState.items.count(itemCanSelect)
-    val allSelected = selectableCount > 0 && selectedCount == selectableCount
+    val selectableItems = currentState.items.filter(itemCanSelect)
+    // 文件内重复候选会在“全选”时自动收敛为推荐主项，因此不应阻止再次点击“全不选”。
+    val allSelected = selectableItems.isNotEmpty() && selectableItems.all {
+        it.isSelected || it.status == ImportStatus.InternalDuplicate
+    }
     val sheetTitle = when {
         isEditing -> itemTitle(editingItem.data)
         selectedCount > 0 -> {
@@ -264,17 +286,61 @@ fun <T> BatchImportDialog(
                     .fillMaxWidth()
                     .heightIn(max = LocalConfiguration.current.screenHeightDp.dp * 0.58f)
             ) {
+                val expandLabel = stringResource(R.string.expand)
+                val collapseLabel = stringResource(R.string.collapse)
                 FastScrollLazyColumn(
                     state = listState,
                     contentPadding = PaddingValues(vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    itemsIndexed(
-                        currentState.items,
-                        key = { index, item -> item.originalIndex to index }
-                    ) { index, itemWrapper ->
-                        val canSelect = itemCanSelect(itemWrapper)
-                        ImportItemRow(
+                    val groupedItems = currentState.items.groupBy { it.duplicateGroupKey ?: "__single_${it.originalIndex}" }
+                    groupedItems.forEach { (groupKey, groupItems) ->
+                        val isDuplicateGroup = groupItems.size > 1
+                        val expanded = groupKey in expandedDuplicateGroups
+                        val visibleItems = if (isDuplicateGroup && !expanded) {
+                            val selected = groupItems.firstOrNull { it.isSelected }
+                            listOf(selected ?: groupItems.firstOrNull { it.status != ImportStatus.InternalDuplicate } ?: groupItems.first())
+                        } else groupItems
+                        if (isDuplicateGroup) {
+                            val groupStatus = groupItems.firstOrNull { it.status != ImportStatus.InternalDuplicate }?.status
+                                ?: ImportStatus.InternalDuplicate
+                            item(key = "duplicate-group:$groupKey") {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(LegadoTheme.colorScheme.surfaceContainer)
+                                        .padding(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(LegadoTheme.colorScheme.surfaceContainerHigh)
+                                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        ImportStatusChip(status = groupStatus, onClick = {})
+                                        AppText(text = "  (${groupItems.size})")
+                                    }
+                                    SmallPlainButton(
+                                        text = if (expanded) collapseLabel else expandLabel,
+                                        onClick = {
+                                            expandedDuplicateGroups = if (expanded) {
+                                                expandedDuplicateGroups - groupKey
+                                            } else {
+                                                expandedDuplicateGroups + groupKey
+                                            }
+                                        },
+                                    )
+                                    }
+                                    visibleItems.forEach { itemWrapper ->
+                                        val index = currentState.items.indexOfFirst {
+                            it.originalIndex == itemWrapper.originalIndex
+                        }
+                                        val canSelect = itemCanSelect(itemWrapper)
+                                        ImportItemRow(
                             title = itemTitle(itemWrapper.data),
                             subtitle = itemConflictSubtitle(itemWrapper),
                             isSelected = itemWrapper.isSelected,
@@ -287,13 +353,39 @@ fun <T> BatchImportDialog(
                                 infoIndex = index
                             },
                             decision = itemWrapper.decision,
-                            decisionLabel = itemDecisionLabel(itemWrapper.decision),
+                            decisionLabel = itemDecisionLabel(itemWrapper, itemWrapper.decision),
+                            decisionEnabled = itemDecisionEnabled(itemWrapper),
                             canKeepBoth = itemCanKeepBoth(itemWrapper),
                             onDecisionClick = onSetItemDecision?.let { callback ->
-                                { decision -> callback(index, decision) }
+                                { _ -> callback(index, onNextItemDecision(itemWrapper, itemWrapper.decision)) }
                             },
                             isSelectable = canSelect,
-                        )
+                            isDuplicateCandidate = isDuplicateGroup && itemWrapper.status == ImportStatus.InternalDuplicate,
+                                        )
+                                    }
+                                }
+                            }
+                        } else visibleItems.forEach { itemWrapper ->
+                        item(key = "row:${itemWrapper.originalIndex}") {
+                            val index = currentState.items.indexOfFirst { it.originalIndex == itemWrapper.originalIndex }
+                            val canSelect = itemCanSelect(itemWrapper)
+                            ImportItemRow(
+                                title = itemTitle(itemWrapper.data),
+                                subtitle = itemConflictSubtitle(itemWrapper),
+                                isSelected = itemWrapper.isSelected,
+                                status = itemWrapper.status,
+                                onClick = { if (canSelect) onToggleItem(index) else onItemBlockedClick(itemWrapper) },
+                                onInfoClick = { onItemInfoClick(index); infoIndex = index },
+                                decision = itemWrapper.decision,
+                                decisionLabel = itemDecisionLabel(itemWrapper, itemWrapper.decision),
+                                decisionEnabled = itemDecisionEnabled(itemWrapper),
+                                canKeepBoth = itemCanKeepBoth(itemWrapper),
+                                onDecisionClick = onSetItemDecision?.let { callback ->
+                                    { _ -> callback(index, onNextItemDecision(itemWrapper, itemWrapper.decision)) }
+                                },
+                                isSelectable = canSelect,
+                            )
+                        }
                     }
                 }
             }
@@ -320,7 +412,7 @@ fun <T> BatchImportDialog(
                 FastScrollLazyColumn(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(LocalConfiguration.current.screenHeightDp.dp * 0.28f),
+                        .height(LocalConfiguration.current.screenHeightDp.dp * 0.2f),
                     state = detailListState,
                     contentPadding = PaddingValues(vertical = 4.dp),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
@@ -342,6 +434,8 @@ fun <T> BatchImportDialog(
         dismissText = stringResource(android.R.string.cancel),
         onDismiss = { infoIndex = null },
     )
+}
+
 }
 
 @SuppressLint("ConfigurationScreenWidthHeight")
@@ -433,6 +527,8 @@ fun ImportItemRow(
     onDecisionClick: ((ImportDecision) -> Unit)? = null,
     canKeepBoth: Boolean = true,
     isSelectable: Boolean = true,
+    isDuplicateCandidate: Boolean = false,
+    decisionEnabled: Boolean = true,
 ) {
     SelectionItemCard(
         title = title,
@@ -440,54 +536,26 @@ fun ImportItemRow(
         subtitle = subtitle,
         isSelected = isSelected,
         inSelectionMode = isSelectable,
+        modifier = if (isDuplicateCandidate) Modifier.padding(start = 16.dp) else Modifier,
         onToggleSelection = onClick,
-        containerColor = LegadoTheme.colorScheme.onSheetContent,
         trailingAction = {
-            AppText(
-                text = when (status) {
-                    ImportStatus.New -> stringResource(R.string.import_status_new)
-                    ImportStatus.Update -> stringResource(R.string.import_status_update)
-                    ImportStatus.Existing -> stringResource(R.string.import_status_existing)
-                    ImportStatus.RawSourceKeyConflict -> stringResource(R.string.import_status_raw_source_key_conflict)
-                    ImportStatus.NormalizedConflict -> stringResource(R.string.import_status_normalized_conflict)
-                    ImportStatus.HostConflict -> stringResource(R.string.import_status_host_conflict)
-                    ImportStatus.InternalDuplicate -> stringResource(R.string.import_status_internal_duplicate)
-                    ImportStatus.InvalidUrl -> stringResource(R.string.import_status_invalid_url)
-                    ImportStatus.InvalidPattern -> stringResource(R.string.import_status_invalid_pattern)
-                    ImportStatus.MissingSourceKey -> stringResource(R.string.import_status_missing_source_key)
-                    ImportStatus.IncompleteImport -> stringResource(R.string.import_status_incomplete_import)
-                    ImportStatus.IncompleteLocal -> stringResource(R.string.import_status_incomplete_local)
-                    ImportStatus.Error -> stringResource(R.string.import_status_error)
-                },
-                style = LegadoTheme.typography.labelMedium,
-                color = when (status) {
-                    ImportStatus.New -> LegadoTheme.colorScheme.primary
-                    ImportStatus.Update -> LegadoTheme.colorScheme.secondary
-                    ImportStatus.Error -> LegadoTheme.colorScheme.error
-                    ImportStatus.NormalizedConflict,
-                    ImportStatus.HostConflict,
-                    ImportStatus.InternalDuplicate,
-                    ImportStatus.IncompleteImport,
-                    ImportStatus.IncompleteLocal -> LegadoTheme.colorScheme.secondary
-                    ImportStatus.InvalidUrl, ImportStatus.InvalidPattern, ImportStatus.MissingSourceKey -> LegadoTheme.colorScheme.error
-                    else -> LegadoTheme.colorScheme.outline
-                },
-                modifier = Modifier.padding(end = 4.dp)
-            )
+            ImportStatusChip(status = status, onClick = onInfoClick)
 
             if (decisionLabel != null && isSelectable) {
                 SmallPlainButton(
                     onClick = {
                         val next = when (decision) {
+                            // 冲突项优先在“使用导入”和“保留本地”之间切换；
+                            // 允许并存时再进入“两者保留”，最后才是跳过。
                             ImportDecision.KeepLocal -> ImportDecision.UseImport
-                            ImportDecision.UseImport -> if (canKeepBoth) ImportDecision.KeepBoth else ImportDecision.Skip
+                            ImportDecision.UseImport -> ImportDecision.KeepLocal
                             ImportDecision.KeepBoth -> ImportDecision.Skip
-                            ImportDecision.Skip, null -> ImportDecision.KeepLocal
+                            ImportDecision.Skip, null -> if (canKeepBoth) ImportDecision.KeepBoth else ImportDecision.KeepLocal
                         }
                         onDecisionClick?.invoke(next)
                     },
                     text = decisionLabel,
-                    enabled = onDecisionClick != null &&
+                    enabled = decisionEnabled && onDecisionClick != null &&
                         status != ImportStatus.InvalidUrl &&
                         status != ImportStatus.InvalidPattern &&
                         status != ImportStatus.MissingSourceKey &&
@@ -504,6 +572,52 @@ fun ImportItemRow(
         }
     )
 }
+
+@Composable
+internal fun ImportStatusChip(
+    status: ImportStatus,
+    onClick: () -> Unit,
+) {
+    val tone = status.tone()
+    val labelColor = when (tone) {
+        ImportStatusTone.Primary ->
+            LegadoTheme.colorScheme.primary
+        ImportStatusTone.Warning ->
+            LegadoTheme.colorScheme.tertiary
+        ImportStatusTone.Info ->
+            LegadoTheme.colorScheme.secondary
+        ImportStatusTone.Muted ->
+            LegadoTheme.colorScheme.outline
+        ImportStatusTone.Secondary ->
+            LegadoTheme.colorScheme.onSurfaceVariant
+        ImportStatusTone.Error ->
+            LegadoTheme.colorScheme.error
+    }
+    SmallPlainButton(
+        onClick = onClick,
+        text = status.labelText(),
+        contentDescription = status.labelText(),
+        contentColor = labelColor,
+    )
+}
+
+@Composable
+internal fun ImportStatus.labelText(): String = stringResource(
+    when (this) {
+        ImportStatus.New -> R.string.import_status_new
+        ImportStatus.Update -> R.string.import_status_update
+        ImportStatus.Existing -> R.string.import_status_existing
+        ImportStatus.RawSourceKeyConflict -> R.string.import_status_raw_source_key_conflict
+        ImportStatus.NormalizedConflict -> R.string.import_status_normalized_conflict
+        ImportStatus.HostConflict -> R.string.import_status_host_conflict
+        ImportStatus.InternalDuplicate -> R.string.import_status_internal_duplicate
+        ImportStatus.InvalidUrl -> R.string.import_status_invalid_url
+        ImportStatus.InvalidPattern -> R.string.import_status_invalid_pattern
+        ImportStatus.MissingSourceKey -> R.string.import_status_missing_source_key
+        ImportStatus.IncompleteImport -> R.string.import_status_incomplete_import
+        ImportStatus.IncompleteLocal -> R.string.import_status_incomplete_local
+    }
+)
 
 private fun Any?.toImportJsonObject(): JsonObject? {
     return GSON.toJsonTree(this).takeIf { it.isJsonObject }?.asJsonObject

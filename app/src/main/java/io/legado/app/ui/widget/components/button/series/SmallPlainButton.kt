@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import io.legado.app.ui.theme.LegadoTheme
@@ -22,7 +23,8 @@ fun SmallPlainButton(
     selected: Boolean = false,
     icon: ImageVector? = null,
     text: String? = null,
-    contentDescription: String? = null
+    contentDescription: String? = null,
+    contentColor: Color = LegadoTheme.colorScheme.onSurfaceVariant,
 ) {
     SeriesButton(
         onClick = onClick,
@@ -33,7 +35,7 @@ fun SmallPlainButton(
         size = if (text == null) smallContainerSize() else null,
         enforceMinimumInteractiveSize = false,
         shape = SmallButtonShape,
-        contentColor = LegadoTheme.colorScheme.onSurfaceVariant
+        contentColor = contentColor
     ) { contentColor ->
         SeriesButtonContent(
             icon = icon,

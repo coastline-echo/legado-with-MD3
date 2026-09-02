@@ -46,17 +46,13 @@ fun normalizeBookSourceUrl(value: String): BookSourceUrlIdentity? {
         } ?: authorityHost
     }.lowercase(Locale.ROOT)
     if (host.isEmpty()) return null
+    // bookSourceUrl 仅作为书源身份，不是请求地址；身份比较只保留协议、主机和显式端口，
+    // 忽略路径、查询、Fragment 及认证信息。
     val normalizedAuthority = buildString {
-        uri.userInfo?.let { append(it).append('@') }
         if (host.contains(':')) append('[').append(host).append(']') else append(host)
         if (uri.port != -1) append(':').append(uri.port)
     }
-    val path = uri.rawPath.orEmpty().trimEnd('/')
-    val normalized = buildString {
-        append(scheme.lowercase(Locale.ROOT)).append("://").append(normalizedAuthority)
-        if (path.isNotEmpty()) append(path)
-        uri.rawQuery?.let { append('?').append(it) }
-    }
+    val normalized = scheme.lowercase(Locale.ROOT) + "://" + normalizedAuthority
     return BookSourceUrlIdentity(normalized, host)
 }
 
@@ -72,6 +68,19 @@ fun isInvalidBookSourceImportPattern(value: String): Boolean =
     value.contains(Regex("^https\\?://", RegexOption.IGNORE_CASE)) ||
         value.contains("(?!") || value.contains(".*")
 
+/** 普通自定义书源主键，不参与 URL 规范化但可作为稳定存储键。 */
+fun isCustomBookSourceKey(value: String): Boolean {
+    val key = value.trim()
+    if (key.isEmpty() || isInvalidBookSourceImportPattern(key)) return false
+    if (key.any { it.isWhitespace() || it.isISOControl() }) return false
+    if (Regex("^[A-Za-z][A-Za-z0-9+.-]*://").containsMatchIn(key)) return false
+    // 历史数据允许使用任意无空白的自定义标识（包括中文、点号和下划线）。
+    // 仅排除明显属于 URL/模板语法的值，避免破坏旧书源主键兼容性。
+    // 自定义书源键允许使用 # 后缀（例如 DQuestQBall#001）。
+    // 这类值不是 URL，不应因为片段分隔符而被误判为无效地址。
+    return !key.contains('/') && !key.contains('?')
+}
+
 enum class BookSourceUrlConflict {
     None, Exact, Normalized, SameHost, Invalid
 }
@@ -80,8 +89,13 @@ fun classifyBookSourceUrlConflict(
     incoming: String,
     existingUrls: Collection<String>,
 ): BookSourceUrlConflict {
-    val incomingIdentity = normalizeBookSourceUrl(incoming) ?: return BookSourceUrlConflict.Invalid
     existingUrls.forEach { if (it == incoming) return BookSourceUrlConflict.Exact }
+    val incomingIdentity = normalizeBookSourceUrl(incoming)
+        ?: return if (isCustomBookSourceKey(incoming)) {
+            BookSourceUrlConflict.None
+        } else {
+            BookSourceUrlConflict.Invalid
+        }
     val existingIdentities = existingUrls.mapNotNull(::normalizeBookSourceUrl)
     if (existingIdentities.any { it.normalizedUrl == incomingIdentity.normalizedUrl }) {
         return BookSourceUrlConflict.Normalized

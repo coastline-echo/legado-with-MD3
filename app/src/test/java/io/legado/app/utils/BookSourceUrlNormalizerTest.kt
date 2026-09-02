@@ -14,8 +14,8 @@ class BookSourceUrlNormalizerTest {
         assertEquals("api.example.com", identity?.host)
     }
 
-    @Test fun preservesProtocolPortPathAndQuery() {
-        assertEquals("http://example.com/path?a=/", normalizeBookSourceUrl("http://example.com/path?a=/")?.normalizedUrl)
+    @Test fun identityIgnoresPathQueryAndFragment() {
+        assertEquals("http://example.com", normalizeBookSourceUrl("http://example.com/path?a=/#fragment")?.normalizedUrl)
         assertNotEquals(
             normalizeBookSourceUrl("http://example.com/path?a=1"),
             normalizeBookSourceUrl("https://example.com/path?a=1")
@@ -24,9 +24,9 @@ class BookSourceUrlNormalizerTest {
             normalizeBookSourceUrl("http://example.com:80/path"),
             normalizeBookSourceUrl("http://example.com:81/path")
         )
-        assertNotEquals(
-            normalizeBookSourceUrl("http://example.com/a"),
-            normalizeBookSourceUrl("http://example.com/b")
+        assertEquals(
+            normalizeBookSourceUrl("http://user:pass@example.com/a"),
+            normalizeBookSourceUrl("http://example.com/b"),
         )
     }
 
@@ -37,9 +37,17 @@ class BookSourceUrlNormalizerTest {
         assertNull(normalizeBookSourceUrl("https?://api.example.com/(?!.*newsearch)."))
     }
 
+    @Test fun acceptsCustomSourceKeysWithoutUrlNormalization() {
+        assertTrue(isCustomBookSourceKey("my-source-001"))
+        assertTrue(isCustomBookSourceKey("DQuestQBall#001"))
+        assertNull(normalizeBookSourceUrl("my-source-001"))
+        assertNull(normalizeBookSourceUrl("DQuestQBall#001"))
+        assertFalse(isCustomBookSourceKey("https?://example.com/.*"))
+    }
+
     @Test fun usesNormalizedUrlForUrlDuplicateKeyAndRawValueForNameKey() {
         assertEquals(
-            "https://api.example.com/search",
+            "https://api.example.com",
             bookSourceImportDuplicateKey(" HTTPS://API.Example.com/search/##已校验"),
         )
         assertEquals("小说站A", bookSourceImportDuplicateKey("小说站A"))
@@ -51,7 +59,7 @@ class BookSourceUrlNormalizerTest {
             bookSourceImportDuplicateKey("https://api.example.com:8443/search"),
             bookSourceImportDuplicateKey("https://api.example.com/search"),
         )
-        assertNotEquals(
+        assertEquals(
             bookSourceImportDuplicateKey("https://api.example.com/search?a=1"),
             bookSourceImportDuplicateKey("https://api.example.com/search?a=2"),
         )
@@ -65,7 +73,7 @@ class BookSourceUrlNormalizerTest {
 
     @Test fun normalizesIpv6WithoutTreatingColonsAsPortSeparators() {
         assertEquals(
-            "https://[2001:db8::1]/search",
+            "https://[2001:db8::1]",
             normalizeBookSourceUrl("https://[2001:DB8::1]/search")?.normalizedUrl,
         )
         assertEquals("2001:db8::1", normalizeBookSourceUrl("https://[2001:DB8::1]/search")?.host)
@@ -80,7 +88,7 @@ class BookSourceUrlNormalizerTest {
     @Test fun acceptsLegacyBookSourceAddressesForImport() {
         assertEquals("https://novel.html5.qq.com", normalizeBookSourceUrl("novel.html5.qq.com")?.normalizedUrl)
         assertEquals(
-            "http://m.gulongbbs.com/wuxia",
+            "http://m.gulongbbs.com",
             normalizeBookSourceUrl("http://m.gulongbbs.com/wuxia/")?.normalizedUrl
         )
         assertEquals("http://m.zhangyue.com", normalizeBookSourceUrl("http://m.zhangyue.com")?.normalizedUrl)
@@ -93,7 +101,30 @@ class BookSourceUrlNormalizerTest {
     @Test fun classifiesConflictByFullHostName() {
         val local = listOf("http://api.example.com/")
         assertEquals(BookSourceUrlConflict.Normalized, classifyBookSourceUrlConflict("http://api.example.com", local))
-        assertEquals(BookSourceUrlConflict.SameHost, classifyBookSourceUrlConflict("http://api.example.com/books", local))
+        assertEquals(BookSourceUrlConflict.Normalized, classifyBookSourceUrlConflict("http://api.example.com/books", local))
         assertEquals(BookSourceUrlConflict.None, classifyBookSourceUrlConflict("http://www.example.com", local))
+    }
+
+    @Test fun resolvesRelativeSearchAgainstFullBookSourcePath() {
+        assertEquals(
+            "https://example.com/books/search?kw={key}",
+            normalizeSearchUrlHint("search?kw={{key}}", "https://example.com/books/")
+        )
+    }
+
+    @Test fun ignoresEmbeddedJsSearchTemplates() {
+        val dynamic = "{{url=source.getKey(); cookie.removeCookie(url) java.ajax(url).match(/search.*action=\"(.+?)\"/)[1]}}?searchkey={{key}}"
+        assertNull(normalizeSearchUrlHint(dynamic, "http://www.xs55.org"))
+    }
+
+    @Test fun classifiesCustomKeysByExactMatchOnly() {
+        assertEquals(
+            BookSourceUrlConflict.None,
+            classifyBookSourceUrlConflict("my-source", listOf("other-source")),
+        )
+        assertEquals(
+            BookSourceUrlConflict.Exact,
+            classifyBookSourceUrlConflict("my-source", listOf("my-source")),
+        )
     }
 }

@@ -3,13 +3,17 @@ package io.legado.app.ui.widget.components.importComponents
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.Stable
 import kotlinx.collections.immutable.ImmutableList
+import kotlinx.collections.immutable.ImmutableMap
+import kotlinx.collections.immutable.persistentMapOf
 import kotlinx.collections.immutable.persistentListOf
 
-// 单个条目的状态包装
+/** 导入预览中的单条记录，集中保存判重结果、选择状态和冲突处理决策。 */
 @Stable
 data class ImportItemWrapper<T>(
     val data: T,// 具体的数据对象（替换规则、书源等）
     val oldData: T? = null,
+    /** 本地冲突候选的原始标识，避免规范化索引丢失其他书源。 */
+    val localCandidateKeys: ImmutableList<String> = persistentListOf(),
     val isSelected: Boolean = true,
     val isSelectable: Boolean = true,
     val canKeepBoth: Boolean = true,
@@ -19,8 +23,11 @@ data class ImportItemWrapper<T>(
     val host: String? = null,
     /** 弱重复提示；不会单独改变书源身份或最终写入决策。 */
     val searchUrlHint: String? = null,
+    val matchedSearchUrls: ImmutableList<String> = persistentListOf(),
     val decision: ImportDecision? = null,
     val localMetadata: ImportLocalMetadata? = null,
+    /** 每个本地冲突候选的引用和数据状态。 */
+    val localCandidateMetadata: ImmutableMap<String, ImportLocalMetadata> = persistentMapOf(),
     /** 导入文件中与当前条目使用相同地址的其他条目。 */
     val duplicateItems: ImmutableList<ImportDuplicateItem> = persistentListOf(),
     /** 导入文件内用于连续展示的书源身份。 */
@@ -66,27 +73,54 @@ enum class ImportConflictReason {
     ExistingUrl,
 }
 
-// 导入状态枚举
 enum class ImportStatus {
-    New,      // 新增 绿
-    Update,   // 更新 黄
-    Existing, // 已有 灰
-    RawSourceKeyConflict,
-    NormalizedConflict,
-    HostConflict,
-    InternalDuplicate,
-    InvalidUrl,
-    InvalidPattern,
-    MissingSourceKey,
-    IncompleteImport,
-    IncompleteLocal,
-    Error     // 错误 红
+    New, // 新书源：主题主色；GR主题下为绿色
+    Update, // 导入项有更新：黄色
+    Existing, // 本地已有且无更新：灰色
+    RawSourceKeyConflict, // 书源标识冲突：红色
+    NormalizedConflict, // 地址规范化后可能冲突：蓝色
+    HostConflict, // 同站点提示：灰色变体
+    InternalDuplicate, // 导入文件内重复：黄色
+    InvalidUrl, // 地址无效：红色
+    InvalidPattern, // 地址格式错误：红色
+    MissingSourceKey, // 缺少书源标识：红色
+    IncompleteImport, // 导入规则较少：灰色变体
+    IncompleteLocal, // 本地规则较少：灰色变体
 }
 
-// 整个导入流程的 UI State
+enum class ImportStatusTone {
+    Primary,
+    Warning,
+    Info,
+    Muted,
+    Secondary,
+    Error,
+}
+
+fun ImportStatus.tone(): ImportStatusTone = when (this) {
+    ImportStatus.New -> ImportStatusTone.Primary
+    ImportStatus.Update -> ImportStatusTone.Warning
+    ImportStatus.RawSourceKeyConflict -> ImportStatusTone.Error
+    ImportStatus.NormalizedConflict -> ImportStatusTone.Info
+    ImportStatus.HostConflict -> ImportStatusTone.Secondary
+    ImportStatus.IncompleteImport,
+    ImportStatus.IncompleteLocal -> ImportStatusTone.Secondary
+    ImportStatus.Existing -> ImportStatusTone.Info
+    ImportStatus.InternalDuplicate -> ImportStatusTone.Warning
+    ImportStatus.InvalidUrl,
+    ImportStatus.InvalidPattern,
+    ImportStatus.MissingSourceKey -> ImportStatusTone.Error
+}
+
+/** 整个批量导入流程的 UI 状态；Success 中的 items 是唯一选择状态源。 */
 sealed interface BaseImportUiState<out T> {
     data object Idle : BaseImportUiState<Nothing>
-    data class Loading(val message: String? = null) : BaseImportUiState<Nothing>
+    data class Loading(
+        val message: String? = null,
+        val stage: String? = null,
+        val current: Int = 0,
+        val total: Int = 0,
+    ) : BaseImportUiState<Nothing>
     data class Error(val msg: String) : BaseImportUiState<Nothing>
     @Stable
     data class Success<T>(
@@ -98,6 +132,8 @@ sealed interface BaseImportUiState<out T> {
         val keepOriginalGroup: Boolean = false,
         val keepOriginalEnable: Boolean = false,
         val customGroup: String? = null,
-        val isAddGroup: Boolean = false
+        val isAddGroup: Boolean = false,
+        /** 文件内重复项数量（重复项在主列表中折叠后仍用于汇总统计）。 */
+        val internalDuplicateCount: Int = 0,
     ) : BaseImportUiState<T>
 }

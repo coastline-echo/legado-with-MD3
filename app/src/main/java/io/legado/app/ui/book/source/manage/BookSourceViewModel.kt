@@ -1,6 +1,7 @@
 package io.legado.app.ui.book.source.manage
 
 import android.app.Application
+import io.legado.app.R
 import android.net.Uri
 import android.text.TextUtils
 import androidx.core.net.toUri
@@ -18,14 +19,13 @@ import io.legado.app.domain.gateway.BookSourceCheckFailure
 import io.legado.app.domain.gateway.BookSourceCheckGateway
 import io.legado.app.domain.gateway.BookSourceCheckResult
 import io.legado.app.domain.gateway.BookSourceCheckStatus
-import io.legado.app.domain.gateway.CheckSourceSettings
 import io.legado.app.domain.gateway.CheckSourceSettingsGateway
 import io.legado.app.domain.gateway.OtherSettingsGateway
 import io.legado.app.help.book.ContentProcessor
 import io.legado.app.domain.usecase.BookSourceDedupUseCase
-import io.legado.app.domain.usecase.BookSourceMatchType
 import io.legado.app.domain.usecase.ChangeBookSourceUseCase
 import io.legado.app.domain.usecase.ChangeSourceMigrationOptions
+import io.legado.app.domain.usecase.BatchChangeBookSourceResult
 import io.legado.app.help.http.decompressed
 import io.legado.app.help.http.newCallResponseBody
 import io.legado.app.help.http.okHttpClient
@@ -42,7 +42,9 @@ import io.legado.app.utils.NetworkUtils
 import io.legado.app.utils.BookSourceUrlConflict
 import io.legado.app.utils.bookSourceImportDuplicateKey
 import io.legado.app.utils.isInvalidBookSourceImportPattern
+import io.legado.app.utils.isCustomBookSourceKey
 import io.legado.app.utils.normalizeBookSourceUrl
+import io.legado.app.utils.normalizeSearchUrlHint
 import io.legado.app.utils.fromJsonArray
 import io.legado.app.utils.fromJsonObject
 import io.legado.app.utils.inputStream
@@ -52,8 +54,12 @@ import io.legado.app.utils.isJsonObject
 import io.legado.app.utils.isUri
 import io.legado.app.utils.splitNotBlank
 import kotlinx.collections.immutable.toImmutableList
+import kotlinx.collections.immutable.toImmutableMap
 import kotlinx.collections.immutable.toImmutableSet
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -99,10 +105,6 @@ class BookSourceViewModel(
     private val enabledOverrides = MutableStateFlow<Map<String, Boolean>>(emptyMap())
     private val importState =
         MutableStateFlow<BaseImportUiState<BookSource>>(BaseImportUiState.Idle)
-    private val dedupGroups = MutableStateFlow<List<BookSourceDedupGroupUi>>(emptyList())
-    private val dedupScanning = MutableStateFlow(false)
-    private val dedupRetained = MutableStateFlow<Set<String>>(emptySet())
-    private val dedupIgnored = MutableStateFlow<Set<String>>(emptySet())
     private val deletePreview = MutableStateFlow<BookSourceDeletePreviewUi?>(null)
     private val _effects = MutableSharedFlow<BookSourceEffect>(extraBufferCapacity = 16)
     val effects = _effects.asSharedFlow()
@@ -234,22 +236,6 @@ class BookSourceViewModel(
         val enabledOverrides: Map<String, Boolean>,
     )
 
-    private val dedupState = combine(
-        dedupGroups,
-        dedupScanning,
-        dedupRetained,
-        dedupIgnored,
-    ) { groups, scanning, retained, ignored ->
-        DedupState(groups, scanning, retained, ignored)
-    }
-
-    private data class DedupState(
-        val groups: List<BookSourceDedupGroupUi>,
-        val scanning: Boolean,
-        val retained: Set<String>,
-        val ignored: Set<String>,
-    )
-
     private val baseUiState = combine(
         listState,
         importState,
@@ -281,19 +267,8 @@ class BookSourceViewModel(
         )
     }
 
-    val uiState = combine(baseUiState, dedupState, deletePreview) { state, dedup, deleting ->
-        state.copy(
-            dedupGroups = dedup.groups.map { group ->
-                group.copy(
-                    ignored = group.sources.any { it.sourceUrl in dedup.ignored },
-                    sources = group.sources.map { source ->
-                        source.copy(retained = source.sourceUrl in dedup.retained)
-                    }.toImmutableList(),
-                )
-            }.toImmutableList(),
-            dedupScanning = dedup.scanning,
-            deletePreview = deleting,
-        )
+    val uiState = combine(baseUiState, deletePreview) { state, deleting ->
+        state.copy(deletePreview = deleting)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), BookSourceUiState())
 
     fun onIntent(intent: BookSourceIntent) {
@@ -371,36 +346,56 @@ class BookSourceViewModel(
             }
 
             BookSourceIntent.CancelCheck -> _effects.tryEmit(BookSourceEffect.CancelCheck)
-            BookSourceIntent.ScanDuplicateSources -> scanDuplicateSources()
-            is BookSourceIntent.ToggleDedupRetained -> dedupRetained.update {
-                if (intent.sourceUrl in it) it - intent.sourceUrl else it + intent.sourceUrl
-            }
-            is BookSourceIntent.IgnoreDedupGroup -> dedupIgnored.update {
-                if (intent.sourceUrl in it) it - intent.sourceUrl else it + intent.sourceUrl
-            }
             is BookSourceIntent.Import -> importSources(intent.text)
             is BookSourceIntent.Export -> exportSources(intent.uri, intent.ids)
             is BookSourceIntent.Upload -> uploadSources(intent.ids)
             is BookSourceIntent.ToggleImportItem -> updateImportItems { items ->
-                items.mapIndexed { index, item ->
-                    if (index == intent.index && item.isSelectable) {
-                        item.copy(isSelected = !item.isSelected)
-                    } else item
+                val target = items.getOrNull(intent.index)
+                if (target == null || !target.isSelectable) items else items.mapIndexed { index, item ->
+                    when {
+                        index == intent.index -> item.copy(
+                            isSelected = !item.isSelected,
+                            decision = if (!item.isSelected) ImportDecision.UseImport else ImportDecision.Skip,
+                        )
+                        target.duplicateGroupKey != null &&
+                            item.duplicateGroupKey == target.duplicateGroupKey &&
+                            !target.isSelected -> item.copy(isSelected = false, decision = ImportDecision.Skip)
+                        else -> item
+                    }
                 }
             }
 
             is BookSourceIntent.ToggleImportAll -> updateImportItems { items ->
-                items.map {
-                    it.copy(
-                        isSelected = intent.selected && it.isSelectable
-                    )
+                if (!intent.selected) items.map { it.copy(isSelected = false) }
+                else {
+                    // 全选时按导入文件内重复组收敛，保留预先计算的推荐主项；
+                    // 不依赖当前列表排序，重复候选统一取消选中。
+                    val recommendedByGroup = items
+                        .filter { it.isSelectable && it.status != ImportStatus.InternalDuplicate }
+                        .groupBy { it.duplicateGroupKey }
+                        .mapValues { (_, group) -> group.maxWithOrNull(
+                            compareBy<ImportItemWrapper<BookSource>> { it.valueScore }
+                                .thenBy { it.originalIndex }
+                        )?.originalIndex }
+                    items.map { item ->
+                        val duplicate = item.status == ImportStatus.InternalDuplicate
+                        val selected = item.isSelectable && !duplicate &&
+                            (item.duplicateGroupKey == null || recommendedByGroup[item.duplicateGroupKey] == item.originalIndex)
+                        item.copy(
+                            isSelected = selected,
+                            decision = if (selected) ImportDecision.UseImport else if (duplicate) ImportDecision.Skip else item.decision,
+                        )
+                    }
                 }
             }
 
             is BookSourceIntent.SetImportDecision -> updateImportItems { items ->
+                val target = items.getOrNull(intent.index)
                 items.mapIndexed { index, item ->
                     if (index == intent.index && item.isSelectable) {
-                        val decision = intent.decision.takeUnless {
+                        val decision = intent.decision
+                            .takeUnless { item.oldData == null && it == ImportDecision.KeepLocal }
+                            .takeUnless {
                             it == ImportDecision.KeepBoth && !item.canKeepBoth
                         } ?: ImportDecision.Skip
                         item.copy(
@@ -408,19 +403,48 @@ class BookSourceViewModel(
                             isSelected = decision == ImportDecision.UseImport ||
                                 decision == ImportDecision.KeepBoth,
                         )
+                    } else if (target?.duplicateGroupKey != null &&
+                        item.duplicateGroupKey == target.duplicateGroupKey &&
+                        item.originalIndex != target.originalIndex &&
+                        decisionSelectsImport(intent.decision)
+                    ) {
+                        item.copy(isSelected = false, decision = ImportDecision.Skip)
                     } else item
                 }
             }
 
             is BookSourceIntent.SetImportDecisionForAll -> updateImportItems { items ->
                 items.map { item ->
-                    if (!item.isSelectable) item else item.copy(
-                        decision = intent.decision.takeUnless {
-                            it == ImportDecision.KeepBoth && !item.canKeepBoth
-                        } ?: ImportDecision.Skip,
-                        isSelected = intent.decision == ImportDecision.UseImport ||
-                            (intent.decision == ImportDecision.KeepBoth && item.canKeepBoth),
-                    )
+                    if (!item.isSelectable) item else when (intent.decision) {
+                        ImportDecision.KeepLocal -> {
+                            if (item.oldData != null) {
+                                item.copy(decision = ImportDecision.KeepLocal, isSelected = false)
+                            } else {
+                                item.copy(decision = ImportDecision.Skip, isSelected = false)
+                            }
+                        }
+
+                        ImportDecision.UseImport -> {
+                            if (item.status == ImportStatus.InternalDuplicate) {
+                                item.copy(decision = ImportDecision.Skip, isSelected = false)
+                            } else {
+                                item.copy(decision = ImportDecision.UseImport, isSelected = true)
+                            }
+                        }
+
+                        ImportDecision.KeepBoth -> {
+                            if (item.oldData != null && item.canKeepBoth) {
+                                item.copy(decision = ImportDecision.KeepBoth, isSelected = true)
+                            } else {
+                                item.copy(decision = ImportDecision.Skip, isSelected = false)
+                            }
+                        }
+
+                        ImportDecision.Skip -> item.copy(
+                            decision = ImportDecision.Skip,
+                            isSelected = false,
+                        )
+                    }
                 }
             }
 
@@ -454,86 +478,54 @@ class BookSourceViewModel(
         }
     }
 
-    private fun scanDuplicateSources() {
-        if (dedupScanning.value) return
-        viewModelScope.launch(Dispatchers.IO) {
-            dedupScanning.value = true
-            runCatching { dedupUseCase.scan(checkGateway.state.value) }
-                .onSuccess { groups ->
-                    dedupGroups.value = groups.map { group ->
-                        BookSourceDedupGroupUi(
-                            matchType = group.matchType,
-                            sources = group.sources.map { profile ->
-                                BookSourceDedupSourceUi(
-                                    sourceUrl = profile.source.bookSourceUrl,
-                                    name = profile.source.bookSourceName,
-                                    enabled = profile.source.enabled,
-                                    referencedBookCount = profile.referencedBookCount,
-                                    score = profile.score,
-                                    reasons = profile.reasons.toImmutableList(),
-                                    hasCookie = profile.hasCookie,
-                                    hasVariablesOrCache = profile.hasVariablesOrCache,
-                                    rules = profile.rules,
-                                    retained = profile.source.bookSourceUrl in dedupRetained.value,
-                                )
-                            }.toImmutableList(),
-                            recommendedSourceUrl = group.recommendation.sourceUrl,
-                            ignored = group.sources.any { it.source.bookSourceUrl in dedupIgnored.value },
-                        )
-                    }
-                }
-                .onFailure {
-                    _effects.tryEmit(
-                        BookSourceEffect.ShowSnackbar(
-                            application.getString(io.legado.app.R.string.book_source_duplicate_scan_failed)
-                        )
-                    )
-                }
-            dedupScanning.value = false
-        }
-    }
-
     private fun prepareDelete(ids: Set<String>) {
         if (ids.isEmpty()) return
         viewModelScope.launch(Dispatchers.IO) {
-            val targetUrls = dedupGroups.value
-                .firstOrNull {
-                    it.matchType == BookSourceMatchType.NormalizedUrl &&
-                        it.sources.any { source -> source.sourceUrl in ids }
-                }
-                ?.sources
-                ?.map { it.sourceUrl }
-                ?.filterNot { it in ids }
-                ?.distinct()
-                .orEmpty()
             deletePreview.value = BookSourceDeletePreviewUi(
                 sourceUrls = ids.toImmutableSet(),
                 loading = true,
             )
+            // 删除预览只需要查找规范化 URL 相同的书源，避免触发完整重复检测扫描。
+            val selectedIdentities = ids.mapNotNull { normalizeBookSourceUrl(it)?.normalizedUrl }.toSet()
+            val targetUrls = if (selectedIdentities.isEmpty()) {
+                emptyList()
+            } else {
+                database.bookSourceDao.allUrls()
+                    .asSequence()
+                    .filter { sourceUrl ->
+                        sourceUrl !in ids &&
+                            normalizeBookSourceUrl(sourceUrl)?.normalizedUrl in selectedIdentities
+                    }
+                    .distinct()
+                    .toList()
+            }
             val previews = ids.mapNotNull { dedupUseCase.previewDelete(it) }
             deletePreview.value = BookSourceDeletePreviewUi(
                 sourceUrls = previews.map { it.source.bookSourceUrl }.toImmutableSet(),
                 referencedBookCount = previews.sumOf { it.referencedBooks.size },
                 hasCookie = previews.any { it.hasCookie },
                 hasVariablesOrCache = previews.any { it.hasVariablesOrCache },
-                recommendedTargetSourceUrl = dedupGroups.value
-                    .firstOrNull {
-                        it.matchType == BookSourceMatchType.NormalizedUrl &&
-                            it.sources.any { source -> source.sourceUrl in ids }
-                    }
-                    ?.sources
-                    ?.firstOrNull { it.sourceUrl !in ids }
-                    ?.sourceUrl,
+                cookieUrls = previews.flatMap { it.cookieUrls }.distinct().toImmutableList(),
+                sharedCookieSourceUrls = previews.flatMap { it.sharedCookieSourceUrls }.distinct().toImmutableList(),
+                sourceDataKeys = previews.flatMap { it.sourceDataKeys }.distinct().toImmutableList(),
+                sourceDataItems = previews.flatMap { it.sourceDataItems }.toImmutableList(),
+                recommendedTargetSourceUrl = targetUrls.firstOrNull(),
                 targetSourceUrls = targetUrls.toImmutableList(),
             )
         }
     }
 
     private fun confirmDirectDelete() {
-        val ids = deletePreview.value?.sourceUrls ?: return
+        val preview = deletePreview.value ?: return
+        if (preview.hasCookie || preview.hasVariablesOrCache || preview.referencedBookCount > 0) {
+            _effects.tryEmit(BookSourceEffect.ShowSnackbar(application.getString(io.legado.app.R.string.book_source_delete_requires_data_decision)))
+            return
+        }
+        val ids = preview.sourceUrls
         deletePreview.value = null
         launch {
             repository.deleteSourceParts(parts(ids))
+            checkGateway.clearResults(ids)
             selectedIds.update { it - ids }
         }
     }
@@ -552,24 +544,32 @@ class BookSourceViewModel(
                 return@launch
             }
             val books = preview.sourceUrls.flatMap { database.bookDao.getByOrigin(it) }
-            val result = changeBookSourceUseCase.batchChangeTo(
+            val prepared = changeBookSourceUseCase.prepareBatchChangeTo(
                 books = books,
                 source = target,
-                options = ChangeSourceMigrationOptions(),
                 onProgress = { _, _, _ -> },
             )
-            if (result.failedCount > 0) {
+            val result = if (prepared.canApply) {
+                runCatching {
+                    changeBookSourceUseCase.applyPreparedBatchChange(prepared, ChangeSourceMigrationOptions())
+                }.getOrElse { BatchChangeBookSourceResult(0, 1, 0) }
+            } else {
+                BatchChangeBookSourceResult(0, prepared.failedCount, prepared.skippedCount)
+            }
+            if (!result.canDeleteOriginalSource) {
                 _effects.emit(
                     BookSourceEffect.ShowSnackbar(
                         application.getString(
-                            io.legado.app.R.string.book_source_delete_change_failed,
+                            io.legado.app.R.string.book_source_delete_change_incomplete,
                             result.failedCount,
+                            result.skippedCount,
                         )
                     )
                 )
                 return@launch
             }
             repository.deleteSourceParts(parts(preview.sourceUrls))
+            checkGateway.clearResults(preview.sourceUrls)
             selectedIds.update { it - preview.sourceUrls }
             deletePreview.value = null
             _effects.emit(
@@ -593,7 +593,6 @@ class BookSourceViewModel(
                 }
             }
             enabledOverrides.update { it - id }
-            if (dedupGroups.value.isNotEmpty()) scanDuplicateSources()
         }
     }
 
@@ -659,10 +658,15 @@ class BookSourceViewModel(
             items.subList(positions.min(), positions.max() + 1).map { it.id }.toSet()
     }
 
+    /** 解析导入内容、建立本地判重索引，并生成可交互的导入预览。 */
     private fun importSources(input: String) {
         importState.value = BaseImportUiState.Loading()
         launch {
             runCatching {
+                fun progress(stage: String, current: Int = 0, total: Int = 0) {
+                    importState.value = BaseImportUiState.Loading(stage = stage, current = current, total = total)
+                }
+                progress(application.getString(R.string.import_stage_read_file))
                 // 大文件读取、JSON 解析、数据库查询和冲突预览都在 IO 线程完成，
                 // 让每个阶段的 Loading 状态有机会在主线程重绘。
                 withContext(Dispatchers.IO) {
@@ -680,45 +684,52 @@ class BookSourceViewModel(
                         .bufferedReader()
                         .use { it.readText() }
                 } else input
+                progress(application.getString(R.string.import_stage_parse_content))
                 val sources = parseImportSources(text, application)
                 val settings = otherSettingsGateway.currentSettings
+                progress(application.getString(R.string.import_stage_build_index))
                 val localSources = repository.getAll()
+                val referenceCounts = database.bookDao.countByOrigins().associate { it.origin to it.count }
+                val cookieUrls = database.cookieDao.allUrls().toHashSet()
+                val cacheKeys = database.cacheDao.allKeys().toHashSet()
+                val variableCacheSources = cacheKeys.asSequence()
+                    // v_<书源地址>_<变量名> 的格式用于建立来源索引。
+                    .filter { it.startsWith("v_") }
+                    .mapNotNull { it.removePrefix("v_").substringBeforeLast('_', "").takeIf(String::isNotBlank) }
+                    .toHashSet()
                 val localByUrl = localSources.associateBy { it.bookSourceUrl }
                 val localIdentities = localSources.mapNotNull { normalizeBookSourceUrl(it.bookSourceUrl) }
                 val localNormalizedUrls = localIdentities.mapTo(hashSetOf()) { it.normalizedUrl }
                 val localHosts = localIdentities.mapTo(hashSetOf()) { it.host }
                 val localByNormalizedUrl = localSources.mapNotNull { source ->
                     normalizeBookSourceUrl(source.bookSourceUrl)?.normalizedUrl?.let { it to source }
-                }.toMap()
+                }.groupBy({ it.first }, { it.second })
                 val localByHost = localSources.mapNotNull { source ->
                     normalizeBookSourceUrl(source.bookSourceUrl)?.host?.let { it to source }
-                }.toMap()
+                }.groupBy({ it.first }, { it.second })
                 val localBySearchHint = localSources.mapNotNull { source ->
-                    normalizeSearchUrlHint(source.searchUrl)?.let { it to source }
-                }.toMap()
+                    normalizeSearchUrlHint(source.searchUrl, source.bookSourceUrl)?.let { it to source }
+                }.groupBy({ it.first }, { it.second })
                 val importEntries = sources.mapIndexed { index, source ->
                     ImportSourceEntry(
                         source = source,
                         originalIndex = index,
                         duplicateGroupKey = bookSourceImportDuplicateKey(source.bookSourceUrl),
                         valueScore = dedupUseCase.importValueScore(source),
-                        displayKeys = buildSet {
-                            normalizeImportDisplayName(source.bookSourceName)?.let(::add)
-                            source.bookSourceUrl.takeIf(String::isNotBlank)?.let { add("url:${bookSourceImportDuplicateKey(it)}") }
-                            normalizeSearchUrlHint(source.searchUrl)?.let { add("search:$it") }
-                        },
+                        lastUpdateTime = source.lastUpdateTime,
                     )
                 }
                 val displayGroupKeys = linkedMapOf<Int, String>()
-                val displayGroups = mutableListOf<MutableSet<Int>>()
-                importEntries.forEach { entry ->
-                    val matching = displayGroups.filter { group ->
-                        group.any { index -> importEntries[index].displayKeys.any(entry.displayKeys::contains) }
+                val displayGroups = groupBookSourceImportDisplay(
+                    importEntries.map { entry ->
+                        BookSourceImportDisplayEntry(
+                            index = entry.originalIndex,
+                            name = entry.source.bookSourceName,
+                            url = entry.source.bookSourceUrl,
+                            searchUrl = entry.source.searchUrl,
+                        )
                     }
-                    val group = matching.firstOrNull() ?: linkedSetOf<Int>().also(displayGroups::add)
-                    matching.drop(1).forEach { other -> group += other; displayGroups.remove(other) }
-                    group += entry.originalIndex
-                }
+                )
                 displayGroups.forEachIndexed { index, group ->
                     val label = group.asSequence()
                         .mapNotNull { importEntries[it].source.bookSourceName.trim().takeIf(String::isNotEmpty) }
@@ -727,7 +738,13 @@ class BookSourceViewModel(
                     group.forEach { displayGroupKeys[it] = "${label.lowercase(Locale.ROOT)}\u0000$index" }
                 }
                 val canonicalIndexes = importEntries.groupBy { it.duplicateGroupKey }
-                    .mapValues { (_, entries) -> entries.maxWithOrNull(compareBy<ImportSourceEntry> { it.valueScore }.thenByDescending { -it.originalIndex })?.originalIndex }
+                    .mapValues { (_, entries) ->
+                        entries.maxWithOrNull(
+                            compareBy<ImportSourceEntry> { it.lastUpdateTime }
+                                .thenBy { it.valueScore }
+                                .thenByDescending { -it.originalIndex }
+                        )?.originalIndex
+                    }
                 val duplicateGroupSizes = importEntries.groupingBy { it.duplicateGroupKey }.eachCount()
                 val duplicateItemsByKey = importEntries.groupBy { it.duplicateGroupKey }
                     .mapValues { (_, entries) ->
@@ -739,7 +756,10 @@ class BookSourceViewModel(
                             )
                         }.toImmutableList()
                     }
-                val wrappers = importEntries.map { entry ->
+                progress(application.getString(R.string.import_stage_check_duplicates), total = importEntries.size)
+                progress(application.getString(R.string.import_stage_prepare_details), total = importEntries.size)
+                val wrappers = importEntries.mapIndexed { index, entry ->
+                    if (index % 50 == 0) progress(application.getString(R.string.import_stage_prepare_details), index, importEntries.size)
                     val source = entry.source
                     val old = localByUrl[source.bookSourceUrl]
                     val identity = normalizeBookSourceUrl(source.bookSourceUrl)
@@ -748,46 +768,58 @@ class BookSourceViewModel(
                     // 只有原始或比较后的地址相同，才能认定为同一个存储书源。
                     // 仅主机名或搜索地址相同都只是提示，不能自动替换已有书源。
                     val conflict = when {
+                        identity == null && old != null -> BookSourceUrlConflict.Exact
+                        identity == null && isCustomBookSourceKey(source.bookSourceUrl) -> BookSourceUrlConflict.None
                         identity == null -> BookSourceUrlConflict.Invalid
                         old != null -> BookSourceUrlConflict.Exact
                         identity.normalizedUrl in localNormalizedUrls -> BookSourceUrlConflict.Normalized
                         identity.host in localHosts -> BookSourceUrlConflict.SameHost
                         else -> BookSourceUrlConflict.None
                     }
-                    val status = when {
-                        source.bookSourceUrl.isBlank() -> ImportStatus.MissingSourceKey
-                        isInvalidBookSourceImportPattern(source.bookSourceUrl) -> ImportStatus.InvalidPattern
-                        internalDuplicate -> ImportStatus.InternalDuplicate
-                        conflict == BookSourceUrlConflict.Normalized -> ImportStatus.NormalizedConflict
-                        conflict == BookSourceUrlConflict.SameHost -> ImportStatus.HostConflict
-                        old != null && !source.hasCoreRules() && old.hasCoreRules() -> ImportStatus.IncompleteImport
-                        old != null && source.hasCoreRules() && !old.hasCoreRules() -> ImportStatus.IncompleteLocal
-                        old == null -> ImportStatus.New
-                        old != null && identity == null -> ImportStatus.RawSourceKeyConflict
-                        source.lastUpdateTime > old.lastUpdateTime -> ImportStatus.Update
-                        else -> ImportStatus.Existing
-                    }
+                    val status = resolveBookSourceImportStatus(source, old, identity, internalDuplicate, conflict)
                     val comparisonSource = old ?: when (conflict) {
-                        BookSourceUrlConflict.Normalized -> identity?.normalizedUrl?.let(localByNormalizedUrl::get)
-                        BookSourceUrlConflict.SameHost -> identity?.host?.let(localByHost::get)
+                        BookSourceUrlConflict.Normalized -> identity?.normalizedUrl
+                            ?.let(localByNormalizedUrl::get)?.orEmpty()?.firstOrNull()
+                        BookSourceUrlConflict.SameHost -> identity?.host
+                            ?.let(localByHost::get)?.orEmpty()?.firstOrNull()
                         else -> null
                     }
-                    val searchUrlHint = normalizeSearchUrlHint(source.searchUrl)
-                        ?.let(localBySearchHint::get)
-                        ?.takeIf { old == null }
+                    val localCandidates = when (conflict) {
+                        BookSourceUrlConflict.Normalized -> identity?.normalizedUrl
+                            ?.let(localByNormalizedUrl::get).orEmpty()
+                        BookSourceUrlConflict.SameHost -> identity?.host
+                            ?.let(localByHost::get).orEmpty()
+                        else -> old?.let { listOf(it) }.orEmpty()
+                    }
+                    // 搜索入口只提供辅助证据，但预览必须保留该入口命中的全部本地候选，
+                    // 不能因 firstOrNull 丢失用户可选择的冲突对象。
+                    val searchCandidates = normalizeSearchUrlHint(source.searchUrl, source.bookSourceUrl)
+                        ?.let(localBySearchHint::get).orEmpty()
+                    val allLocalCandidates = (localCandidates + searchCandidates)
+                        .map { it.bookSourceUrl }
+                        .distinct()
+                        .toImmutableList()
+                    val localCandidateMetadata = localCandidates.associate { candidate ->
+                        candidate.bookSourceUrl to io.legado.app.ui.widget.components.importComponents.ImportLocalMetadata(
+                            bookReferenceCount = referenceCounts[candidate.bookSourceUrl] ?: 0,
+                            hasCookie = candidate.bookSourceUrl in cookieUrls,
+                            hasVariablesOrCache = candidate.bookSourceUrl.hasCachedSourceData(cacheKeys, variableCacheSources),
+                        )
+                    }.toImmutableMap()
+                    val searchUrlHint = normalizeSearchUrlHint(source.searchUrl, source.bookSourceUrl)
+                        ?.let(localBySearchHint::get)?.firstOrNull()
                     ImportItemWrapper(
                             data = source,
                             oldData = comparisonSource,
+                            localCandidateKeys = allLocalCandidates,
                             isSelected = status == ImportStatus.New ||
                                 status == ImportStatus.IncompleteLocal,
                             isSelectable = status != ImportStatus.InvalidUrl &&
                                 status != ImportStatus.InvalidPattern &&
-                                status != ImportStatus.MissingSourceKey &&
-                                status != ImportStatus.InternalDuplicate,
-                            canKeepBoth = status != ImportStatus.NormalizedConflict &&
-                                status != ImportStatus.RawSourceKeyConflict &&
-                                status != ImportStatus.InternalDuplicate &&
-                                (comparisonSource == null || comparisonSource.bookSourceUrl != source.bookSourceUrl),
+                                status != ImportStatus.MissingSourceKey,
+                            canKeepBoth = status == ImportStatus.HostConflict &&
+                                comparisonSource != null &&
+                                comparisonSource.bookSourceUrl != source.bookSourceUrl,
                             status = status,
                             conflictReason = when (status) {
                                 ImportStatus.NormalizedConflict -> ImportConflictReason.NormalizedUrl
@@ -805,6 +837,8 @@ class BookSourceViewModel(
                             normalizedUrl = identity?.normalizedUrl,
                             host = identity?.host,
                             searchUrlHint = searchUrlHint?.bookSourceName,
+                            matchedSearchUrls = searchCandidates.map { it.searchUrl.orEmpty() }
+                                .filter { it.isNotBlank() }.distinct().toImmutableList(),
                             decision = when {
                                 status == ImportStatus.InvalidUrl || status == ImportStatus.InvalidPattern || status == ImportStatus.MissingSourceKey -> ImportDecision.Skip
                                 status == ImportStatus.IncompleteImport -> ImportDecision.KeepLocal
@@ -814,11 +848,12 @@ class BookSourceViewModel(
                             },
                             localMetadata = comparisonSource?.let { local ->
                                 io.legado.app.ui.widget.components.importComponents.ImportLocalMetadata(
-                                    bookReferenceCount = database.bookDao.countByOrigin(local.bookSourceUrl),
-                                    hasCookie = database.cookieDao.hasUrl(local.bookSourceUrl),
-                                    hasVariablesOrCache = database.cacheDao.hasSourceData(local.bookSourceUrl),
+                                    bookReferenceCount = referenceCounts[local.bookSourceUrl] ?: 0,
+                                    hasCookie = local.bookSourceUrl in cookieUrls,
+                                    hasVariablesOrCache = local.bookSourceUrl.hasCachedSourceData(cacheKeys, variableCacheSources),
                                 )
                             },
+                            localCandidateMetadata = localCandidateMetadata,
                             duplicateItems = duplicateItemsByKey[entry.duplicateGroupKey]
                                 .orEmpty()
                                 .filterNot { it.index == entry.originalIndex + 1 }
@@ -829,8 +864,10 @@ class BookSourceViewModel(
                             originalIndex = entry.originalIndex,
                     )
                 }
+                progress(application.getString(R.string.import_stage_generate_preview), importEntries.size, importEntries.size)
                 BaseImportUiState.Success(
                     source = input,
+                    internalDuplicateCount = wrappers.count { it.status == ImportStatus.InternalDuplicate },
                     items = wrappers.sortedWith(
                         compareBy<ImportItemWrapper<BookSource>> { it.displayGroupKey ?: "\uFFFF" }
                             .thenBy { it.duplicateGroupKey ?: "\uFFFF" }
@@ -862,17 +899,21 @@ private suspend fun parseImportSources(text: String, application: Application): 
                 val objectValue = JsonParser.parseString(text).asJsonObject
                 val sourceUrls = objectValue.getAsJsonArray("sourceUrls")
                 if (sourceUrls != null) {
-                    sourceUrls.flatMap { element ->
-                        val url = element.asString
-                        val sourceText = okHttpClient.newCallResponseBody {
-                            if (url.endsWith("#requestWithoutUA")) {
-                                url(url.substringBeforeLast("#requestWithoutUA")); header(
-                                    AppConst.UA_NAME,
-                                    "null"
-                                )
-                            } else url(url)
-                        }.decompressed().text("utf-8")
-                        parseImportSources(sourceText, application)
+                    coroutineScope {
+                        sourceUrls.map { element ->
+                            async(Dispatchers.IO) {
+                                val url = element.asString
+                                val sourceText = okHttpClient.newCallResponseBody {
+                                    if (url.endsWith("#requestWithoutUA")) {
+                                        url(url.substringBeforeLast("#requestWithoutUA")); header(
+                                            AppConst.UA_NAME,
+                                            "null"
+                                        )
+                                    } else url(url)
+                                }.decompressed().text("utf-8")
+                                parseImportSources(sourceText, application)
+                            }
+                        }.awaitAll().flatten()
                     }
                 } else listOf(GSON.fromJsonObject<BookSource>(text).getOrThrow())
             }
@@ -884,6 +925,13 @@ private suspend fun parseImportSources(text: String, application: Application): 
     }
     return sources
 }
+
+private fun String.hasCachedSourceData(cacheKeys: Set<String>, variableCacheSources: Set<String>): Boolean =
+    this in cacheKeys ||
+        "sourceVariable_$this" in cacheKeys ||
+        "userInfo_$this" in cacheKeys ||
+        "loginHeader_$this" in cacheKeys ||
+        this in variableCacheSources
 
 private fun BookSource.hasImportPayload(): Boolean =
     bookSourceUrl.isNotBlank() ||
@@ -897,6 +945,7 @@ private fun BookSource.hasImportPayload(): Boolean =
         ruleToc != null ||
         ruleContent != null
 
+    /** 以不可变快照更新导入预览，统一递增版本以刷新编辑和详情内容。 */
     private fun updateImportItems(transform: (List<ImportItemWrapper<BookSource>>) -> List<ImportItemWrapper<BookSource>>) {
         val state = importState.value as? BaseImportUiState.Success<BookSource> ?: return
         importState.value = state.copy(items = transform(state.items).toImmutableList(), version = state.version + 1)
@@ -919,6 +968,7 @@ private fun BookSource.hasImportPayload(): Boolean =
         }
     }
 
+    /** 按状态批量切换选择，不改变条目的判重结果或冲突决策。 */
     private fun selectImportStatus(status: ImportStatus) {
         val state = importState.value as? BaseImportUiState.Success<BookSource> ?: return
         val matching = state.items.filter { it.status == status }
@@ -929,6 +979,7 @@ private fun BookSource.hasImportPayload(): Boolean =
         )
     }
 
+    /** 按最终选择和决策写入书源，并在写入前检查重复目标地址。 */
     private fun saveImportedSources() {
         val state = importState.value as? BaseImportUiState.Success<BookSource> ?: return
         launch {
@@ -942,13 +993,14 @@ private fun BookSource.hasImportPayload(): Boolean =
                     )
             }
             val skippedCount = state.items.count { !it.isSelected }
+            val importedCount = state.items.count { it.isSelected }
             val sources = state.items.filter {
                 it.isSelected &&
+                    decisionSelectsImport(it.decision ?: ImportDecision.Skip) &&
                     it.status != ImportStatus.InvalidUrl &&
                     it.status != ImportStatus.InvalidPattern &&
-                    it.status != ImportStatus.MissingSourceKey &&
-                    it.status != ImportStatus.InternalDuplicate
-            }.distinctBy { it.data.bookSourceUrl }.map { wrapper ->
+                    it.status != ImportStatus.MissingSourceKey
+            }.map { wrapper ->
                 wrapper.data.copy().apply {
                     wrapper.oldData?.let { old ->
                         // 规范化地址冲突仍代表同一个存储书源。使用导入规则时沿用本地主键，
@@ -975,17 +1027,27 @@ private fun BookSource.hasImportPayload(): Boolean =
                     }
                 }
             }
+            val duplicateTargetKeys = sources.groupingBy { it.bookSourceUrl }.eachCount()
+                .filterValues { it > 1 }
+            if (duplicateTargetKeys.isNotEmpty()) {
+                _effects.tryEmit(BookSourceEffect.ShowSnackbar(
+                    application.getString(io.legado.app.R.string.import_status_normalized_conflict)
+                ))
+                return@launch
+            }
             SourceHelp.insertBookSource(*sources.toTypedArray())
             ContentProcessor.upReplaceRules()
             importState.value = BaseImportUiState.Idle
             val summary = application.getString(
                 io.legado.app.R.string.import_summary,
+                importedCount,
+                skippedCount,
                 newCount,
                 updateCount,
-                skippedCount,
+                state.items.count { it.status == ImportStatus.Existing },
                 state.items.count { it.status == ImportStatus.NormalizedConflict },
                 state.items.count { it.status == ImportStatus.HostConflict },
-                state.items.count { it.status == ImportStatus.InternalDuplicate },
+                state.internalDuplicateCount,
                 state.items.count { it.status == ImportStatus.InvalidUrl || it.status == ImportStatus.InvalidPattern || it.status == ImportStatus.MissingSourceKey },
                 state.items.count { it.status == ImportStatus.IncompleteImport || it.status == ImportStatus.IncompleteLocal },
             )
@@ -1000,7 +1062,7 @@ private fun BookSource.hasImportPayload(): Boolean =
                 ?.use { it.write(GSON.toJson(selected)) }
                 ?: error(application.getString(io.legado.app.R.string.book_source_export_open_failed))
         }.onSuccess {
-            _effects.tryEmit(BookSourceEffect.ShowSnackbar(application.getString(io.legado.app.R.string.book_source_export_success)))
+            _effects.tryEmit(BookSourceEffect.ShowSnackbar(application.getString(io.legado.app.R.string.export_success)))
         }.onFailure {
             _effects.tryEmit(
                 BookSourceEffect.ShowSnackbar(
@@ -1052,8 +1114,38 @@ private fun importStatusPriority(status: ImportStatus): Int = when (status) {
     ImportStatus.Update, ImportStatus.Existing, ImportStatus.RawSourceKeyConflict -> 3
     ImportStatus.HostConflict -> 4
     ImportStatus.IncompleteImport, ImportStatus.IncompleteLocal -> 5
-    ImportStatus.Error -> 5
     ImportStatus.New -> 6
+}
+
+private fun decisionSelectsImport(decision: ImportDecision): Boolean =
+    decision == ImportDecision.UseImport || decision == ImportDecision.KeepBoth
+
+internal fun resolveBookSourceImportStatus(
+    source: BookSource,
+    old: BookSource?,
+    identity: io.legado.app.utils.BookSourceUrlIdentity?,
+    internalDuplicate: Boolean,
+    conflict: BookSourceUrlConflict,
+): ImportStatus = when {
+    source.bookSourceUrl.isBlank() -> ImportStatus.MissingSourceKey
+    isInvalidBookSourceImportPattern(source.bookSourceUrl) -> ImportStatus.InvalidPattern
+    // 与本地完全相同的地址按已有书源处理，不显示为红色冲突。
+    identity == null && old != null && source.bookSourceUrl == old.bookSourceUrl ->
+        if (source.lastUpdateTime > old.lastUpdateTime) ImportStatus.Update else ImportStatus.Existing
+    identity == null && old != null -> ImportStatus.RawSourceKeyConflict
+    identity == null && isCustomBookSourceKey(source.bookSourceUrl) ->
+        if (old == null) ImportStatus.New
+        else if (source.lastUpdateTime > old.lastUpdateTime) ImportStatus.Update
+        else ImportStatus.Existing
+    identity == null -> ImportStatus.InvalidUrl
+    internalDuplicate -> ImportStatus.InternalDuplicate
+    conflict == BookSourceUrlConflict.Normalized -> ImportStatus.NormalizedConflict
+    conflict == BookSourceUrlConflict.SameHost -> ImportStatus.HostConflict
+    old != null && !source.hasCoreRules() && old.hasCoreRules() -> ImportStatus.IncompleteImport
+    old != null && source.hasCoreRules() && !old.hasCoreRules() -> ImportStatus.IncompleteLocal
+    old == null -> ImportStatus.New
+    source.lastUpdateTime > old.lastUpdateTime -> ImportStatus.Update
+    else -> ImportStatus.Existing
 }
 
 private data class ImportSourceEntry(
@@ -1061,36 +1153,11 @@ private data class ImportSourceEntry(
     val originalIndex: Int,
     val duplicateGroupKey: String,
     val valueScore: Int,
-    val displayKeys: Set<String>,
+    val lastUpdateTime: Long,
 )
 
-private fun normalizeImportDisplayName(value: String): String? = value
-    .filterNot { it.isWhitespace() || it.isISOControl() }
-    .lowercase(Locale.ROOT)
-    .takeIf(String::isNotEmpty)
-
-private fun normalizeSearchUrlHint(value: String?): String? = value
-    ?.filterNot { it.isWhitespace() || it.isISOControl() }
-    ?.trim()
-    ?.lowercase(Locale.ROOT)
-    ?.takeIf { it.isNotEmpty() }
-
-private fun BookSource.hasCoreRules(): Boolean = listOf(
-    ruleSearch,
-    ruleExplore,
-    ruleBookInfo,
-    ruleToc,
-    ruleContent,
-).count { it != null } >= 3
-
-private fun BookSourceCheckOptionsUi.toSettings() = CheckSourceSettings(
-    timeoutMillis = timeoutSeconds * 1000,
-    checkSearch = checkSearch,
-    checkDiscovery = checkDiscovery,
-    checkInfo = checkInfo,
-    checkCategory = checkCategory,
-    checkContent = checkContent,
-)
+private fun BookSource.hasCoreRules(): Boolean =
+    ruleSearch != null && ruleBookInfo != null && ruleToc != null && ruleContent != null
 
 private fun BookSourceCheckResult.displayMessage(application: Application): String {
     val errorDetail = detail ?: application.getString(io.legado.app.R.string.unknown_error)
