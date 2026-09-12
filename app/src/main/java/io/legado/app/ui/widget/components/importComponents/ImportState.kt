@@ -77,9 +77,9 @@ enum class ImportStatus {
     New, // 新书源：主题主色；GR主题下为绿色
     Update, // 导入项有更新：黄色
     Existing, // 本地已有且无更新：灰色
-    RawSourceKeyConflict, // 书源标识冲突：红色
-    NormalizedConflict, // 地址规范化后可能冲突：蓝色
-    HostConflict, // 同站点提示：灰色变体
+    RawSourceKeyConflict, // 原始书源地址相同：错误 红色
+    NormalizedConflict, // 导入身份规范化后可能相同：信息提示 蓝色
+    HostConflict, // 域名相同但地址不同：辅助提示 灰色
     InternalDuplicate, // 导入文件内重复：黄色
     InvalidUrl, // 地址无效：红色
     InvalidPattern, // 地址格式错误：红色

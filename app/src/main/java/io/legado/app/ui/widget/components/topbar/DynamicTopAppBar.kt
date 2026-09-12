@@ -61,7 +61,7 @@ fun <T> DynamicTopAppBar(
             state.isLoading -> stringResource(R.string.list_loading_title)
             isSelecting -> stringResource(
                 R.string.list_selected_count,
-                state.selectedIds.size,
+                state.visibleSelectedCount,
                 state.items.size
             )
             else -> title

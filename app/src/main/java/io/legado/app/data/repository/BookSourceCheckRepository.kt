@@ -48,6 +48,7 @@ class BookSourceCheckRepository(
 ) : BookSourceCheckGateway {
     private val _state = MutableStateFlow(BookSourceCheckState())
     override val state = _state.asStateFlow()
+    /** 删除指定书源的历史检测结果，不影响其他书源的检测记录。 */
     override suspend fun clearResults(sourceIds: Set<String>) {
         sourceIds.forEach { recordDao.delete(it) }
         _state.update { state -> state.copy(results = state.results - sourceIds) }
@@ -62,6 +63,7 @@ class BookSourceCheckRepository(
             }
         }
     }
+    /** 按请求批次检测书源；取消时保存已完成结果，并将未完成项标记为取消。 */
     override suspend fun check(sourceIds: Set<String>, keyword: String) {
         if (sourceIds.isEmpty() || _state.value.isRunning) return
         val previousResults = _state.value.results
@@ -143,7 +145,10 @@ class BookSourceCheckRepository(
     }
 
     /** 执行单个书源检查，并将每个阶段结果持久化到检查记录。 */
+    /** 检测单个书源并持久化阶段状态、最终响应地址和行为指纹。 */
     private suspend fun checkOne(sourceId: String, keyword: String) {
+        val effectiveKeyword = keyword.ifBlank { "我的" }
+        val settingsFingerprint = GSON.toJson(settingsGateway.currentSettings)
         val source = bookSourceRepository.getBookSource(sourceId)
         if (source == null) {
             updateResult(
@@ -156,6 +161,7 @@ class BookSourceCheckRepository(
         }
         val startedAt = System.currentTimeMillis()
         val stageStatuses = mutableMapOf<BookSourceCheckStage, BookSourceCheckStatus>()
+        var resolvedUrl: String? = null
         updateResult(
             sourceId,
             source.bookSourceName,
@@ -163,7 +169,7 @@ class BookSourceCheckRepository(
         )
         val result = runCatching {
             withTimeout(settingsGateway.currentSettings.timeoutMillis) {
-                checkSource(source, keyword, stageStatuses)
+                checkSource(source, effectiveKeyword, stageStatuses) { resolvedUrl = it }
             }
         }
         result.onSuccess {
@@ -189,6 +195,9 @@ class BookSourceCheckRepository(
                 BookSourceCheckFailure.CheckFailed,
                 result.exceptionOrNull().displayMessage(),
                 stageStatuses = stageStatuses.toMap(),
+                resolvedUrl = resolvedUrl,
+                keyword = effectiveKeyword,
+                settingsFingerprint = settingsFingerprint,
             )
 
             saveResult.isFailure -> updateResult(
@@ -198,6 +207,9 @@ class BookSourceCheckRepository(
                 BookSourceCheckFailure.SaveFailed,
                 saveResult.exceptionOrNull().displayMessage(),
                 stageStatuses = stageStatuses.toMap(),
+                resolvedUrl = resolvedUrl,
+                keyword = effectiveKeyword,
+                settingsFingerprint = settingsFingerprint,
             )
 
             else -> updateResult(
@@ -205,6 +217,9 @@ class BookSourceCheckRepository(
                 source.bookSourceName,
                 BookSourceCheckStatus.Succeeded,
                 stageStatuses = stageStatuses.toMap(),
+                resolvedUrl = resolvedUrl,
+                keyword = effectiveKeyword,
+                settingsFingerprint = settingsFingerprint,
             )
         }
         val checkedAt = System.currentTimeMillis()
@@ -230,6 +245,7 @@ class BookSourceCheckRepository(
         }
     }
 
+    /** 原子更新单个书源结果和批次进度，保留已有阶段状态与最终地址。 */
     private fun updateResult(
         id: String,
         name: String,
@@ -237,6 +253,9 @@ class BookSourceCheckRepository(
         failure: BookSourceCheckFailure? = null,
         detail: String? = null,
         stageStatuses: Map<BookSourceCheckStage, BookSourceCheckStatus> = emptyMap(),
+        resolvedUrl: String? = null,
+        keyword: String? = null,
+        settingsFingerprint: String? = null,
     ) {
         _state.update { state ->
             val previous = state.results[id]
@@ -254,6 +273,9 @@ class BookSourceCheckRepository(
                         failure = failure,
                         detail = detail,
                         stageStatuses = stageStatuses.ifEmpty { previous?.stageStatuses.orEmpty() },
+                        resolvedUrl = resolvedUrl ?: previous?.resolvedUrl,
+                        keyword = keyword ?: previous?.keyword.orEmpty(),
+                        settingsFingerprint = settingsFingerprint ?: previous?.settingsFingerprint.orEmpty(),
                     )
                 ),
             )
@@ -265,6 +287,7 @@ class BookSourceCheckRepository(
         source: BookSource,
         keyword: String,
         stageStatuses: MutableMap<BookSourceCheckStage, BookSourceCheckStatus>,
+        onResolvedUrl: (String) -> Unit,
     ) {
         val settings = settingsGateway.currentSettings
         source.removeInvalidGroups()
@@ -279,7 +302,7 @@ class BookSourceCheckRepository(
             } else {
                 source.removeGroup(appCtx.getString(io.legado.app.R.string.search_rule_empty))
                 val books = try {
-                    WebBook.searchBookAwait(source, word)
+                    WebBook.searchBookAwait(source, word, onResponseUrl = onResolvedUrl)
                 } catch (error: Throwable) {
                     stageStatuses[BookSourceCheckStage.Search] = BookSourceCheckStatus.Failed
                     throw error
@@ -290,7 +313,7 @@ class BookSourceCheckRepository(
                 } else {
                     stageStatuses[BookSourceCheckStage.Search] = BookSourceCheckStatus.Succeeded
                     source.removeGroup(appCtx.getString(io.legado.app.R.string.search_disabled))
-                    checkBook(books.first().toBook(), source, true, stageStatuses)
+                    checkBook(books.first().toBook(), source, true, stageStatuses, onResolvedUrl)
                 }
             }
         }
@@ -304,7 +327,7 @@ class BookSourceCheckRepository(
             } else {
                 source.removeGroup(appCtx.getString(io.legado.app.R.string.explore_rule_empty))
                 val books = try {
-                    WebBook.exploreBookAwait(source, url)
+                    WebBook.exploreBookAwait(source, url, onResponseUrl = onResolvedUrl)
                 } catch (error: Throwable) {
                     stageStatuses[BookSourceCheckStage.Explore] = BookSourceCheckStatus.Failed
                     throw error
@@ -315,7 +338,7 @@ class BookSourceCheckRepository(
                 } else {
                     stageStatuses[BookSourceCheckStage.Explore] = BookSourceCheckStatus.Succeeded
                     source.removeGroup(appCtx.getString(io.legado.app.R.string.explore_disabled))
-                    checkBook(books.first().toBook(), source, false, stageStatuses)
+                    checkBook(books.first().toBook(), source, false, stageStatuses, onResolvedUrl)
                 }
             }
         }
@@ -323,11 +346,13 @@ class BookSourceCheckRepository(
             ?.let { throw NoStackTraceException(it) }
     }
 
+    /** 按检测设置检查详情、目录和正文；阶段结果独立记录，不代表重复关系。 */
     private suspend fun checkBook(
         book: Book,
         source: BookSource,
         searchBook: Boolean,
         stageStatuses: MutableMap<BookSourceCheckStage, BookSourceCheckStatus>,
+        onResolvedUrl: (String) -> Unit,
     ) {
         val settings = settingsGateway.currentSettings
         fun operationStage(stage: BookSourceCheckStage) = when (stage) {
@@ -338,7 +363,7 @@ class BookSourceCheckRepository(
         }
         if (!settings.checkInfo) return
         try {
-            if (book.tocUrl.isBlank()) WebBook.getBookInfoAwait(source, book)
+            if (book.tocUrl.isBlank()) WebBook.getBookInfoAwait(source, book, onResponseUrl = onResolvedUrl)
             stageStatuses[operationStage(BookSourceCheckStage.Info)] = BookSourceCheckStatus.Succeeded
         } catch (error: Throwable) {
             stageStatuses[operationStage(BookSourceCheckStage.Info)] = BookSourceCheckStatus.Failed
@@ -350,7 +375,7 @@ class BookSourceCheckRepository(
             else io.legado.app.R.string.book_source_check_explore_label,
         )
         val toc = try {
-            WebBook.getChapterListAwait(source, book).getOrThrow().asSequence()
+            WebBook.getChapterListAwait(source, book, onResponseUrl = onResolvedUrl).getOrThrow().asSequence()
                 .filter { !(it.isVolume && it.url.startsWith(it.title)) }.take(2).toList()
         } catch (error: Throwable) {
             stageStatuses[operationStage(BookSourceCheckStage.Toc)] = BookSourceCheckStatus.Failed
@@ -370,7 +395,7 @@ class BookSourceCheckRepository(
         if (!settings.checkContent) return
         try {
             val nextUrl = toc.getOrNull(1)?.url ?: toc.first().url
-            WebBook.getContentAwait(source, book, toc.first(), nextUrl, false)
+            WebBook.getContentAwait(source, book, toc.first(), nextUrl, false, onResolvedUrl)
             stageStatuses[operationStage(BookSourceCheckStage.Content)] = BookSourceCheckStatus.Succeeded
             source.removeGroup(appCtx.getString(io.legado.app.R.string.content_disabled_format, type))
         } catch (error: Throwable) {

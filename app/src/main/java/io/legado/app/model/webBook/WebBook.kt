@@ -47,12 +47,14 @@ object WebBook {
         }
     }
 
+    /** 执行搜索；[onResponseUrl] 用于报告实际响应地址，不改变搜索结果或书源地址。 */
     suspend fun searchBookAwait(
         bookSource: BookSource,
         key: String,
         page: Int? = 1,
         filter: ((name: String, author: String, kind: String?) -> Boolean)? = null,
-        shouldBreak: ((size: Int) -> Boolean)? = null
+        shouldBreak: ((size: Int) -> Boolean)? = null,
+        onResponseUrl: ((String) -> Unit)? = null,
     ): ArrayList<SearchBook> {
         val searchUrl = bookSource.searchUrl
         if (searchUrl.isNullOrBlank()) {
@@ -69,6 +71,7 @@ object WebBook {
             coroutineContext = coroutineContext
         )
         var res = analyzeUrl.getStrResponseAwait()
+        onResponseUrl?.invoke(res.url)
         //检测书源是否已登录
         bookSource.loginCheckJs?.let { checkJs ->
             if (checkJs.isNotBlank()) {
@@ -104,6 +107,7 @@ object WebBook {
         }
     }
 
+    /** 执行发现；[onResponseUrl] 仅报告实际响应地址，供去重分析保存弱证据。 */
     suspend fun exploreBookAwait(
         bookSource: BookSource,
         url: String,
@@ -111,6 +115,7 @@ object WebBook {
         ruleData: RuleDataInterface = RuleData(),
         key: String? = null,
         isSearch: Boolean = false,
+        onResponseUrl: ((String) -> Unit)? = null,
     ): ArrayList<SearchBook> {
         val analyzeUrl = AnalyzeUrl(
             mUrl = url,
@@ -122,6 +127,7 @@ object WebBook {
             coroutineContext = currentCoroutineContext()
         )
         var res = analyzeUrl.getStrResponseAwait()
+        onResponseUrl?.invoke(res.url)
         //检测书源是否已登录
         bookSource.loginCheckJs?.let { checkJs ->
             if (checkJs.isNotBlank()) {
@@ -239,10 +245,12 @@ object WebBook {
         }
     }
 
+    /** 获取书籍详情；可选回调报告最终响应地址，供检测结果记录重定向信息。 */
     suspend fun getBookInfoAwait(
         bookSource: BookSource,
         book: Book,
         canReName: Boolean = true,
+        onResponseUrl: ((String) -> Unit)? = null,
     ): Book {
         if (!book.config.fixedType) {
             book.removeAllBookType()
@@ -266,6 +274,7 @@ object WebBook {
                 coroutineContext = coroutineContext
             )
             var res = analyzeUrl.getStrResponseAwait()
+            onResponseUrl?.invoke(res.url)
             //检测书源是否已登录
             bookSource.loginCheckJs?.let { checkJs ->
                 if (checkJs.isNotBlank()) {
@@ -314,10 +323,12 @@ object WebBook {
         }
     }
 
+    /** 获取目录；可选回调报告最终响应地址，不改变目录解析语义。 */
     suspend fun getChapterListAwait(
         bookSource: BookSource,
         book: Book,
-        runPerJs: Boolean = false
+        runPerJs: Boolean = false,
+        onResponseUrl: ((String) -> Unit)? = null,
     ): Result<List<BookChapter>> {
         if (!book.config.fixedType) {
             book.removeAllBookType()
@@ -344,6 +355,7 @@ object WebBook {
                     coroutineContext = coroutineContext
                 )
                 var res = analyzeUrl.getStrResponseAwait()
+                onResponseUrl?.invoke(res.url)
                 //检测书源是否已登录
                 bookSource.loginCheckJs?.let { checkJs ->
                     if (checkJs.isNotBlank()) {
@@ -390,12 +402,14 @@ object WebBook {
         }
     }
 
+    /** 获取正文；可选回调报告最终响应地址，不把重定向地址当作书源身份。 */
     suspend fun getContentAwait(
         bookSource: BookSource,
         book: Book,
         bookChapter: BookChapter,
         nextChapterUrl: String? = null,
-        needSave: Boolean = true
+        needSave: Boolean = true,
+        onResponseUrl: ((String) -> Unit)? = null,
     ): String {
         if (bookSource.getContentRule().content.isNullOrEmpty()) {
             Debug.log(bookSource.bookSourceUrl, "⇒正文规则为空,使用章节链接:${bookChapter.url}")
@@ -429,6 +443,7 @@ object WebBook {
                 jsStr = bookSource.getContentRule().webJs,
                 sourceRegex = bookSource.getContentRule().sourceRegex
             )
+            onResponseUrl?.invoke(res.url)
             //检测书源是否已登录
             bookSource.loginCheckJs?.let { checkJs ->
                 if (checkJs.isNotBlank()) {

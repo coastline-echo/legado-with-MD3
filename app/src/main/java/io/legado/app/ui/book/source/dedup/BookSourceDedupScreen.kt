@@ -15,7 +15,6 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -29,14 +28,17 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.legado.app.R
 import io.legado.app.service.BookSourceCheckService
+import io.legado.app.service.BookSourceDedupScanWorker
 import io.legado.app.domain.usecase.BookSourceMatchType
+import io.legado.app.domain.usecase.BookSourceMatchLevel
+import io.legado.app.domain.usecase.BookSourceScanPhase
+import io.legado.app.domain.usecase.BookSourceRelationNote
 import io.legado.app.domain.usecase.BookSourceRelationshipEvidence
 import io.legado.app.domain.usecase.BookSourceRuleStatus
+import io.legado.app.domain.gateway.BookSourceCheckStatus
 import io.legado.app.domain.usecase.UnknownCacheMigrationDecision
 import io.legado.app.domain.usecase.FileCacheMigrationDecision
 import io.legado.app.ui.book.source.manage.BookSourceDeletePreviewUi
-import io.legado.app.ui.book.source.manage.BookSourceDedupGroupUi
-import io.legado.app.ui.book.source.manage.BookSourceDedupSourceUi
 import io.legado.app.ui.book.source.manage.canMigrateAllSources
 import io.legado.app.ui.book.source.manage.CheckBookSourceSheet
 import io.legado.app.ui.book.source.manage.CheckSourceBottomSheet
@@ -51,6 +53,7 @@ import io.legado.app.ui.widget.components.lazylist.FastScrollLazyColumn
 import io.legado.app.ui.widget.components.menuItem.RoundDropdownMenuItem
 import io.legado.app.ui.widget.components.divider.PillDivider
 import io.legado.app.ui.widget.components.text.AppText
+import io.legado.app.ui.widget.components.progressIndicator.AppLinearProgressIndicator
 import io.legado.app.ui.widget.components.icon.AppIcons
 import io.legado.app.ui.widget.components.list.ListScaffold
 import io.legado.app.ui.widget.components.topbar.TopBarActionButton
@@ -70,20 +73,20 @@ fun BookSourceDedupRouteScreen(
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val context = androidx.compose.ui.platform.LocalContext.current
-    DisposableEffect(viewModel) {
-        onDispose { viewModel.onIntent(BookSourceDedupIntent.StopScan) }
-    }
-    LaunchedEffect(viewModel) {
-        viewModel.onIntent(BookSourceDedupIntent.Scan)
-    }
     LaunchedEffect(viewModel) {
         viewModel.effects.collectLatest { effect ->
             when (effect) {
                 is BookSourceDedupEffect.ShowMessage -> context.toastOnUi(effect.message)
+                BookSourceDedupEffect.StartBackgroundScan -> BookSourceDedupScanWorker.enqueueOnce(context)
+                BookSourceDedupEffect.StopBackgroundScan -> BookSourceDedupScanWorker.cancel(context)
                 is BookSourceDedupEffect.StartCheck -> {
-                    BookSourceCheckService.start(context, effect.sourceUrls, effect.keyword)
+                    BookSourceCheckService.start(context, effect.sourceUrls, effect.keyword, effect.settings)
                 }
                 BookSourceDedupEffect.CancelCheck -> BookSourceCheckService.stop(context)
+                BookSourceDedupEffect.ResumeCheckQueue -> BookSourceCheckService.resume(context)
+                BookSourceDedupEffect.DiscardCheckQueue -> {
+                    BookSourceCheckService.discardPendingQueue(context)
+                }
             }
         }
     }
@@ -91,7 +94,6 @@ fun BookSourceDedupRouteScreen(
         state = state,
         onIntent = viewModel::onIntent,
         onBackClick = {
-            viewModel.onIntent(BookSourceDedupIntent.StopScan)
             onBackClick()
         },
         onEditSource = {
@@ -111,9 +113,9 @@ fun BookSourceDedupScreen(
 ) {
     var showCheckSettings by remember { mutableStateOf(false) }
     var checkOptionsDraft by remember(state.checkOptions) { mutableStateOf(state.checkOptions) }
-    val groups = remember(state.groups, state.filter, state.searchQuery, state.sort) {
+    val groups = remember(state.groups, state.filter, state.enabledFilter, state.searchQuery, state.sort) {
         sortBookSourceDedupGroups(
-            filterBookSourceDedupGroups(state.groups, state.filter, state.searchQuery),
+            filterBookSourceDedupGroups(state.groups, state.filter, state.searchQuery, state.enabledFilter),
             state.sort,
         )
     }
@@ -122,7 +124,7 @@ fun BookSourceDedupScreen(
     }
     ListScaffold(
         title = stringResource(R.string.book_source_duplicate_scan),
-        subtitle = state.checkProgress ?: if (state.scanning) stringResource(R.string.loading) else null,
+        subtitle = state.checkProgress,
         state = state,
         onBackClick = onBackClick,
         onSearchToggle = { onIntent(BookSourceDedupIntent.ToggleSearch) },
@@ -146,6 +148,19 @@ fun BookSourceDedupScreen(
                     text = type.labelText(),
                     isSelected = state.filter == type,
                     onClick = { dismiss(); onIntent(BookSourceDedupIntent.SetFilter(type)) },
+                )
+            }
+            PillDivider()
+            BookSourceEnabledFilter.entries.forEach { enabledFilter ->
+                val label = when (enabledFilter) {
+                    BookSourceEnabledFilter.All -> R.string.all
+                    BookSourceEnabledFilter.Enabled -> R.string.enable
+                    BookSourceEnabledFilter.Disabled -> R.string.disabled
+                }
+                RoundDropdownMenuItem(
+                    text = stringResource(label),
+                    isSelected = state.enabledFilter == enabledFilter,
+                    onClick = { dismiss(); onIntent(BookSourceDedupIntent.SetEnabledFilter(enabledFilter)) },
                 )
             }
             PillDivider()
@@ -175,13 +190,15 @@ fun BookSourceDedupScreen(
                 )
             },
             primaryAction = ActionItem(stringResource(R.string.check_book_source), AppIcons.BugReport) {
-                if (state.selectedSourceUrls.isNotEmpty()) onIntent(BookSourceDedupIntent.OpenCheck(state.selectedSourceUrls))
+                if (state.selectedSourceUrls.isNotEmpty()) {
+                    onIntent(BookSourceDedupIntent.OpenCheck(state.selectedSourceUrls))
+                } else {
+                    onIntent(BookSourceDedupIntent.ShowSelectionHint)
+                }
             },
             secondaryActions = listOf(
                 ActionItem(stringResource(R.string.book_source_duplicate_enable)) { onIntent(BookSourceDedupIntent.SetEnabledBatch(state.selectedSourceUrls, true)) },
                 ActionItem(stringResource(R.string.book_source_duplicate_disable)) { onIntent(BookSourceDedupIntent.SetEnabledBatch(state.selectedSourceUrls, false)) },
-                ActionItem(stringResource(R.string.book_source_duplicate_mark_retain)) { onIntent(BookSourceDedupIntent.SetRetainedBatch(state.selectedSourceUrls, true)) },
-                ActionItem(stringResource(R.string.book_source_duplicate_unmark_retain)) { onIntent(BookSourceDedupIntent.SetRetainedBatch(state.selectedSourceUrls, false)) },
                 ActionItem(stringResource(R.string.book_source_duplicate_ignore)) { onIntent(BookSourceDedupIntent.SetIgnoredBatch(state.selectedSourceUrls, true)) },
                 ActionItem(stringResource(R.string.book_source_duplicate_unignore)) { onIntent(BookSourceDedupIntent.SetIgnoredBatch(state.selectedSourceUrls, false)) },
                 ActionItem(stringResource(R.string.delete)) { onIntent(BookSourceDedupIntent.PrepareDeleteBatch(state.selectedSourceUrls)) },
@@ -190,6 +207,62 @@ fun BookSourceDedupScreen(
         floatingActionButton = {},
     ) { padding ->
         Column(modifier = Modifier.fillMaxSize().padding(padding)) {
+            if (state.selectedSourceUrls.isNotEmpty()) {
+                AppText(
+                    text = stringResource(R.string.selected_count, state.selectedSourceUrls.size),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                    style = LegadoTheme.typography.bodySmall,
+                )
+            }
+            if (state.scanning || state.scanIncomplete) {
+                DedupScanStatusCard(
+                    progress = state.scanProgress,
+                    incomplete = state.scanIncomplete,
+                    onCancel = if (state.scanning) ({ onIntent(BookSourceDedupIntent.CancelScan) }) else null,
+                    onResume = if (state.scanIncomplete && state.scanCheckpointAvailable) {
+                        { onIntent(BookSourceDedupIntent.Scan) }
+                    } else null,
+                    onDiscard = if (state.scanIncomplete && state.scanCheckpointAvailable) {
+                        { onIntent(BookSourceDedupIntent.DiscardScanCheckpoint) }
+                    } else null,
+                )
+            }
+            if (!state.scanning && !state.scanIncomplete && state.scanCheckpointAvailable) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                ) {
+                    AppText(
+                        text = stringResource(R.string.book_source_duplicate_scan_checkpoint),
+                    )
+                    AppText(
+                        text = stringResource(R.string.book_source_duplicate_scan_checkpoint_detail),
+                        style = LegadoTheme.typography.bodySmall,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        SmallPlainButton(text = stringResource(R.string.book_source_duplicate_scan_continue), onClick = { onIntent(BookSourceDedupIntent.Scan) })
+                        SmallPlainButton(text = stringResource(R.string.book_source_duplicate_scan_discard), onClick = { onIntent(BookSourceDedupIntent.DiscardScanCheckpoint) })
+                    }
+                }
+            }
+            if (state.pendingCheckQueue && state.checkProgress == null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    AppText(
+                        text = stringResource(R.string.book_source_check_queue_pending),
+                        modifier = Modifier.weight(1f),
+                    )
+                    SmallPlainButton(
+                        text = stringResource(R.string.book_source_check_queue_resume),
+                        onClick = { onIntent(BookSourceDedupIntent.ResumeCheckQueue) },
+                    )
+                    SmallPlainButton(
+                        text = stringResource(R.string.book_source_check_queue_discard),
+                        onClick = { onIntent(BookSourceDedupIntent.DiscardCheckQueue) },
+                    )
+                }
+            }
             state.checkProgress?.let { progress ->
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
@@ -202,13 +275,16 @@ fun BookSourceDedupScreen(
                     )
                 }
             }
-            if (state.resultsStale) {
+            if (state.resultsStale && !state.scanning) {
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     AppText(
-                        text = stringResource(R.string.book_source_check_results_expired),
+                        text = stringResource(
+                            R.string.book_source_check_results_expired_count,
+                            state.staleSourceUrls.size,
+                        ),
                         modifier = Modifier.weight(1f),
                     )
                     SmallPlainButton(
@@ -220,6 +296,11 @@ fun BookSourceDedupScreen(
             if (groups.isEmpty() && state.scanning) {
                 AppText(
                     text = stringResource(R.string.loading),
+                    modifier = Modifier.fillMaxWidth().padding(24.dp),
+                )
+            } else if (groups.isEmpty() && state.scanIncomplete) {
+                AppText(
+                    text = stringResource(R.string.book_source_duplicate_scan_incomplete),
                     modifier = Modifier.fillMaxWidth().padding(24.dp),
                 )
             } else if (groups.isEmpty()) {
@@ -238,11 +319,11 @@ fun BookSourceDedupScreen(
                 ) {
                     groups.forEach { group ->
                         val groupKey = group.groupId.ifBlank { group.matchType.name }
-                        item(key = "$groupKey:header") {
+                        item(key = "$groupKey:header", contentType = "dedup-header") {
                             DedupGroupHeader(group, onIntent)
                         }
                         group.sources.forEach { source ->
-                            item(key = "$groupKey:${source.sourceUrl}") {
+                            item(key = "$groupKey:${source.sourceUrl}", contentType = "dedup-source") {
                                 DedupSourceCard(group, source, state.selectionMode, source.sourceUrl in state.selectedSourceUrls, onIntent, onEditSource)
                             }
                         }
@@ -263,6 +344,17 @@ fun BookSourceDedupScreen(
         onConfirm = { ids, keyword, options ->
             onIntent(BookSourceDedupIntent.StartCheck(ids.toImmutableSet(), keyword, options))
         },
+    )
+
+    AppAlertDialog(
+        show = state.showRescanPrompt,
+        onDismissRequest = { onIntent(BookSourceDedupIntent.DismissRescanPrompt) },
+        title = stringResource(R.string.book_source_duplicate_rescan_prompt_title),
+        text = stringResource(R.string.book_source_duplicate_rescan_prompt_message),
+        confirmText = stringResource(R.string.book_source_duplicate_rescan_now),
+        onConfirm = { onIntent(BookSourceDedupIntent.ConfirmRescan) },
+        dismissText = stringResource(R.string.book_source_duplicate_rescan_later),
+        onDismiss = { onIntent(BookSourceDedupIntent.DismissRescanPrompt) },
     )
 
     CheckSourceBottomSheet(
@@ -309,23 +401,22 @@ fun BookSourceDedupScreen(
 
     BookSourceDedupDeletePreviewDialog(
         preview = state.deletePreview,
+        relationLevel = state.deleteRelationLevel,
+        relationType = state.deleteRelationType,
         cookieConfirmed = state.deletePreview?.sourceUrls.orEmpty().all { it in state.confirmedCookieSourceUrls },
         sharedCookieDeleteConfirmed = state.deletePreview?.sourceUrls.orEmpty().all { it in state.confirmedSharedCookieDeleteSourceUrls },
         onCancel = { onIntent(BookSourceDedupIntent.CancelDelete) },
         onConfirm = { onIntent(BookSourceDedupIntent.ConfirmDirectDelete) },
         onConfirmKeepUnknownCache = { onIntent(BookSourceDedupIntent.ConfirmKeepUnknownCache) },
         onConfirmDeleteUnknownCache = { onIntent(BookSourceDedupIntent.ConfirmDeleteUnknownCache) },
-        onUnknownCacheDecision = { key, decision ->
-            state.deletePreview?.sourceUrls?.firstOrNull()?.let { source ->
-                onIntent(BookSourceDedupIntent.SetUnknownCacheDecision(source, key, decision))
-            }
+        unknownSourceDataItemsBySource = state.unknownSourceDataItemsBySource,
+        onUnknownCacheDecision = { source, key, decision ->
+            onIntent(BookSourceDedupIntent.SetUnknownCacheDecision(source, key, decision))
         },
-        unknownFileCacheDecisions = state.deletePreview?.sourceUrls?.firstOrNull()
-            ?.let { state.unknownFileCacheDecisionsBySource[it] }.orEmpty(),
-        onUnknownFileCacheDecision = { path, decision ->
-            state.deletePreview?.sourceUrls?.firstOrNull()?.let { source ->
-                onIntent(BookSourceDedupIntent.SetUnknownFileCacheDecision(source, path, decision))
-            }
+        unknownFileCacheDecisions = state.unknownFileCacheDecisionsBySource,
+        unknownFileCacheItemsBySource = state.unknownFileCacheItemsBySource,
+        onUnknownFileCacheDecision = { source, path, decision ->
+            onIntent(BookSourceDedupIntent.SetUnknownFileCacheDecision(source, path, decision))
         },
         onConfirmKeepCookie = { onIntent(BookSourceDedupIntent.ConfirmKeepCookie) },
         onConfirmCopyCookie = { onIntent(BookSourceDedupIntent.ConfirmCopyCookie) },
@@ -353,6 +444,69 @@ fun BookSourceDedupScreen(
             onIntent(BookSourceDedupIntent.ConfirmSkipSourceDataKey(sourceUrl, key))
         },
     )
+}
+
+@Composable
+private fun DedupScanStatusCard(
+    progress: BookSourceDedupScanProgressUi?,
+    incomplete: Boolean = false,
+    onCancel: (() -> Unit)?,
+    onResume: (() -> Unit)?,
+    onDiscard: (() -> Unit)?,
+) {
+    val current = progress ?: BookSourceDedupScanProgressUi(BookSourceScanPhase.Indexing, 0, 0)
+    val fraction = current.total.takeIf { it > 0 && !incomplete }?.let {
+        (current.completed.toFloat() / it).coerceIn(0f, 1f)
+    }
+    GlassCard(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+    ) {
+        Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                AppText(
+                    text = if (incomplete) {
+                        stringResource(R.string.book_source_duplicate_scan_cancelled_title)
+                    } else when (current.phase) {
+                        BookSourceScanPhase.Indexing -> stringResource(R.string.book_source_duplicate_scan_indexing)
+                        BookSourceScanPhase.Analyzing -> stringResource(R.string.book_source_duplicate_scan_analyzing, current.completed, current.total)
+                        BookSourceScanPhase.Finalizing -> stringResource(R.string.book_source_duplicate_scan_finalizing)
+                    },
+                    style = LegadoTheme.typography.titleSmall,
+                    modifier = Modifier.weight(1f),
+                )
+                onCancel?.let { cancel -> MediumTonalButton(onClick = cancel, icon = AppIcons.Close, text = stringResource(R.string.cancel)) }
+            }
+            fraction?.let {
+                AppLinearProgressIndicator(
+                    progress = it,
+                    modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
+                )
+            }
+            val detail = buildList {
+                if (!incomplete && current.total > 0) add("${current.completed} / ${current.total}")
+                if (!incomplete && current.candidateCount > 0) add(stringResource(R.string.book_source_duplicate_scan_candidate_count, current.candidateCount))
+            }.joinToString("  ·  ")
+            if (detail.isNotBlank()) {
+                AppText(
+                    text = detail,
+                    style = LegadoTheme.typography.bodySmall,
+                    modifier = Modifier.padding(top = 6.dp),
+                )
+            }
+            if (onResume != null && onDiscard != null) {
+                Row(
+                    modifier = Modifier.padding(top = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    SmallPlainButton(text = stringResource(R.string.book_source_duplicate_scan_continue), onClick = onResume)
+                    SmallPlainButton(text = stringResource(R.string.book_source_duplicate_scan_discard), onClick = onDiscard)
+                }
+            }
+        }
+    }
 }
 
 @Composable
@@ -421,18 +575,19 @@ private fun BookSourceMigrationResultsDialog(
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun UnknownCacheDecisionButtons(
+    sourceUrl: String,
     key: String,
-    onDecision: (String, UnknownCacheMigrationDecision) -> Unit,
+    onDecision: (String, String, UnknownCacheMigrationDecision) -> Unit,
 ) {
     FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
         SmallPlainButton(text = stringResource(R.string.book_source_delete_keep_unknown_cache), onClick = {
-            onDecision(key, UnknownCacheMigrationDecision.Keep)
+            onDecision(sourceUrl, key, UnknownCacheMigrationDecision.Keep)
         })
         SmallPlainButton(text = stringResource(R.string.book_source_delete_remove_unknown_cache), onClick = {
-            onDecision(key, UnknownCacheMigrationDecision.Delete)
+            onDecision(sourceUrl, key, UnknownCacheMigrationDecision.Delete)
         })
         SmallPlainButton(text = stringResource(R.string.book_source_delete_move_unknown_cache), onClick = {
-            onDecision(key, UnknownCacheMigrationDecision.Move)
+            onDecision(sourceUrl, key, UnknownCacheMigrationDecision.Move)
         })
     }
 }
@@ -443,15 +598,48 @@ private fun DedupGroupHeader(
     onIntent: (BookSourceDedupIntent) -> Unit,
 ) {
     Row(
-        modifier = Modifier.fillMaxWidth().background(group.matchType.containerColor()).padding(8.dp),
+        modifier = Modifier.fillMaxWidth().background(group.level.containerColor()).padding(8.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
-        AppText(
-            text = group.matchType.labelText(),
-            style = LegadoTheme.typography.titleMediumEmphasized,
-            color = group.matchType.color(),
-            modifier = Modifier.weight(1f),
-        )
+        Column(modifier = Modifier.weight(1f)) {
+            AppText(
+                text = group.level.labelText(),
+                style = LegadoTheme.typography.titleMediumEmphasized,
+                color = group.level.color(),
+            )
+            AppText(
+                text = group.matchType.labelText(),
+                style = LegadoTheme.typography.bodySmall,
+                color = group.matchType.color(),
+            )
+            if (group.referencedBookCount > 0) {
+                AppText(
+                    text = stringResource(R.string.book_source_duplicate_group_books, group.referencedBookCount),
+                    style = LegadoTheme.typography.bodySmall,
+                )
+            }
+            if (group.ignored) {
+                AppText(
+                    text = stringResource(R.string.book_source_duplicate_ignored),
+                    style = LegadoTheme.typography.labelSmall,
+                    color = LegadoTheme.colorScheme.outline,
+                )
+            }
+            group.relationNote?.let { note ->
+                AppText(
+                    text = when (note) {
+                        BookSourceRelationNote.BaseAddressAndSearchSame -> stringResource(R.string.book_source_duplicate_base_search_same)
+                        BookSourceRelationNote.BaseAddressSearchNotConfigured -> stringResource(R.string.book_source_duplicate_base_search_not_configured)
+                        BookSourceRelationNote.BaseAddressSearchDifferent -> stringResource(R.string.book_source_duplicate_base_search_different)
+                        BookSourceRelationNote.BaseAddressSearchUnknown -> stringResource(R.string.book_source_duplicate_base_search_unknown)
+                        BookSourceRelationNote.BaseAddressSearchRuntime -> stringResource(R.string.book_source_duplicate_base_search_runtime)
+                        BookSourceRelationNote.BaseAddressSearchInvalid -> stringResource(R.string.book_source_duplicate_base_search_invalid)
+                        BookSourceRelationNote.SimilarStructureOnly -> stringResource(R.string.book_source_duplicate_similar_structure_note)
+                    },
+                    style = LegadoTheme.typography.bodySmall,
+                )
+            }
+        }
         SmallPlainButton(
             text = stringResource(if (group.ignored) R.string.book_source_duplicate_unignore else R.string.book_source_duplicate_ignore),
             onClick = {
@@ -476,6 +664,7 @@ private fun DedupSourceCard(
     onIntent: (BookSourceDedupIntent) -> Unit,
     onEditSource: (String) -> Unit,
 ) {
+    var expanded by remember(source.sourceUrl) { mutableStateOf(false) }
     SelectionItemCard(
         title = buildString {
             append(source.name.ifBlank { source.sourceUrl })
@@ -496,27 +685,33 @@ private fun DedupSourceCard(
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                AppText(
-                    text = source.sourceUrl,
-                    style = LegadoTheme.typography.bodySmall,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                if (!source.enabled) {
+                    AssistChip(
+                        onClick = {},
+                        label = { AppText(stringResource(R.string.disabled)) },
+                        colors = AssistChipDefaults.assistChipColors(
+                            containerColor = LegadoTheme.colorScheme.errorContainer,
+                            labelColor = LegadoTheme.colorScheme.error,
+                        ),
+                    )
+                }
                 AppText(
                     text = stringResource(
                         R.string.book_source_duplicate_summary,
                         source.referencedBookCount,
                         source.score,
-                        source.availabilityScore,
-                        source.retentionValue,
                     ),
                     style = LegadoTheme.typography.bodySmall,
                 )
-                AppText(
-                    text = stringResource(R.string.book_source_duplicate_score, source.score),
-                    style = LegadoTheme.typography.labelSmall,
-                    color = LegadoTheme.colorScheme.primary,
+                SmallPlainButton(
+                    text = stringResource(if (expanded) R.string.collapse else R.string.expand),
+                    onClick = { expanded = !expanded },
                 )
+                if (expanded) {
+                    AppText(source.sourceUrl, style = LegadoTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    AppText(stringResource(R.string.book_source_duplicate_score_explanation), style = LegadoTheme.typography.labelSmall)
+                    RelationshipEvidenceChips(source, source.relationshipEvidence)
+                }
                 if (source.reasons.isNotEmpty()) {
                     RecommendationReasons(source.reasons)
                 }
@@ -530,7 +725,6 @@ private fun DedupSourceCard(
                         style = LegadoTheme.typography.labelSmall,
                     )
                 }
-                RelationshipEvidenceChips(source, source.relationshipEvidence)
                 RuleStatusSummary(source)
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -545,10 +739,6 @@ private fun DedupSourceCard(
                         onClick = { onIntent(BookSourceDedupIntent.SetEnabled(source.sourceUrl, !source.enabled)) },
                     )
                     SmallPlainButton(
-                        text = stringResource(if (source.retained) R.string.book_source_duplicate_unmark_retain else R.string.book_source_duplicate_mark_retain),
-                        onClick = { onIntent(BookSourceDedupIntent.ToggleRetained(source.sourceUrl)) },
-                    )
-                    SmallPlainButton(
                         text = stringResource(R.string.delete),
                         onClick = { onIntent(BookSourceDedupIntent.PrepareDelete(source.sourceUrl)) },
                     )
@@ -558,17 +748,32 @@ private fun DedupSourceCard(
     )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun RecommendationReasons(
     reasons: List<io.legado.app.domain.usecase.BookSourceRecommendationReason>,
 ) {
-    val text = buildString {
-        reasons.forEachIndexed { index, reason ->
-            if (index > 0) append(" · ")
-            append(stringResource(reason.labelRes()))
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        reasons.forEach { reason ->
+            AssistChip(
+                onClick = {},
+                label = {
+                    AppText(
+                        text = stringResource(reason.labelRes()),
+                        style = LegadoTheme.typography.labelSmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
+                colors = AssistChipDefaults.assistChipColors(
+                    containerColor = Color.Transparent,
+                ),
+            )
         }
     }
-    AppText(text = text, style = LegadoTheme.typography.labelSmall)
 }
 
 @androidx.annotation.StringRes
@@ -604,6 +809,17 @@ private fun RelationshipEvidenceChips(
                     if (source.rules.toc != BookSourceRuleStatus.NotConfigured) stages += stringResource(R.string.source_tab_toc)
                     if (source.rules.content != BookSourceRuleStatus.NotConfigured) stages += stringResource(R.string.source_tab_content)
                     labels += stringResource(R.string.book_source_duplicate_rule_shape_detail, item.type.labelText(), stages.joinToString("、"))
+                } else if (item.type == BookSourceMatchType.SameBaseAddress ||
+                    item.type == BookSourceMatchType.SameSearchEntry ||
+                    item.type == BookSourceMatchType.SameAccessSite ||
+                    item.type == BookSourceMatchType.SameHostDifferentEndpoint ||
+                    item.type == BookSourceMatchType.SameRedirectAddress
+                ) {
+                    labels += stringResource(
+                        R.string.book_source_duplicate_evidence_detail,
+                        item.type.labelText(),
+                        item.relationKey,
+                    )
                 } else {
                     labels += item.type.labelText()
                 }
@@ -611,8 +827,8 @@ private fun RelationshipEvidenceChips(
         AppText(
             text = labels.joinToString(" · "),
             style = LegadoTheme.typography.labelSmall,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
+            maxLines = Int.MAX_VALUE,
+            overflow = TextOverflow.Clip,
         )
     }
 }
@@ -628,11 +844,26 @@ private fun RuleStatusSummary(source: BookSourceDedupSourceUi) {
         R.string.login to source.rules.login,
     )
     val configured = rules.filter { (_, status) -> status != BookSourceRuleStatus.NotConfigured }
-    if (configured.isEmpty()) return
+    if (configured.isEmpty() && source.checkStatus == null) return
     FlowRow(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
+        source.checkStatus?.let { status ->
+            AssistChip(
+                onClick = {},
+                label = {
+                    AppText(
+                        text = status.labelText(),
+                        style = LegadoTheme.typography.labelSmall,
+                    )
+                },
+                colors = AssistChipDefaults.assistChipColors(
+                    containerColor = status.containerColor(),
+                    labelColor = status.color(),
+                ),
+            )
+        }
         configured.forEach { (label, status) ->
             AssistChip(
                 onClick = {},
@@ -651,6 +882,36 @@ private fun RuleStatusSummary(source: BookSourceDedupSourceUi) {
     }
 }
 
+@Composable
+private fun BookSourceCheckStatus.labelText(): String = when (this) {
+    BookSourceCheckStatus.Pending,
+    BookSourceCheckStatus.Running -> stringResource(R.string.book_source_duplicate_check_pending)
+    BookSourceCheckStatus.Succeeded -> stringResource(R.string.book_source_duplicate_check_succeeded)
+    BookSourceCheckStatus.Failed -> stringResource(R.string.book_source_duplicate_check_failed)
+    BookSourceCheckStatus.Cancelled -> stringResource(R.string.book_source_duplicate_check_cancelled)
+    BookSourceCheckStatus.Expired -> stringResource(R.string.book_source_check_results_expired)
+}
+
+@Composable
+private fun BookSourceCheckStatus.color() = when (this) {
+    BookSourceCheckStatus.Succeeded -> LegadoTheme.colorScheme.primary
+    BookSourceCheckStatus.Failed -> LegadoTheme.colorScheme.error
+    BookSourceCheckStatus.Cancelled -> LegadoTheme.colorScheme.outline
+    BookSourceCheckStatus.Expired -> LegadoTheme.colorScheme.outline
+    BookSourceCheckStatus.Pending,
+    BookSourceCheckStatus.Running -> LegadoTheme.colorScheme.tertiary
+}
+
+@Composable
+private fun BookSourceCheckStatus.containerColor() = when (this) {
+    BookSourceCheckStatus.Succeeded -> LegadoTheme.colorScheme.primaryContainer
+    BookSourceCheckStatus.Failed -> LegadoTheme.colorScheme.errorContainer
+    BookSourceCheckStatus.Cancelled -> LegadoTheme.colorScheme.surfaceContainerHighest
+    BookSourceCheckStatus.Expired -> LegadoTheme.colorScheme.surfaceContainerHighest
+    BookSourceCheckStatus.Pending,
+    BookSourceCheckStatus.Running -> LegadoTheme.colorScheme.tertiaryContainer
+}
+
 private fun BookSourceRuleStatus.symbol(): String = when (this) {
     BookSourceRuleStatus.ConfiguredUnverified -> "?"
     BookSourceRuleStatus.ValidationSucceeded -> "✓"
@@ -660,11 +921,34 @@ private fun BookSourceRuleStatus.symbol(): String = when (this) {
 
 @Composable
 private fun BookSourceMatchType.labelText(): String = when (this) {
-    BookSourceMatchType.NormalizedUrl -> stringResource(R.string.book_source_duplicate_normalized_url)
-    BookSourceMatchType.SameHost -> stringResource(R.string.book_source_duplicate_same_host)
+    BookSourceMatchType.SameBaseAddress -> stringResource(R.string.book_source_duplicate_same_base_address)
+    BookSourceMatchType.SameAccessSite -> stringResource(R.string.book_source_duplicate_same_access_site)
+    BookSourceMatchType.SameHostDifferentEndpoint -> stringResource(R.string.book_source_duplicate_same_host_different_endpoint)
+    BookSourceMatchType.SameRedirectAddress -> stringResource(R.string.book_source_duplicate_same_redirect_address)
     BookSourceMatchType.SameSearchEntry -> stringResource(R.string.book_source_duplicate_search_entry)
     BookSourceMatchType.SimilarStructure -> stringResource(R.string.book_source_duplicate_similar_structure)
     BookSourceMatchType.SimilarName -> stringResource(R.string.book_source_duplicate_similar_name)
+}
+
+@Composable
+private fun BookSourceMatchLevel.labelText(): String = when (this) {
+    BookSourceMatchLevel.Determined,
+    BookSourceMatchLevel.HighlySuspected -> stringResource(R.string.book_source_duplicate_level_high)
+    BookSourceMatchLevel.WeakHint -> stringResource(R.string.book_source_duplicate_level_weak)
+}
+
+@Composable
+private fun BookSourceMatchLevel.color() = when (this) {
+    BookSourceMatchLevel.Determined,
+    BookSourceMatchLevel.HighlySuspected -> LegadoTheme.colorScheme.primary
+    BookSourceMatchLevel.WeakHint -> LegadoTheme.colorScheme.outline
+}
+
+@Composable
+private fun BookSourceMatchLevel.containerColor() = when (this) {
+    BookSourceMatchLevel.Determined,
+    BookSourceMatchLevel.HighlySuspected -> LegadoTheme.colorScheme.primaryContainer
+    BookSourceMatchLevel.WeakHint -> LegadoTheme.colorScheme.surfaceContainerHigh
 }
 
 @Composable
@@ -685,9 +969,11 @@ private fun BookSourceRuleStatus.containerColor() = when (this) {
 
 @Composable
 private fun BookSourceMatchType.color() = when (this) {
-    BookSourceMatchType.NormalizedUrl -> LegadoTheme.colorScheme.tertiary
-    BookSourceMatchType.SameHost,
+    BookSourceMatchType.SameBaseAddress -> LegadoTheme.colorScheme.tertiary
+    BookSourceMatchType.SameAccessSite,
     BookSourceMatchType.SameSearchEntry -> LegadoTheme.colorScheme.secondary
+    BookSourceMatchType.SameHostDifferentEndpoint -> LegadoTheme.colorScheme.outline
+    BookSourceMatchType.SameRedirectAddress -> LegadoTheme.colorScheme.outline
     BookSourceMatchType.SimilarStructure -> LegadoTheme.colorScheme.tertiary
     BookSourceMatchType.SimilarName -> LegadoTheme.colorScheme.outline
 }
@@ -698,15 +984,19 @@ private fun BookSourceMatchType.containerColor() = LegadoTheme.colorScheme.surfa
 @Composable
 private fun BookSourceDedupDeletePreviewDialog(
     preview: BookSourceDeletePreviewUi?,
+    relationLevel: BookSourceMatchLevel?,
+    relationType: BookSourceMatchType?,
     cookieConfirmed: Boolean,
     sharedCookieDeleteConfirmed: Boolean,
     onCancel: () -> Unit,
     onConfirm: () -> Unit,
     onConfirmKeepUnknownCache: () -> Unit,
     onConfirmDeleteUnknownCache: () -> Unit,
-    onUnknownCacheDecision: (String, UnknownCacheMigrationDecision) -> Unit,
-    unknownFileCacheDecisions: Map<String, FileCacheMigrationDecision>,
-    onUnknownFileCacheDecision: (String, FileCacheMigrationDecision) -> Unit,
+    unknownSourceDataItemsBySource: Map<String, List<io.legado.app.domain.usecase.BookSourceDataPreview>>,
+    onUnknownCacheDecision: (String, String, UnknownCacheMigrationDecision) -> Unit,
+    unknownFileCacheDecisions: Map<String, Map<String, FileCacheMigrationDecision>>,
+    unknownFileCacheItemsBySource: Map<String, List<io.legado.app.domain.usecase.BookSourceFileCachePreview>>,
+    onUnknownFileCacheDecision: (String, String, FileCacheMigrationDecision) -> Unit,
     onConfirmKeepCookie: () -> Unit,
     onConfirmCopyCookie: () -> Unit,
     onConfirmDeleteCookie: () -> Unit,
@@ -721,6 +1011,10 @@ private fun BookSourceDedupDeletePreviewDialog(
         text = when {
             preview?.loading == true -> stringResource(R.string.loading)
             preview == null -> ""
+            relationLevel == BookSourceMatchLevel.WeakHint -> stringResource(
+                R.string.book_source_duplicate_weak_delete_warning,
+                relationType?.labelText() ?: stringResource(R.string.all),
+            )
             preview.referencedBookCount > 0 -> stringResource(
                 R.string.book_source_delete_referenced_warning,
                 preview.referencedBookCount,
@@ -766,7 +1060,9 @@ private fun BookSourceDedupDeletePreviewDialog(
                             current.unknownSourceDataItems.size,
                         ),
                     )
-                    current.unknownSourceDataItems.take(10).forEach { item ->
+                    unknownSourceDataItemsBySource.flatMap { (sourceUrl, items) ->
+                        items.take(10).map { sourceUrl to it }
+                    }.forEach { (sourceUrl, item) ->
                         AppText(
                             text = stringResource(
                                 R.string.book_source_delete_cache_item,
@@ -775,7 +1071,7 @@ private fun BookSourceDedupDeletePreviewDialog(
                                 item.deadline,
                             ),
                         )
-                        UnknownCacheDecisionButtons(item.key, onUnknownCacheDecision)
+                        UnknownCacheDecisionButtons(sourceUrl, item.key, onUnknownCacheDecision)
                     }
                 }
                 if (current.fileCacheItems.isNotEmpty()) {
@@ -795,7 +1091,9 @@ private fun BookSourceDedupDeletePreviewDialog(
                 }
                 if (current.unknownFileCacheItems.isNotEmpty()) {
                     AppText(stringResource(R.string.book_source_delete_unknown_file_cache, current.unknownFileCacheItems.size))
-                    current.unknownFileCacheItems.take(20).forEach { item ->
+                    unknownFileCacheItemsBySource.flatMap { (sourceUrl, items) ->
+                        items.take(20).map { sourceUrl to it }
+                    }.forEach { (sourceUrl, item) ->
                         AppText(
                             text = stringResource(
                                 R.string.book_source_delete_file_cache_item,
@@ -808,12 +1106,12 @@ private fun BookSourceDedupDeletePreviewDialog(
                         )
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                             SmallPlainButton(text = stringResource(R.string.book_source_delete_keep_unknown_cache), onClick = {
-                                onUnknownFileCacheDecision(item.path, FileCacheMigrationDecision.Keep)
+                                onUnknownFileCacheDecision(sourceUrl, item.path, FileCacheMigrationDecision.Keep)
                             })
                             SmallPlainButton(text = stringResource(R.string.book_source_delete_remove_unknown_cache), onClick = {
-                                onUnknownFileCacheDecision(item.path, FileCacheMigrationDecision.Delete)
+                                onUnknownFileCacheDecision(sourceUrl, item.path, FileCacheMigrationDecision.Delete)
                             })
-                            unknownFileCacheDecisions[item.path]?.let { AppText(it.name, style = LegadoTheme.typography.labelSmall) }
+                            unknownFileCacheDecisions[sourceUrl]?.get(item.path)?.let { AppText(it.name, style = LegadoTheme.typography.labelSmall) }
                         }
                     }
                 }

@@ -4,11 +4,6 @@ import android.net.Uri
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.Stable
 import io.legado.app.data.entities.BookSource
-import io.legado.app.domain.usecase.BookSourceMatchType
-import io.legado.app.domain.usecase.BookSourceAvailabilityCapability
-import io.legado.app.domain.usecase.BookSourceRecommendationReason
-import io.legado.app.domain.usecase.BookSourceRelationshipEvidence
-import io.legado.app.domain.usecase.BookSourceRuleProfile
 import io.legado.app.ui.widget.components.importComponents.BaseImportUiState
 import io.legado.app.ui.widget.components.importComponents.ImportStatus
 import io.legado.app.ui.widget.components.importComponents.ImportDecision
@@ -44,34 +39,6 @@ data class BookSourceCheckOptionsUi(
     val checkInfo: Boolean = true,
     val checkCategory: Boolean = true,
     val checkContent: Boolean = true,
-)
-
-@Immutable
-data class BookSourceDedupSourceUi(
-    val sourceUrl: String,
-    val name: String,
-    val enabled: Boolean,
-    val referencedBookCount: Int,
-    val score: Int,
-    val reasons: ImmutableList<BookSourceRecommendationReason>,
-    val hasCookie: Boolean,
-    val hasVariablesOrCache: Boolean,
-    val rules: BookSourceRuleProfile,
-    val retained: Boolean = false,
-    val availabilityScore: Int = 0,
-    val retentionValue: Int = 0,
-    val evidenceTypes: ImmutableList<BookSourceMatchType> = persistentListOf(),
-    val relationshipEvidence: ImmutableList<BookSourceRelationshipEvidence> = persistentListOf(),
-    val availabilityCapabilities: ImmutableList<BookSourceAvailabilityCapability> = persistentListOf(),
-)
-
-@Immutable
-data class BookSourceDedupGroupUi(
-    val matchType: BookSourceMatchType,
-    val sources: ImmutableList<BookSourceDedupSourceUi>,
-    val recommendedSourceUrl: String,
-    val ignored: Boolean = false,
-    val groupId: String = "",
 )
 
 @Immutable

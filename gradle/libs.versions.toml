@@ -97,6 +97,7 @@ uiautomator = "2.4.0"
 benchmarkMacroJunit4 = "1.4.1"
 baselineprofile = "1.4.1"
 profileinstaller = "1.4.1"
+workmanager = "2.11.0"
 [libraries]
 
 accompanist-webview = { module = "com.google.accompanist:accompanist-webview", version.ref = "accompanistWebview" }
@@ -254,6 +255,10 @@ lyricViewx = { module = "com.github.Moriafly:LyricViewX", version.ref = "lyricVi
 androidx-uiautomator = { group = "androidx.test.uiautomator", name = "uiautomator", version.ref = "uiautomator" }
 androidx-benchmark-macro-junit4 = { group = "androidx.benchmark", name = "benchmark-macro-junit4", version.ref = "benchmarkMacroJunit4" }
 androidx-profileinstaller = { group = "androidx.profileinstaller", name = "profileinstaller", version.ref = "profileinstaller" }
+
+androidx-workmanager-runtime = { module = "androidx.work:work-runtime-ktx", version.ref = "workmanager" }
+androidx-workmanager-rxjava3 = { module = "androidx.work:work-rxjava3", version.ref = "workmanager" }
+androidx-workmanager-testing = { module = "androidx.work:work-testing", version.ref = "workmanager" }
 
 [bundles]
 coroutines = ["kotlinx-coroutines-core", "kotlinx-coroutines-android"]

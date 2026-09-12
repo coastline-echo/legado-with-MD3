@@ -24,11 +24,18 @@ import io.legado.app.ui.book.source.dedup.invertBookSourceDedupSelection
 import io.legado.app.ui.book.source.dedup.selectVisibleBookSourceDedupUrls
 import io.legado.app.ui.book.source.dedup.sortBookSourceDedupGroups
 import io.legado.app.ui.book.source.dedup.BookSourceDedupSort
+import io.legado.app.ui.book.source.dedup.BookSourceEnabledFilter
+import io.legado.app.ui.book.source.dedup.removeBookSourceDedupUrls
+import io.legado.app.ui.book.source.dedup.shouldPromptAfterSourceChange
 import io.legado.app.ui.book.source.dedup.stableCandidateGroupId
-import io.legado.app.ui.book.source.manage.BookSourceDedupGroupUi
-import io.legado.app.ui.book.source.manage.BookSourceDedupSourceUi
+import io.legado.app.ui.book.source.dedup.migrateIgnoredBookSourceDedupGroupIds
+import io.legado.app.ui.book.source.dedup.BookSourceDedupGroupUi
+import io.legado.app.ui.book.source.dedup.BookSourceDedupSourceUi
 import io.legado.app.ui.book.source.manage.BookSourceDeletePreviewUi
 import io.legado.app.utils.normalizeSearchUrlHint
+import io.legado.app.utils.normalizeBookSourceDedupSearchUrlHint
+import io.legado.app.utils.BookSourceDedupSearchResolution
+import io.legado.app.utils.analyzeBookSourceDedupSearchEntry
 import io.legado.app.ui.book.source.manage.resolveBookSourceImportStatus
 import io.legado.app.ui.book.source.manage.canMigrateAllSources
 import io.legado.app.ui.book.source.manage.BookSourceImportDisplayEntry
@@ -45,9 +52,51 @@ import kotlinx.collections.immutable.toImmutableMap
 import kotlinx.collections.immutable.toImmutableSet
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlinx.coroutines.test.runTest
 
 class BookSourceDedupHeuristicsTest {
+
+    @Test
+    fun `source edit prompts but deletion suppression does not`() {
+        assertTrue(shouldPromptAfterSourceChange(false))
+        assertTrue(!shouldPromptAfterSourceChange(true))
+    }
+
+    @Test
+    fun `enabled filter keeps only matching sources`() {
+        val rules = BookSourceRuleProfile(
+            BookSourceRuleStatus.NotConfigured, BookSourceRuleStatus.NotConfigured,
+            BookSourceRuleStatus.NotConfigured, BookSourceRuleStatus.NotConfigured,
+            BookSourceRuleStatus.NotConfigured, BookSourceRuleStatus.NotConfigured,
+        )
+        fun source(url: String, enabled: Boolean) = BookSourceDedupSourceUi(
+            sourceUrl = url, name = url, enabled = enabled, referencedBookCount = 0,
+            score = 0, reasons = persistentListOf(), hasCookie = false,
+            hasVariablesOrCache = false, rules = rules,
+        )
+        val group = BookSourceDedupGroupUi(
+            matchType = BookSourceMatchType.SameBaseAddress,
+            sources = persistentListOf(source("enabled", true), source("disabled", false)),
+            recommendedSourceUrl = "enabled",
+        )
+        assertEquals(1, filterBookSourceDedupGroups(persistentListOf(group), null, "", BookSourceEnabledFilter.Enabled).single().sources.size)
+        assertEquals("disabled", filterBookSourceDedupGroups(persistentListOf(group), null, "", BookSourceEnabledFilter.Disabled).single().sources.single().sourceUrl)
+    }
+
+    @Test
+    fun `deleting one source removes singleton groups`() {
+        val rules = BookSourceRuleProfile(
+            BookSourceRuleStatus.NotConfigured, BookSourceRuleStatus.NotConfigured,
+            BookSourceRuleStatus.NotConfigured, BookSourceRuleStatus.NotConfigured,
+            BookSourceRuleStatus.NotConfigured, BookSourceRuleStatus.NotConfigured,
+        )
+        fun source(url: String) = BookSourceDedupSourceUi(url, url, true, 0, 0, persistentListOf(), false, false, rules)
+        val group = BookSourceDedupGroupUi(BookSourceMatchType.SameBaseAddress,
+            persistentListOf(source("a"), source("b")), "a")
+        assertTrue(removeBookSourceDedupUrls(persistentListOf(group), setOf("a")).isEmpty())
+    }
 
     @Test
     fun `check state counts only the active batch`() {
@@ -188,9 +237,9 @@ class BookSourceDedupHeuristicsTest {
 
     @Test
     fun `import status tones distinguish raw conflicts and internal duplicates`() {
-        assertEquals(ImportStatusTone.Muted, ImportStatus.RawSourceKeyConflict.tone())
+        assertEquals(ImportStatusTone.Error, ImportStatus.RawSourceKeyConflict.tone())
         assertEquals(ImportStatusTone.Warning, ImportStatus.InternalDuplicate.tone())
-        assertEquals(ImportStatusTone.Info, ImportStatus.HostConflict.tone())
+        assertEquals(ImportStatusTone.Secondary, ImportStatus.HostConflict.tone())
         assertEquals(ImportStatusTone.Error, ImportStatus.InvalidUrl.tone())
     }
 
@@ -307,11 +356,17 @@ class BookSourceDedupHeuristicsTest {
             exploreInfoStatus = BookSourceCheckStatus.Failed.name,
             searchTocStatus = BookSourceCheckStatus.Succeeded.name,
             exploreTocStatus = BookSourceCheckStatus.Cancelled.name,
+            resolvedUrl = "https://example.com/final",
+            keyword = "我的",
+            settingsJson = "{\"checkSearch\":true}",
         ).toDomain()
         assertEquals(BookSourceCheckStatus.Succeeded, result.stageStatuses[BookSourceCheckStage.SearchInfo])
         assertEquals(BookSourceCheckStatus.Failed, result.stageStatuses[BookSourceCheckStage.ExploreInfo])
         assertEquals(BookSourceCheckStatus.Succeeded, result.stageStatuses[BookSourceCheckStage.SearchToc])
         assertEquals(BookSourceCheckStatus.Cancelled, result.stageStatuses[BookSourceCheckStage.ExploreToc])
+        assertEquals("https://example.com/final", result.resolvedUrl)
+        assertEquals("我的", result.keyword)
+        assertEquals("{\"checkSearch\":true}", result.settingsFingerprint)
     }
 
     @Test
@@ -462,6 +517,18 @@ class BookSourceDedupHeuristicsTest {
         assertEquals(expected, normalizeSearchUrlHint("/search?kw={{key}}&page={{page}}", base))
         assertEquals(expected, normalizeSearchUrlHint("search?kw={{key}}&page={{page}}", base))
         assertEquals(expected, normalizeSearchUrlHint("@js:baseUrl + '/search?kw=' + key + '&page=' + page", base))
+        assertEquals(
+            "https://example.com/books/search?kw={key}",
+            normalizeBookSourceDedupSearchUrlHint("search?kw={{key}}", "https://example.com/books/##@源A"),
+        )
+        assertEquals(
+            "https://example.com/books/search?kw={key}",
+            normalizeBookSourceDedupSearchUrlHint("search?kw={{key}}", "example.com/books/"),
+        )
+        assertEquals(
+            "https://example.com/books/search?kw={key}",
+            normalizeBookSourceDedupSearchUrlHint("@js:baseUrl + '/search?kw=' + key", "https://example.com/books/##@源A"),
+        )
     }
 
     @Test
@@ -471,6 +538,8 @@ class BookSourceDedupHeuristicsTest {
         assertEquals(null, normalizeSearchUrlHint(dynamic, base))
         val post = "{\"method\":\"POST\",\"body\":\"key+page\"}"
         assertEquals(post, normalizeSearchUrlHint(post, base))
+        assertEquals(BookSourceDedupSearchResolution.Runtime, analyzeBookSourceDedupSearchEntry(dynamic, base).resolution)
+        assertEquals(BookSourceDedupSearchResolution.NotConfigured, analyzeBookSourceDedupSearchEntry(null, base).resolution)
     }
 
     @Test
@@ -511,8 +580,8 @@ class BookSourceDedupHeuristicsTest {
 
     @Test
     fun `status tone separates confirmed warning info and muted states`() {
-        assertEquals(ImportStatusTone.Warning, ImportStatus.NormalizedConflict.tone())
-        assertEquals(ImportStatusTone.Info, ImportStatus.HostConflict.tone())
+        assertEquals(ImportStatusTone.Info, ImportStatus.NormalizedConflict.tone())
+        assertEquals(ImportStatusTone.Secondary, ImportStatus.HostConflict.tone())
         assertEquals(ImportStatusTone.Warning, ImportStatus.InternalDuplicate.tone())
         assertEquals(ImportStatusTone.Error, ImportStatus.InvalidUrl.tone())
     }
@@ -565,7 +634,7 @@ class BookSourceDedupHeuristicsTest {
     }
 
     @Test
-    fun `relationship evidence retains every matching relation for one source`() {
+    fun `relationship evidence retains every matching relation for one source`() = runTest {
         val rules = BookSourceRuleProfile(
             BookSourceRuleStatus.NotConfigured,
             BookSourceRuleStatus.NotConfigured,
@@ -593,23 +662,23 @@ class BookSourceDedupHeuristicsTest {
         )
 
         val evidence = buildBookSourceRelationshipEvidence(
-            listOf(profile("https://a.example/book"), profile("https://a.example/other")),
+            listOf(profile("https://a.example/book"), profile("https://a.example/book/")),
         ).getValue("https://a.example/book")
 
         assertEquals(
             setOf(
-                BookSourceMatchType.NormalizedUrl,
-                BookSourceMatchType.SameHost,
+                BookSourceMatchType.SameBaseAddress,
+                BookSourceMatchType.SameAccessSite,
                 BookSourceMatchType.SameSearchEntry,
                 BookSourceMatchType.SimilarName,
             ),
             evidence.map { it.type }.toSet(),
         )
-        assertEquals("a.example", evidence.single { it.type == BookSourceMatchType.SameHost }.relationKey)
+        assertEquals("https://a.example:443", evidence.single { it.type == BookSourceMatchType.SameAccessSite }.relationKey)
     }
 
     @Test
-    fun `dynamic search scripts do not produce search relationship evidence`() {
+    fun `dynamic search scripts do not produce search relationship evidence`() = runTest {
         val rules = BookSourceRuleProfile(
             BookSourceRuleStatus.NotConfigured,
             BookSourceRuleStatus.NotConfigured,
@@ -646,6 +715,38 @@ class BookSourceDedupHeuristicsTest {
     }
 
     @Test
+    fun `different protocol on same host is reported as different access`() = runTest {
+        val rules = BookSourceRuleProfile(
+            BookSourceRuleStatus.NotConfigured,
+            BookSourceRuleStatus.NotConfigured,
+            BookSourceRuleStatus.NotConfigured,
+            BookSourceRuleStatus.NotConfigured,
+            BookSourceRuleStatus.NotConfigured,
+            BookSourceRuleStatus.NotConfigured,
+        )
+        fun profile(url: String) = BookSourceValueProfile(
+            source = BookSource(bookSourceUrl = url, bookSourceName = url),
+            identity = normalizeBookSourceUrl(url),
+            rules = rules,
+            referencedBookCount = 0,
+            hasCookie = false,
+            hasVariablesOrCache = false,
+            lastCheckStatus = BookSourceRuleStatus.ConfiguredUnverified,
+            responseTime = 0,
+            lastUpdateTime = 0,
+            availabilityScore = 0,
+            retentionValue = 0,
+            score = 0,
+            reasons = emptyList(),
+        )
+        val evidence = buildBookSourceRelationshipEvidence(
+            listOf(profile("http://a.example"), profile("https://a.example")),
+        ).values.flatten()
+        assertTrue(evidence.any { it.type == BookSourceMatchType.SameHostDifferentEndpoint })
+        assertTrue(evidence.none { it.type == BookSourceMatchType.SameAccessSite })
+    }
+
+    @Test
     fun `dedup state exposes the shared list selection model`() {
         val source = BookSourceDedupSourceUi(
             "https://a.example", "甲站", true, 0, 1, persistentListOf(), false, false,
@@ -657,7 +758,7 @@ class BookSourceDedupHeuristicsTest {
         )
         val state = BookSourceDedupUiState(
             groups = persistentListOf(
-                BookSourceDedupGroupUi(BookSourceMatchType.SameHost, persistentListOf(source), source.sourceUrl),
+                BookSourceDedupGroupUi(BookSourceMatchType.SameAccessSite, persistentListOf(source), source.sourceUrl),
             ),
             selectedSourceUrls = persistentSetOf(source.sourceUrl),
             searchQuery = "甲站",
@@ -697,16 +798,30 @@ class BookSourceDedupHeuristicsTest {
     @Test
     fun `candidate group id is stable regardless of source ordering`() {
         assertEquals(
-            stableCandidateGroupId(BookSourceMatchType.SameHost, listOf("b", "a")),
-            stableCandidateGroupId(BookSourceMatchType.SameHost, listOf("a", "b")),
+            stableCandidateGroupId(BookSourceMatchType.SameAccessSite, listOf("b", "a")),
+            stableCandidateGroupId(BookSourceMatchType.SameAccessSite, listOf("a", "b")),
         )
     }
 
     @Test
     fun `candidate group id changes when members or relation type changes`() {
-        val original = stableCandidateGroupId(BookSourceMatchType.SameHost, listOf("a", "b"))
-        assertNotEquals(original, stableCandidateGroupId(BookSourceMatchType.SameHost, listOf("a", "c")))
+        val original = stableCandidateGroupId(BookSourceMatchType.SameAccessSite, listOf("a", "b"))
+        assertNotEquals(original, stableCandidateGroupId(BookSourceMatchType.SameAccessSite, listOf("a", "c")))
         assertNotEquals(original, stableCandidateGroupId(BookSourceMatchType.SimilarName, listOf("a", "b")))
+    }
+
+    @Test
+    fun `ignored group migration keeps only exact stable ids`() {
+        val weak = stableCandidateGroupId(
+            BookSourceMatchType.SameAccessSite,
+            listOf("a", "b"),
+        )
+        val stronger = stableCandidateGroupId(
+            BookSourceMatchType.SameAccessSite,
+            listOf("a", "b"),
+        )
+        assertEquals(weak, stronger)
+        assertEquals(setOf(weak), migrateIgnoredBookSourceDedupGroupIds(setOf(weak), setOf(stronger)).toSet())
     }
 
     @Test
@@ -721,7 +836,7 @@ class BookSourceDedupHeuristicsTest {
         )
         val groups = persistentListOf(
             BookSourceDedupGroupUi(
-                matchType = BookSourceMatchType.SameHost,
+                matchType = BookSourceMatchType.SameAccessSite,
                 sources = persistentListOf(
                     BookSourceDedupSourceUi("https://a.example", "甲站", true, 0, 10, persistentListOf(), false, false, rules),
                     BookSourceDedupSourceUi("https://b.example", "乙站", true, 0, 8, persistentListOf(), false, false, rules),
@@ -744,13 +859,13 @@ class BookSourceDedupHeuristicsTest {
         val first = BookSourceDedupSourceUi("https://a.example", "甲站", true, 0, 1, persistentListOf(), false, false, rules)
         val second = BookSourceDedupSourceUi("https://b.example", "乙站", true, 0, 1, persistentListOf(), false, false, rules)
         val groups = persistentListOf(
-            BookSourceDedupGroupUi(BookSourceMatchType.SameHost, persistentListOf(first, second), first.sourceUrl),
+            BookSourceDedupGroupUi(BookSourceMatchType.SameAccessSite, persistentListOf(first, second), first.sourceUrl),
         )
 
         val visible = visibleBookSourceDedupUrls(groups, null, "乙站")
         assertEquals(setOf("https://b.example"), visible)
         assertEquals(
-            emptySet<String>(),
+            setOf("https://a.example"),
             invertBookSourceDedupSelection(
                 visible.toImmutableSet(),
                 persistentSetOf("https://a.example", "https://b.example"),
@@ -781,7 +896,7 @@ class BookSourceDedupHeuristicsTest {
             rules = rules,
         )
         val smaller = BookSourceDedupGroupUi(
-            BookSourceMatchType.SameHost,
+            BookSourceMatchType.SameAccessSite,
             persistentListOf(source("https://a.example", "甲", 8)),
             "https://a.example",
         )
@@ -809,12 +924,12 @@ class BookSourceDedupHeuristicsTest {
             BookSourceRuleStatus.NotConfigured, BookSourceRuleStatus.NotConfigured,
         )
         val group = BookSourceDedupGroupUi(
-            matchType = BookSourceMatchType.SameHost,
+            matchType = BookSourceMatchType.SameAccessSite,
             sources = persistentListOf(
                 BookSourceDedupSourceUi("https://a.example", "甲站", true, 0, 1, persistentListOf(), false, false, rules),
             ),
             recommendedSourceUrl = "https://a.example",
         )
-        assertEquals(0, filterBookSourceDedupGroups(persistentListOf(group), BookSourceMatchType.SameHost, "").size)
+        assertEquals(0, filterBookSourceDedupGroups(persistentListOf(group), BookSourceMatchType.SameAccessSite, "").size)
     }
 }

@@ -211,6 +211,7 @@ class ChangeBookSourceUseCase(
 ) {
 
     /** 计算 Cookie 在旧书源与目标书源之间的可执行迁移方案。 */
+    /** 仅规划 Cookie 去向，不执行复制、删除或覆盖。 */
     suspend fun planCookieMigration(oldSourceUrl: String, targetSourceUrl: String): CookieMigrationPlan {
         val oldDomain = cookieDomainOf(oldSourceUrl)
         val targetDomain = cookieDomainOf(targetSourceUrl)
@@ -228,6 +229,7 @@ class ChangeBookSourceUseCase(
     }
 
     /** 仅在用户明确选择 Copy 时写入；Keep/Confirm 不会改动任何 Cookie。 */
+    /** 按已确认的 Cookie 决策执行复制或删除。 */
     suspend fun applyCookieMigration(
         plan: CookieMigrationPlan,
         decision: CookieMigrationDecision,
@@ -265,6 +267,7 @@ class ChangeBookSourceUseCase(
     }
 
     /** 生成变量、用户信息和缓存的迁移预览，不在规划阶段修改数据库。 */
+    /** 规划变量、用户信息和缓存键迁移，并标出需要用户决策的冲突。 */
     suspend fun planSourceDataMigration(oldSourceUrl: String, targetSourceUrl: String): List<SourceDataMigrationItem> {
         val oldData = database.cacheDao.getSourceData(oldSourceUrl).associate { cache ->
             cache.key.replace(oldSourceUrl, targetSourceUrl) to cache.value
@@ -274,6 +277,7 @@ class ChangeBookSourceUseCase(
     }
 
     /** 列出明确关联和疑似关联缓存；疑似项必须由用户逐项决定。 */
+    /** 列出来源缓存及其归属，供删除预览和未知项确认使用。 */
     suspend fun planCacheMigration(sourceUrl: String): List<SourceCacheMigrationItem> =
         database.cacheDao.allKeys().mapNotNull { key -> classifySourceCacheKey(key, sourceUrl)?.let { key to it } }
             .let { candidates ->
@@ -292,6 +296,7 @@ class ChangeBookSourceUseCase(
 
     /** 仅迁移无冲突的书源关联缓存；调用方必须先完成冲突确认。 */
     /** 根据用户确认执行来源数据迁移，并处理目标键冲突。 */
+    /** 按逐项决策迁移来源数据；未确认的冲突不会被静默覆盖。 */
     suspend fun migrateSourceData(
         oldSourceUrl: String,
         targetSourceUrl: String,
@@ -342,23 +347,28 @@ class ChangeBookSourceUseCase(
         }
     }
 
+    /** 处理无法自动归属的缓存项，明确区分保留、删除和移动。 */
     suspend fun migrateUnknownCacheItems(
         oldSourceUrl: String,
         targetSourceUrl: String,
         items: List<SourceCacheMigrationItem>,
     ) {
         database.withTransaction {
-            val existing = database.cacheDao.allKeys().toSet()
+            val existing = database.cacheDao.allKeys().toMutableSet()
             items.filter { it.ownership == SourceCacheOwnership.Unknown }
                 .forEach { item ->
                     val cache = database.cacheDao.get(item.key) ?: return@forEach
                     val targetKey = item.key.replace(oldSourceUrl, targetSourceUrl)
-                    if (targetKey !in existing) database.cacheDao.insert(cache.copy(key = targetKey))
+                    if (targetKey !in existing) {
+                        database.cacheDao.insert(cache.copy(key = targetKey))
+                        existing += targetKey
+                    }
                 }
         }
     }
 
     /** 仅删除用户明确选择的文件；调用方必须传入预览所得路径。 */
+    /** 删除用户明确选择的文件缓存，并返回实际删除数量。 */
     fun deleteFileCacheItems(items: List<FileCacheMigrationItem>): Int {
         var deleted = 0
         val root = java.io.File(io.legado.app.help.book.BookHelp.cachePath).canonicalFile
@@ -388,6 +398,7 @@ class ChangeBookSourceUseCase(
     }
 
     /** 将单本书切换到目标书源，并按选项迁移关联状态。 */
+    /** 完成单个书源的数据迁移和替换；失败时保留原来源。 */
     suspend fun changeTo(
         oldBook: Book,
         newBook: Book,
@@ -426,6 +437,7 @@ class ChangeBookSourceUseCase(
     }
 
     /** 批量切换书源；单本失败不会回滚已经成功迁移的其他书籍。 */
+    /** 顺序处理批量换源，每个来源独立返回结果。 */
     suspend fun batchChangeTo(
         books: List<Book>,
         source: BookSource,
@@ -483,6 +495,7 @@ class ChangeBookSourceUseCase(
      * 先完成所有网络搜索、详情和目录读取；任一书籍无法准备时不写入任何书籍数据。
      * 删除书源流程使用此方法，避免旧实现边搜索边迁移造成部分迁移。
      */
+    /** 生成批量换源计划，不执行数据库或缓存写入。 */
     suspend fun prepareBatchChangeTo(
         books: List<Book>,
         source: BookSource,
@@ -519,6 +532,7 @@ class ChangeBookSourceUseCase(
         return PreparedBatchChangeResult(migrations, failedCount, skippedCount)
     }
 
+    /** 应用已确认的批量换源计划，并保留失败项供重试。 */
     suspend fun applyPreparedBatchChange(
         prepared: PreparedBatchChangeResult,
         options: ChangeSourceMigrationOptions,

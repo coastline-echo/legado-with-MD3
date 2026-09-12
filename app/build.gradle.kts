@@ -193,6 +193,7 @@ dependencies {
     testImplementation(libs.junit)
     testImplementation(libs.robolectric)
     testImplementation(libs.kotlinx.coroutines.test)
+    testImplementation(libs.androidx.workmanager.testing)
     androidTestImplementation(libs.bundles.androidTest)
     implementation(libs.kotlin.stdlib)
     implementation(libs.kotlinx.collections.immutable)
@@ -223,6 +224,7 @@ dependencies {
     implementation(libs.room.ktx)
     ksp(libs.room.compiler)
     androidTestImplementation(libs.room.testing)
+    androidTestImplementation(libs.androidx.workmanager.testing)
     implementation(libs.liveeventbus)
     implementation(libs.jsoup)
     implementation(libs.json.path)
@@ -313,4 +315,5 @@ dependencies {
     implementation(libs.backdrop)
     implementation(libs.lyricViewx)
     implementation(libs.timber)
+    implementation(libs.androidx.workmanager.runtime)
 }

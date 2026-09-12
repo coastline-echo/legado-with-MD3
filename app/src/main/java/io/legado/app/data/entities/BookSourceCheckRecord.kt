@@ -3,7 +3,7 @@ package io.legado.app.data.entities
 import androidx.room.Entity
 import androidx.room.PrimaryKey
 
-/** 书源网络检测的持久化结果。阶段状态和检测设置以 JSON 保存。 */
+/** 书源网络检测的持久化结果，包含阶段状态、关键词、设置指纹和最终响应地址。 */
 @Entity(tableName = "book_source_check_records")
 data class BookSourceCheckRecord(
     @PrimaryKey val sourceUrl: String,
@@ -26,4 +26,5 @@ data class BookSourceCheckRecord(
     val errorMessage: String? = null,
     val keyword: String = "",
     val settingsJson: String = "",
+    val resolvedUrl: String? = null,
 )

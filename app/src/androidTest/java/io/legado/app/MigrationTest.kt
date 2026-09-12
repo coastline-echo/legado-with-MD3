@@ -32,13 +32,13 @@ class MigrationTest {
     @Test
     @Throws(IOException::class)
     fun migrateAll() {
-        // Create earliest version of the database.
+        // 创建最早版本的数据库。
         helper.createDatabase(TEST_DB, 50).apply {
             close()
         }
 
         // Open latest version of the database. Room will validate the schema
-        // once all migrations execute.
+        // 验证所有迁移执行完成后的数据库结构。
         Room.databaseBuilder(
             InstrumentationRegistry.getInstrumentation().targetContext,
             AppDatabase::class.java,

@@ -21,7 +21,7 @@ object DatabaseMigrations {
             migration_35_36, migration_36_37, migration_37_38, migration_38_39,
             migration_39_40, migration_40_41, migration_41_42, migration_42_43,
             migration_82_83, migration_98_99, migration_99_100,
-            migration_102_103, migration_103_104,
+            migration_102_103, migration_103_104, migration_104_105,
         )
     }
 
@@ -578,8 +578,34 @@ object DatabaseMigrations {
                     `errorMessage` TEXT,
                     `keyword` TEXT NOT NULL,
                     `settingsJson` TEXT NOT NULL,
+                    `resolvedUrl` TEXT,
                     PRIMARY KEY(`sourceUrl`)
                 )""".trimIndent()
+            )
+            database.execSQL(
+                """CREATE TABLE IF NOT EXISTS `book_source_dedup_scan_records` (
+                    `id` INTEGER NOT NULL,
+                    `status` TEXT NOT NULL,
+                    `phase` TEXT,
+                    `completed` INTEGER NOT NULL,
+                    `total` INTEGER NOT NULL,
+                    `sourceSignature` TEXT NOT NULL,
+                    `algorithmVersion` INTEGER NOT NULL,
+                    `resultJson` TEXT,
+                    `checkpointJson` TEXT,
+                    `updatedAt` INTEGER NOT NULL,
+                    PRIMARY KEY(`id`)
+                )""".trimIndent()
+            )
+        }
+    }
+
+    /** Remove oversized uncompressed dedup snapshots before the first safe read. */
+    private val migration_104_105 = object : Migration(104, 105) {
+        override fun migrate(database: SupportSQLiteDatabase) {
+            database.execSQL(
+                "UPDATE book_source_dedup_scan_records SET resultJson = NULL, checkpointJson = NULL " +
+                    "WHERE length(resultJson) > 1000000 OR length(checkpointJson) > 1000000"
             )
         }
     }

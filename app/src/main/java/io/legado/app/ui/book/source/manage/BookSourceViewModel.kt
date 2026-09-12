@@ -23,6 +23,7 @@ import io.legado.app.domain.gateway.CheckSourceSettingsGateway
 import io.legado.app.domain.gateway.OtherSettingsGateway
 import io.legado.app.help.book.ContentProcessor
 import io.legado.app.domain.usecase.BookSourceDedupUseCase
+import io.legado.app.domain.usecase.bookSourceImportValueScore
 import io.legado.app.domain.usecase.ChangeBookSourceUseCase
 import io.legado.app.domain.usecase.ChangeSourceMigrationOptions
 import io.legado.app.domain.usecase.BatchChangeBookSourceResult
@@ -715,7 +716,7 @@ class BookSourceViewModel(
                         source = source,
                         originalIndex = index,
                         duplicateGroupKey = bookSourceImportDuplicateKey(source.bookSourceUrl),
-                        valueScore = dedupUseCase.importValueScore(source),
+                        valueScore = bookSourceImportValueScore(source),
                         lastUpdateTime = source.lastUpdateTime,
                     )
                 }
@@ -892,6 +893,7 @@ class BookSourceViewModel(
         }
     }
 
+/** 仅解析导入文本并校验结构，不写入数据库，也不执行网络请求。 */
 private suspend fun parseImportSources(text: String, application: Application): List<BookSource> {
         val sources = when {
             text.isJsonArray() -> GSON.fromJsonArray<BookSource>(text).getOrThrow()
@@ -1176,6 +1178,10 @@ private fun BookSourceCheckResult.displayMessage(application: Application): Stri
 
         BookSourceCheckStatus.Cancelled -> application.getString(
             io.legado.app.R.string.book_source_check_item_cancelled
+        )
+
+        BookSourceCheckStatus.Expired -> application.getString(
+            io.legado.app.R.string.book_source_check_results_expired
         )
 
         BookSourceCheckStatus.Failed -> when (failure) {

@@ -2,7 +2,7 @@
   "formatVersion": 1,
   "database": {
     "version": 104,
-    "identityHash": "682cc426c8bd58042cc2ffe15dd24df0",
+    "identityHash": "a5727b53b448bd8c3a2134b2bdc2fbb3",
     "entities": [
       {
         "tableName": "books",
@@ -4769,7 +4769,7 @@
       },
       {
         "tableName": "book_source_check_records",
-        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`sourceUrl` TEXT NOT NULL, `checkedAt` INTEGER NOT NULL, `sourceFingerprint` TEXT NOT NULL, `overallStatus` TEXT NOT NULL, `searchStatus` TEXT, `exploreStatus` TEXT, `infoStatus` TEXT, `tocStatus` TEXT, `contentStatus` TEXT, `searchInfoStatus` TEXT, `exploreInfoStatus` TEXT, `searchTocStatus` TEXT, `exploreTocStatus` TEXT, `searchContentStatus` TEXT, `exploreContentStatus` TEXT, `loginStatus` TEXT, `responseTime` INTEGER NOT NULL, `errorMessage` TEXT, `keyword` TEXT NOT NULL, `settingsJson` TEXT NOT NULL, PRIMARY KEY(`sourceUrl`))",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`sourceUrl` TEXT NOT NULL, `checkedAt` INTEGER NOT NULL, `sourceFingerprint` TEXT NOT NULL, `overallStatus` TEXT NOT NULL, `searchStatus` TEXT, `exploreStatus` TEXT, `infoStatus` TEXT, `tocStatus` TEXT, `contentStatus` TEXT, `searchInfoStatus` TEXT, `exploreInfoStatus` TEXT, `searchTocStatus` TEXT, `exploreTocStatus` TEXT, `searchContentStatus` TEXT, `exploreContentStatus` TEXT, `loginStatus` TEXT, `responseTime` INTEGER NOT NULL, `errorMessage` TEXT, `keyword` TEXT NOT NULL, `settingsJson` TEXT NOT NULL, `resolvedUrl` TEXT, PRIMARY KEY(`sourceUrl`))",
         "fields": [
           {
             "fieldPath": "sourceUrl",
@@ -4877,12 +4877,86 @@
             "columnName": "settingsJson",
             "affinity": "TEXT",
             "notNull": true
+          },
+          {
+            "fieldPath": "resolvedUrl",
+            "columnName": "resolvedUrl",
+            "affinity": "TEXT"
           }
         ],
         "primaryKey": {
           "autoGenerate": false,
           "columnNames": [
             "sourceUrl"
+          ]
+        }
+      },
+      {
+        "tableName": "book_source_dedup_scan_records",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` INTEGER NOT NULL, `status` TEXT NOT NULL, `phase` TEXT, `completed` INTEGER NOT NULL, `total` INTEGER NOT NULL, `sourceSignature` TEXT NOT NULL, `algorithmVersion` INTEGER NOT NULL, `resultJson` TEXT, `checkpointJson` TEXT, `updatedAt` INTEGER NOT NULL, PRIMARY KEY(`id`))",
+        "fields": [
+          {
+            "fieldPath": "id",
+            "columnName": "id",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "status",
+            "columnName": "status",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "phase",
+            "columnName": "phase",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "completed",
+            "columnName": "completed",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "total",
+            "columnName": "total",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "sourceSignature",
+            "columnName": "sourceSignature",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "algorithmVersion",
+            "columnName": "algorithmVersion",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "resultJson",
+            "columnName": "resultJson",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "checkpointJson",
+            "columnName": "checkpointJson",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "updatedAt",
+            "columnName": "updatedAt",
+            "affinity": "INTEGER",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "id"
           ]
         }
       }
@@ -4895,7 +4969,7 @@
     ],
     "setupQueries": [
       "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
-      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '682cc426c8bd58042cc2ffe15dd24df0')"
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, 'a5727b53b448bd8c3a2134b2bdc2fbb3')"
     ]
   }
 }

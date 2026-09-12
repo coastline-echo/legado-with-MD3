@@ -47,10 +47,14 @@ private fun requestAddressFingerprint(value: String): String {
     }.trimEnd('/')
 }
 
+/** 将 Room 检测记录恢复为领域结果；未知历史状态按失败处理。 */
 internal fun BookSourceCheckRecord.toDomain(): BookSourceCheckResult = BookSourceCheckResult(
     status = status(overallStatus),
     detail = errorMessage,
     sourceFingerprint = sourceFingerprint,
+    resolvedUrl = resolvedUrl,
+    keyword = keyword,
+    settingsFingerprint = settingsJson,
     checkedAt = checkedAt,
     stageStatuses = mapOfNotNull(
         BookSourceCheckStage.Search to searchStatus,
@@ -68,6 +72,7 @@ internal fun BookSourceCheckRecord.toDomain(): BookSourceCheckResult = BookSourc
     ).mapValues { status(it.value) },
 )
 
+/** 将领域检测结果写入 Room，保留关键词、设置指纹和最终响应地址。 */
 internal fun BookSourceCheckResult.toRecord(
     source: BookSource,
     keyword: String,
