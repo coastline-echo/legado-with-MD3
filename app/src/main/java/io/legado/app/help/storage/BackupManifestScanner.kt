@@ -60,10 +60,14 @@ object BackupManifestScanner {
         if (!source.has("categories") || source.get("categories")?.isJsonNull == true) {
             source.add("categories", JsonArray())
         }
+        if (!source.has("configItems") || source.get("configItems")?.isJsonNull == true) {
+            source.add("configItems", JsonArray())
+        }
         if (!source.has("sensitiveCategories") || source.get("sensitiveCategories")?.isJsonNull == true) {
             source.add("sensitiveCategories", JsonArray())
         }
         return GSON.fromJson(source, BackupManifest::class.java)
+
     }
 
     private fun toInternalItem(source: JsonObject): JsonObject = JsonObject().apply {
@@ -134,8 +138,11 @@ object BackupManifestScanner {
         manifestWarning?.let { warnings += it }
         val parsedManifest = manifest
             ?.copy(
-                integrity = integrity ?: manifest.integrity,
-                technical = integrity?.recovery ?: manifest.technical,
+                // 永久排除的配置项不是备份内容；旧清单即使残留也不得进入预览、统计和恢复结果。
+                configItems = manifest?.configItems.orEmpty().filter { it.key !in alwaysIgnoredPreferenceKeys },
+                technical = (integrity?.recovery ?: BackupManifestTechnical()).let { technical ->
+                    technical.copy(configItems = technical.configItems.filter { it.key !in alwaysIgnoredPreferenceKeys })
+                },
             )
             ?.withTechnicalCategoryIds()
             ?.withTechnicalSensitiveCategoryIds()
@@ -201,8 +208,11 @@ object BackupManifestScanner {
             }
         }
         val mergedManifest = manifest.copy(
-            integrity = integrity ?: manifest.integrity,
-            technical = integrity?.recovery ?: manifest.technical,
+            configItems = manifest.configItems.filter { it.key !in alwaysIgnoredPreferenceKeys },
+            integrity = integrity ?: BackupIntegrity(),
+            technical = (integrity?.recovery ?: BackupManifestTechnical()).let { technical ->
+                technical.copy(configItems = technical.configItems.filter { it.key !in alwaysIgnoredPreferenceKeys })
+            },
         )
             .withTechnicalCategoryIds()
             .withTechnicalSensitiveCategoryIds()

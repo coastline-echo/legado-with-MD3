@@ -83,12 +83,12 @@ internal fun RestorePreviewScreen(
                     onClick = {
                         if (preview.mode == RestoreMode.CLEAR_THEN_RESTORE) {
                             onIntent(BackupConfigIntent.RequestClearRestoreConfirmation(
-                                preview.uri, preview.networkName, preview.selectedCategories, preview.localPassword,
+                                preview.uri, preview.networkName, preview.selectedCategories, preview.localPassword, preview.mode,
                             ))
                         } else if (preview.networkName != null) {
-                            onIntent(BackupConfigIntent.ConfirmNetworkRestorePreview(preview.networkName))
+                            onIntent(BackupConfigIntent.ConfirmNetworkRestorePreview(preview.networkName, preview.selectedCategories, preview.categoryModes, preview.localPassword, preview.mode))
                         } else {
-                            onIntent(BackupConfigIntent.ConfirmRestorePreview(preview.uri))
+                            onIntent(BackupConfigIntent.ConfirmRestorePreview(preview.uri, preview.selectedCategories, preview.categoryModes, preview.localPassword, preview.mode))
                         }
                     },
                     modifier = Modifier.weight(1f),
@@ -189,6 +189,40 @@ internal fun RestorePreviewScreen(
                     color = LegadoTheme.colorScheme.primary,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                 )
+            }
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    MediumTonalButton(
+                        text = stringResource(R.string.select_all),
+                        onClick = { onIntent(BackupConfigIntent.SetAllRestorePreviewCategories(true)) },
+                        modifier = Modifier.weight(1f),
+                    )
+                    MediumTonalButton(
+                        text = stringResource(R.string.un_select_all),
+                        onClick = { onIntent(BackupConfigIntent.SetAllRestorePreviewCategories(false)) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                if (preview.mode == RestoreMode.BY_CATEGORY) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        MediumTonalButton(
+                            text = stringResource(R.string.restore_category_keep_application),
+                            onClick = { onIntent(BackupConfigIntent.SetAllRestorePreviewCategoryModes(RestoreMode.KEEP_APPLICATION)) },
+                            modifier = Modifier.weight(1f),
+                        )
+                        MediumTonalButton(
+                            text = stringResource(R.string.restore_category_use_backup),
+                            onClick = { onIntent(BackupConfigIntent.SetAllRestorePreviewCategoryModes(RestoreMode.USE_BACKUP)) },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
             }
             items(categories, key = { it }) { category ->
                 val checked = category in preview.selectedCategories

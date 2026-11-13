@@ -13,6 +13,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import io.legado.app.R
@@ -35,6 +36,15 @@ internal fun RestoreResultScreen(
 ) {
     BackHandler(onBack = onBackClick)
     val failed = result.failedCategories
+    // Miuix 某些调色板会把 error 映射成接近主题色；恢复失败必须保持稳定的错误色。
+    val restoreErrorColor = if (LegadoTheme.isDark) Color(0xFFFFB4AB) else Color(0xFFBA1A1A)
+    val outcomeColor = when (result.outcome) {
+        io.legado.app.domain.model.BackupRestoreOutcome.FAILED,
+        io.legado.app.domain.model.BackupRestoreOutcome.PRECONDITION_FAILED,
+        io.legado.app.domain.model.BackupRestoreOutcome.PARTIAL -> restoreErrorColor
+        io.legado.app.domain.model.BackupRestoreOutcome.SUCCESS_WITH_WARNINGS -> LegadoTheme.colorScheme.tertiary
+        io.legado.app.domain.model.BackupRestoreOutcome.SUCCESS -> LegadoTheme.colorScheme.primary
+    }
     val restored = result.categoryStats.filter { (category, stats) ->
         category !in failed && stats.inserted + stats.updated + stats.deleted > 0
     }
@@ -81,7 +91,7 @@ internal fun RestoreResultScreen(
                         failed.size,
                         skippedByIgnore.size,
                     ),
-                    color = LegadoTheme.colorScheme.onSurfaceVariant,
+                    color = outcomeColor,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
                 )
                 sourceLabel?.let {
@@ -99,6 +109,7 @@ internal fun RestoreResultScreen(
                         name = restoreCategoryTitle(category),
                         status = stringResource(R.string.restore_result_status_success),
                         detail = restoreStatsText(stats.inserted, stats.updated, stats.deleted),
+                        statusColorOverride = LegadoTheme.colorScheme.primary,
                     )
                 }
             }
@@ -113,7 +124,12 @@ internal fun RestoreResultScreen(
                 }
             }
             if (failed.isNotEmpty()) {
-                item { RestoreResultSectionTitle(R.string.restore_result_failures_title) }
+                item {
+                    RestoreResultSectionTitle(
+                        R.string.restore_result_failures_title,
+                        restoreErrorColor,
+                    )
+                }
                 items(failed.toList(), key = { "failed:$it" }) { category ->
                     val details = result.failedCategoryDetails[category].orEmpty().distinct()
                         .map { readableRestoreFailure(it) }
@@ -122,6 +138,8 @@ internal fun RestoreResultScreen(
                         status = stringResource(R.string.restore_result_status_failed),
                         detail = details.joinToString(stringResource(R.string.backup_config_summary_separator))
                             .ifBlank { stringResource(R.string.restore_result_failure_unknown) },
+                        statusColorOverride = restoreErrorColor,
+                        detailColorOverride = restoreErrorColor,
                     )
                 }
             }
@@ -166,10 +184,13 @@ private fun restoreStatsText(inserted: Int, updated: Int, deleted: Int): String 
     ).joinToString(stringResource(R.string.backup_config_summary_separator))
 
 @Composable
-private fun RestoreResultSectionTitle(@androidx.annotation.StringRes resId: Int) {
+private fun RestoreResultSectionTitle(
+    @androidx.annotation.StringRes resId: Int,
+    color: Color = LegadoTheme.colorScheme.primary,
+) {
     Text(
         text = stringResource(resId),
-        color = LegadoTheme.colorScheme.primary,
+        color = color,
         modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
     )
 }

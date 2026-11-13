@@ -127,7 +127,8 @@ object BackupManifestBuilder {
                 size = canonical.length(),
             )
         }.sortedBy { it.name }
-        val sortedConfigItems = configItems.sortedWith(
+        val exportableConfigItems = configItems.filter { it.key !in alwaysIgnoredPreferenceKeys }
+        val sortedConfigItems = exportableConfigItems.sortedWith(
             compareBy<BackupManifestConfigItem>(
                 { it.status != "写入失败" && it.status != "不支持" },
                 { it.name },

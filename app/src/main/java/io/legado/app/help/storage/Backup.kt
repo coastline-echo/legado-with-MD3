@@ -622,14 +622,15 @@ if (BackupConfig.sensitiveSelection.includes(BackupSensitiveCategory.DIRECT_LINK
                 DirectLinkUpload.ruleFileName,
             ),
         )
+        // 永久排除项不是“备份失败/用户忽略项”，不进入清单、统计或恢复配置项集合。
+        val excludedConfigKeys = alwaysIgnoredPreferenceKeys + PreferKey.backupPath
         val configIntegrity = BackupConfigIntegrityChecker.check(
-            snapshotKeys = configMap.keys,
+            snapshotKeys = configMap.keys - excludedConfigKeys,
             written = writtenConfigKeys,
-            ignored = ignoredConfigKeys,
-            unsupported = unsupportedConfigKeys,
-            requiredKeys = requiredConfigKeys,
+            ignored = ignoredConfigKeys - excludedConfigKeys,
+            unsupported = unsupportedConfigKeys - excludedConfigKeys,
+            requiredKeys = requiredConfigKeys - excludedConfigKeys
         )
-        // 未设置的键没有进入持久化快照，是正常状态；仍在清单中说明，但不计为备份警告。
         warningCount += configIntegrity.unsupported.size +
             configIntegrity.failed.size + manifestWarnings.size
         val manifestFileNamesByCategory = manifestCategoryByFile.entries
@@ -684,7 +685,7 @@ if (BackupConfig.sensitiveSelection.includes(BackupSensitiveCategory.DIRECT_LINK
                 if (BackupConfig.ignoreCoverConfig) add("coverConfig")
             },
             configItems = (configMap.keys + configIntegrity.notSet)
-                .filter { it != PreferKey.backupPath }
+                .filter { it !in excludedConfigKeys }
                 .map { key ->
                 BackupManifestConfigItem(
                     key = key,

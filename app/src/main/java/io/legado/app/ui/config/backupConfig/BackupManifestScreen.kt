@@ -16,6 +16,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import io.legado.app.R
@@ -165,7 +166,7 @@ internal fun BackupManifestScreen(
                 ManifestStatusRow(
                     name = name,
                     status = displayStatus,
-                    detail = details.joinToString(stringResource(R.string.backup_config_summary_separator)),
+                    detail = details.joinToString("\n"),
                 )
             }
             if (!onlyIssues && emptyCategories.isNotEmpty()) {
@@ -334,15 +335,17 @@ internal fun ManifestStatusRow(
     status: String,
     detail: String,
     muted: Boolean = false,
+    statusColorOverride: Color? = null,
+    detailColorOverride: Color? = null,
 ) {
     val contentColor = if (muted) {
         LegadoTheme.colorScheme.onSurfaceVariant
     } else {
         LegadoTheme.colorScheme.onSurface
     }
-    val statusColor = when (status) {
-        "已备份", "已写入", "已加密写入" -> LegadoTheme.colorScheme.primary
-        "未备份", "写入失败", "不支持" -> LegadoTheme.colorScheme.error
+    val statusColor = statusColorOverride ?: when (status) {
+        "已备份", "已写入", "已加密写入", "成功" -> LegadoTheme.colorScheme.primary
+        "未备份", "写入失败", "失败", "恢复失败", "不支持" -> LegadoTheme.colorScheme.error
         else -> LegadoTheme.colorScheme.onSurfaceVariant
     }
     Column(
@@ -357,8 +360,9 @@ internal fun ManifestStatusRow(
         if (detail.isNotBlank()) {
             Text(
                 text = detail,
-                color = LegadoTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(top = 2.dp),
+                style = LegadoTheme.typography.bodySmall,
+                color = detailColorOverride ?: LegadoTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(start = 16.dp, top = 2.dp, end = 16.dp),
             )
         }
     }

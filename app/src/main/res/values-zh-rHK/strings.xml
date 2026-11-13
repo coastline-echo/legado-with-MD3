@@ -2492,7 +2492,7 @@
     <string name="volume_management">卷管理</string>
     <string name="web_service_auto_start">開啟應用時啟動 Web 服務</string>
     <string name="webdav_restore_fail">WebDAV 還原失敗\n%1$s</string>
-    <string name="webdav_restore_fallback_message">%1$s\n改為從本機備份還原</string>
+    <string name="webdav_restore_fallback_message">%1$s\n是否使用本機備份檔案？</string>
     <string name="website_disabled">網站已禁用</string>
     <string name="webtoon">條漫</string>
     <string name="weekday_fri">週五</string>
@@ -3178,6 +3178,7 @@
     <string name="backup_sensitive_direct_link_desc">直鏈上傳規則中儲存的憑據。</string>
     <string name="backup_sensitive_other_desc">其他可能包含私密資訊的欄位。</string>
     <string name="backup_restore_progress_summary">類別：%5$s\n已處理：%1$d/%2$d\n警告：%3$d\n失敗：%4$d</string>
+    <string name="backup_restore_progress_summary_without_category">已處理：%1$d/%2$d\n警告：%3$d\n失敗：%4$d</string>
     <string name="backup_restore_progress_preparing">正在準備操作…</string>
     <string name="backup_stage_prepare">準備資料</string>
     <string name="backup_stage_database">匯出資料庫</string>
@@ -3207,7 +3208,7 @@
     <string name="restore_strategy_replace">清除所選類別後恢復</string>
     <string name="restore_strategy_replace_desc">二次確認後，先清除所選類別，再恢復備份資料。</string>
     <string name="restore_clear_confirm_title">確認清除並還原？</string>
-    <string name="restore_clear_confirm_message">將先刪除所選類別的本機資料，再匯入備份。備份中缺少或為空的類別不會被清除。</string>
+    <string name="restore_clear_confirm_message">將先刪除所選類別的本機資料，再完全使用備份內容還原。備份中不存在的資料也會被刪除；未選擇的類別不受影響。已選但備份為空的類別還原後將為空。</string>
     <string name="restore_clear_confirm_count">將清除 %1$d 個類別</string>
     <string name="restore_clear_confirm_collapsed_hint">已選擇清除範圍，點擊下方查看全部類別</string>
     <string name="restore_clear_confirm_view_all">查看清除範圍</string>
@@ -3267,4 +3268,10 @@
     <string name="backup_local_result_failed">本地備份：失敗</string>
     <string name="backup_webdav_result_success">WebDAV 上傳：成功</string>
     <string name="backup_webdav_result_failed">WebDAV 備份：失敗</string>
+    <string name="webdav_restore_reason_not_configured">WebDAV 帳戶或密碼尚未設定。</string>
+    <string name="webdav_restore_reason_invalid_url">WebDAV 位址為空或格式不正確。</string>
+    <string name="webdav_restore_reason_auth_failed">WebDAV 驗證失敗，請檢查帳戶及密碼。</string>
+    <string name="webdav_restore_reason_network">無法連線至 WebDAV 伺服器，請檢查網絡連線。</string>
+    <string name="webdav_restore_reason_server">WebDAV 伺服器拒絕請求或無法處理請求。</string>
+    <string name="webdav_restore_reason_unknown">無法讀取 WebDAV 備份清單。</string>
 </resources>

@@ -202,7 +202,7 @@
     <string name="restore_fail_with_error">Restore failed: %1$s</string>
     <string name="restore_from_local">Restore from Local</string>
     <string name="restore_from_network">Restore from Network</string>
-    <string name="webdav_restore_fallback_message">%1$s\nRestore from a local backup instead.</string>
+    <string name="webdav_restore_fallback_message">%1$s\nUse a local backup file instead?</string>
     <string name="webdav_restore_fail">WebDAV restore failed\n%1$s</string>
     <string name="screen_direction">Screen Orientation</string>
     <string name="screen_sensor">Auto(sensor)</string>
@@ -4016,6 +4016,7 @@
     <string name="backup_sensitive_not_selected">Not included in this backup</string>
     <string name="backup_sensitive_no_items">No masked items to display</string>
     <string name="backup_restore_progress_summary">Category: %5$s\nProcessed: %1$d/%2$d\nWarnings: %3$d\nFailures: %4$d</string>
+    <string name="backup_restore_progress_summary_without_category">Progress: %1$d/%2$d\nWarnings: %3$d\nFailures: %4$d</string>
     <string name="backup_restore_progress_preparing">Preparing operation…</string>
     <string name="backup_stage_prepare">Preparing data</string>
     <string name="backup_stage_database">Exporting database</string>
@@ -4049,7 +4050,7 @@
     <string name="restore_strategy_merge_desc">Keep app-only records while merging backup data. Saved settings may be updated.</string>
     <string name="restore_strategy_replace_desc">After a second confirmation, clear selected categories before restoring backup data.</string>
     <string name="restore_clear_confirm_title">Confirm clear and restore?</string>
-    <string name="restore_clear_confirm_message">The selected categories will be deleted from this device before the backup is restored. Missing or empty backup categories will not be cleared.</string>
+    <string name="restore_clear_confirm_message">The selected categories will be replaced completely with the backup data. Local data missing from the backup will also be deleted; unselected categories are not affected. A selected empty backup category will become empty.</string>
     <string name="restore_clear_confirm_count">%1$d categories will be cleared</string>
     <string name="restore_clear_confirm_collapsed_hint">A clear range is selected. View all categories below.</string>
     <string name="restore_clear_confirm_view_all">View clear range</string>
@@ -4063,4 +4064,10 @@
     <string name="import_old_no_files">No legacy backup files found.</string>
     <string name="import_old_unsupported">Unsupported legacy backup file.</string>
     <string name="import_old_result">Processed: %1$d, imported: %2$d, failed: %3$d, skipped: %4$d</string>
+    <string name="webdav_restore_reason_not_configured">WebDAV account or password is not configured.</string>
+    <string name="webdav_restore_reason_invalid_url">The WebDAV address is empty or invalid.</string>
+    <string name="webdav_restore_reason_auth_failed">WebDAV authentication failed. Check the account and password.</string>
+    <string name="webdav_restore_reason_network">The WebDAV server could not be reached. Check the network connection.</string>
+    <string name="webdav_restore_reason_server">The WebDAV server rejected or could not process the request.</string>
+    <string name="webdav_restore_reason_unknown">The WebDAV backup list could not be loaded.</string>
 </resources>

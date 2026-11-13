@@ -76,8 +76,9 @@ object RestoreCategoryPlanner {
                 mode = mode,
                 backupItemIds = input.backupItemIds,
                 applicationItemIds = input.applicationItemIds,
-                // 空类别仍表示“没有可恢复数据”，不能借清空模式隐式清空应用。
-                clearApplication = input.backupItemIds.isNotEmpty(),
+                // 该模式已经经过用户明确选择并二次确认；即使备份文件是明确空数组，
+                // 也必须清空目标类别。普通恢复不会进入此分支，因此不会因空备份误删。
+                clearApplication = true,
                 importItemIds = input.backupItemIds,
                 deleteItemIds = emptySet(),
                 skippedByIgnore = false,

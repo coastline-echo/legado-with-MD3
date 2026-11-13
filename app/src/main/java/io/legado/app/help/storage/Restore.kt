@@ -527,8 +527,7 @@ private suspend fun restore(
         // 按同一类别目录记录选择范围；只把用户未勾选的类别展示为“未处理”，
         // 不参与实际恢复统计，也不把忽略/失败误报成“无变化”。
         val availableCategories = plannerInputs
-            .filter { it.backupPresent &&
-                (mode != RestoreMode.CLEAR_THEN_RESTORE || it.backupItemIds.isNotEmpty()) }
+            .filter { it.backupPresent }
             .mapTo(linkedSetOf()) { it.category }
         val chosenCategories = if (mode == RestoreMode.BY_CATEGORY || mode == RestoreMode.CLEAR_THEN_RESTORE) {
             availableCategories.intersect(selectedCategories)
@@ -585,7 +584,9 @@ private suspend fun restore(
             return enabled
         }
         fun useBackup(category: String): Boolean =
-            if (category in explicitlyEmptyCategories) {
+            if (mode == RestoreMode.CLEAR_THEN_RESTORE) {
+                true
+            } else if (category in explicitlyEmptyCategories) {
                 false
             } else if (mode == RestoreMode.KEEP_APPLICATION && category in BackupRestoreCategoryCatalog.configurationCategories) {
                 // 普通恢复保留数据库中的应用独有记录，但配置文件和设置键按备份更新。
@@ -599,6 +600,18 @@ private suspend fun restore(
         // 空输入表示沿用当前设备本地密码；只有非空输入才覆盖默认密码。
         // 跨设备恢复时，用户输入原设备设置的同一个本地密码即可解密。
         val aes = BackupAES(backupPassword.takeIf { !it.isNullOrEmpty() })
+        fun <T> restoreItems(
+            category: String,
+            values: List<T>,
+            identity: (T) -> String,
+            existing: Set<String>,
+        ): Pair<List<T>, List<T>> {
+            val plan = categoryPlans[category]
+            // planner 已经按类别策略计算出唯一的导入身份集合；实际写入必须复用
+            // 这份集合，不能在执行层再次按 mode 推导，否则 UI 选择与实际恢复可能分叉。
+            val importable = values.filter { identity(it) in (plan?.importItemIds.orEmpty()) }
+            return importable.partition { identity(it) in existing }
+        }
         var categoryFailures = 0
         val failedCategories = linkedSetOf<String>()
         val failedCategoryCounts = linkedMapOf<String, Int>()
@@ -625,7 +638,10 @@ private suspend fun restore(
             )
         }
         if (selected("resources")) {
-            val resourceFailures = restoreBackgroundResources(path)
+            val resourceFailures = restoreBackgroundResources(
+                path = path,
+                clearApplication = categoryPlans["resources"]?.clearApplication == true,
+            )
 if (resourceFailures > 0) {
                 categoryFailures += resourceFailures
                 failedCategories += "resources"
@@ -669,8 +685,13 @@ if (resourceFailures > 0) {
                 if (booksToDelete.isNotEmpty()) {
                     appDb.bookDao.delete(*booksToDelete.toTypedArray())
                 }
-                if (restorePlan.booksToUpdate.isNotEmpty()) {
-                    appDb.bookDao.update(*restorePlan.booksToUpdate.toTypedArray())
+                val booksToUpdate = if (categoryPlans["bookshelf"]?.mode == RestoreMode.KEEP_APPLICATION) {
+                    emptyList()
+                } else {
+                    restorePlan.booksToUpdate
+                }
+                if (booksToUpdate.isNotEmpty()) {
+                    appDb.bookDao.update(*booksToUpdate.toTypedArray())
                 }
                 if (restorePlan.booksToInsert.isNotEmpty()) {
                     appDb.bookDao.insert(*restorePlan.booksToInsert.toTypedArray())
@@ -698,14 +719,14 @@ if (resourceFailures > 0) {
                             if (markings != null) appDb.bookMarkingDao.deleteAll()
                         }
                         bookmarks?.let { values ->
-                            val existing = appDb.bookmarkDao.all.mapTo(hashSetOf()) { it.time }
-                            val (toUpdate, toInsert) = values.partition { it.time in existing }
+                            val existing = appDb.bookmarkDao.all.mapTo(hashSetOf()) { "bookmark:${it.time}" }
+                            val (toUpdate, toInsert) = restoreItems("bookmark", values, { "bookmark:${it.time}" }, existing)
                             toUpdate.forEach { appDb.bookmarkDao.update(it) }
                             appDb.bookmarkDao.insert(*toInsert.toTypedArray())
                         }
                         markings?.let { values ->
                             val existing = appDb.bookMarkingDao.all.mapTo(hashSetOf()) { it.id }
-                            val (toUpdate, toInsert) = values.partition { it.id in existing }
+                            val (toUpdate, toInsert) = restoreItems("bookmark", markings, { "marking:${it.id}" }, existing)
                             toUpdate.forEach { appDb.bookMarkingDao.upsert(it) }
                             appDb.bookMarkingDao.insert(*toInsert.toTypedArray())
                         }
@@ -723,8 +744,8 @@ if (selected("bookGroup") && BackupConfig.dbIsNotIgnored("bookGroup")) {
                         if (plan?.clearApplication == true) {
                             appDb.bookGroupDao.deleteAll()
                         }
-                        val existing = appDb.bookGroupDao.all.mapTo(hashSetOf()) { it.groupId }
-                        val (toUpdate, toInsert) = groups.partition { it.groupId in existing }
+                        val existing = appDb.bookGroupDao.all.mapTo(hashSetOf()) { it.groupId.toString() }
+                        val (toUpdate, toInsert) = restoreItems("bookGroup", groups, { it.groupId.toString() }, existing)
                         appDb.bookGroupDao.update(*toUpdate.toTypedArray())
                         appDb.bookGroupDao.insert(*toInsert.toTypedArray())
                     }
@@ -744,7 +765,7 @@ if (selected("bookGroup") && BackupConfig.dbIsNotIgnored("bookGroup")) {
                         appDb.bookSourceDao.deleteAll()
                     }
                     val existing = appDb.bookSourceDao.all.mapTo(hashSetOf()) { it.bookSourceUrl }
-                    val (toUpdate, toInsert) = sources.partition { it.bookSourceUrl in existing }
+                    val (toUpdate, toInsert) = restoreItems("bookSource", sources, { it.bookSourceUrl }, existing)
                     appDb.bookSourceDao.update(*toUpdate.toTypedArray())
                     appDb.bookSourceDao.insert(*toInsert.toTypedArray())
                         }
@@ -764,7 +785,7 @@ if (selected("bookGroup") && BackupConfig.dbIsNotIgnored("bookGroup")) {
                         appDb.rssSourceDao.deleteAll()
                     }
                     val existing = appDb.rssSourceDao.all.mapTo(hashSetOf()) { it.sourceUrl }
-                    val (toUpdate, toInsert) = sources.partition { it.sourceUrl in existing }
+                    val (toUpdate, toInsert) = restoreItems("rssSource", sources, { it.sourceUrl }, existing)
                     appDb.rssSourceDao.update(*toUpdate.toTypedArray())
                     appDb.rssSourceDao.insert(*toInsert.toTypedArray())
                         }
@@ -782,7 +803,7 @@ if (selected("rssStar") && BackupConfig.dbIsNotIgnored("rssStar")) {
                             appDb.rssStarDao.deleteAll()
                         }
                         val existing = appDb.rssStarDao.all.mapTo(hashSetOf()) { "${it.origin}|${it.link}" }
-                        val (toUpdate, toInsert) = stars.partition { "${it.origin}|${it.link}" in existing }
+                        val (toUpdate, toInsert) = restoreItems("rssStar", stars, { "${it.origin}|${it.link}" }, existing)
                         appDb.rssStarDao.update(*toUpdate.toTypedArray())
                         appDb.rssStarDao.insert(*toInsert.toTypedArray())
                     }
@@ -799,8 +820,8 @@ if (selected("replaceRule") && BackupConfig.dbIsNotIgnored("replaceRule")) {
                         if (plan?.clearApplication == true) {
                             appDb.replaceRuleDao.deleteAll()
                         }
-                        val existing = appDb.replaceRuleDao.all.mapTo(hashSetOf()) { it.id }
-                        val (toUpdate, toInsert) = rules.partition { it.id in existing }
+                        val existing = appDb.replaceRuleDao.all.mapTo(hashSetOf()) { it.id.toString() }
+                        val (toUpdate, toInsert) = restoreItems("replaceRule", rules, { it.id.toString() }, existing)
                         appDb.replaceRuleDao.update(*toUpdate.toTypedArray())
                         appDb.replaceRuleDao.insert(*toInsert.toTypedArray())
                     }
@@ -818,7 +839,7 @@ if (selected("searchHistory") && BackupConfig.dbIsNotIgnored("searchHistory")) {
                             appDb.searchKeywordDao.deleteAll()
                         }
                         val existing = appDb.searchKeywordDao.all.mapTo(hashSetOf()) { it.word }
-                        val (toUpdate, toInsert) = keywords.partition { it.word in existing }
+                        val (toUpdate, toInsert) = restoreItems("searchHistory", keywords, { it.word }, existing)
                         appDb.searchKeywordDao.update(*toUpdate.toTypedArray())
                         appDb.searchKeywordDao.insert(*toInsert.toTypedArray())
                     }
@@ -835,8 +856,8 @@ if (selected("sourceSub") && BackupConfig.dbIsNotIgnored("sourceSub")) {
                         if (plan?.clearApplication == true) {
                             appDb.ruleSubDao.deleteAll()
                         }
-                        val existing = appDb.ruleSubDao.all.mapTo(hashSetOf()) { it.id }
-                        val (toUpdate, toInsert) = subs.partition { it.id in existing }
+                        val existing = appDb.ruleSubDao.all.mapTo(hashSetOf()) { it.id.toString() }
+                        val (toUpdate, toInsert) = restoreItems("sourceSub", subs, { it.id.toString() }, existing)
                         appDb.ruleSubDao.update(*toUpdate.toTypedArray())
                         appDb.ruleSubDao.insert(*toInsert.toTypedArray())
                     }
@@ -853,8 +874,8 @@ if (selected("sourceSub") && BackupConfig.dbIsNotIgnored("sourceSub")) {
                         if (plan?.clearApplication == true) {
                             appDb.txtTocRuleDao.deleteAll()
                         }
-                        val existing = appDb.txtTocRuleDao.all.mapTo(hashSetOf()) { it.id }
-                        val (toUpdate, toInsert) = rules.partition { it.id in existing }
+                        val existing = appDb.txtTocRuleDao.all.mapTo(hashSetOf()) { it.id.toString() }
+                        val (toUpdate, toInsert) = restoreItems("txtTocRule", rules, { it.id.toString() }, existing)
                         appDb.txtTocRuleDao.update(*toUpdate.toTypedArray())
                         appDb.txtTocRuleDao.insert(*toInsert.toTypedArray())
                     }
@@ -878,8 +899,10 @@ if (selected("sourceSub") && BackupConfig.dbIsNotIgnored("sourceSub")) {
                 val voices = if (voiceFile.isFile) {
                     GSON.fromJsonArray<ReadAloudVoiceEntity>(voiceFile.readText()).getOrThrow()
                 } else null
+                val entries = ttss.zip(drafts)
+                    .filter { (tts, _) -> tts.id.toString() in categoryPlans["httpTTS"]?.importItemIds.orEmpty() }
                 get<HttpTtsRepository>().restore(
-                    entries = ttss.zip(drafts),
+                    entries = entries,
                     voices = voices,
                     clearApplication = categoryPlans["httpTTS"]?.clearApplication == true,
                 )
@@ -897,7 +920,7 @@ if (selected("sourceSub") && BackupConfig.dbIsNotIgnored("sourceSub")) {
                             appDb.dictRuleDao.deleteAll()
                         }
                         val existing = appDb.dictRuleDao.all.mapTo(hashSetOf()) { it.name }
-                        val (toUpdate, toInsert) = rules.partition { it.name in existing }
+                        val (toUpdate, toInsert) = restoreItems("dictRule", rules, { it.name }, existing)
                         appDb.dictRuleDao.update(*toUpdate.toTypedArray())
                         appDb.dictRuleDao.insert(*toInsert.toTypedArray())
                     }
@@ -915,7 +938,7 @@ if (selected("keyboardAssists") && BackupConfig.dbIsNotIgnored("keyboardAssists"
                             appDb.keyboardAssistsDao.deleteAll()
                         }
                         val existing = appDb.keyboardAssistsDao.all.mapTo(hashSetOf()) { "${it.type}|${it.key}" }
-                        val (toUpdate, toInsert) = assists.partition { "${it.type}|${it.key}" in existing }
+                        val (toUpdate, toInsert) = restoreItems("keyboardAssists", assists, { "${it.type}|${it.key}" }, existing)
                         appDb.keyboardAssistsDao.update(*toUpdate.toTypedArray())
                         appDb.keyboardAssistsDao.insert(*toInsert.toTypedArray())
                     }
@@ -931,7 +954,15 @@ if (selected("keyboardAssists") && BackupConfig.dbIsNotIgnored("keyboardAssists"
                         if (categoryPlans["homepageModules"]?.clearApplication == true) {
                             appDb.homepageModuleDao.replaceAll(it)
                         } else {
-                            appDb.homepageModuleDao.upsertAll(it)
+                            val existing = appDb.homepageModuleDao.getAll().mapTo(hashSetOf()) { item -> item.id.toString() }
+                            val (toUpdate, toInsert) = restoreItems("homepageModules", it, { item -> item.id.toString() }, existing)
+                            appDb.homepageModuleDao.upsertAll(
+                                if (categoryPlans["homepageModules"]?.mode == RestoreMode.KEEP_APPLICATION) {
+                                    toInsert
+                                } else {
+                                    toUpdate + toInsert
+                                }
+                            )
                         }
                     }
                 } catch (error: Exception) {
@@ -946,7 +977,10 @@ if (selected("keyboardAssists") && BackupConfig.dbIsNotIgnored("keyboardAssists"
                         if (categoryPlans["homepageCustomSets"]?.clearApplication == true) {
                             appDb.homepageCustomSetDao.replaceAll(it)
                         } else {
-                            it.forEach { item -> appDb.homepageCustomSetDao.upsert(item) }
+                            val existing = appDb.homepageCustomSetDao.getAll().mapTo(hashSetOf()) { item -> item.id.toString() }
+                            val (toUpdate, toInsert) = restoreItems("homepageCustomSets", it, { item -> item.id.toString() }, existing)
+                            (if (categoryPlans["homepageCustomSets"]?.mode == RestoreMode.KEEP_APPLICATION) toInsert else toUpdate + toInsert)
+                                .forEach { item -> appDb.homepageCustomSetDao.upsert(item) }
                         }
                     }
                 }.onFailure { reportCategoryFailure("homepageCustomSets", it) }
@@ -962,7 +996,9 @@ if (selected("keyboardAssists") && BackupConfig.dbIsNotIgnored("keyboardAssists"
                             val existing = appDb.highlightRuleDao.getAll()
                             val byId = existing.associateBy { item -> item.id }.toMutableMap()
                             val byIdentity = existing.associateBy(::highlightRuleIdentity).toMutableMap()
-                            it.distinctBy(::highlightRuleIdentity).forEach { item ->
+                            it.distinctBy(::highlightRuleIdentity)
+                                .filter { item -> item.id.toString() in categoryPlans["highlightRule"]?.importItemIds.orEmpty() }
+                                .forEach { item ->
                                 val matched = byId[item.id] ?: byIdentity[highlightRuleIdentity(item)]
                                 if (matched != null) {
                                     val normalized = item.copy(id = matched.id)
@@ -988,8 +1024,9 @@ if (selected("keyboardAssists") && BackupConfig.dbIsNotIgnored("keyboardAssists"
                             appDb.highlightTagRuleDao.replaceAll(it)
                         } else {
                             val existing = appDb.highlightTagRuleDao.getAll().mapTo(hashSetOf()) { item -> item.id }
-                            appDb.highlightTagRuleDao.update(*it.filter { item -> item.id in existing }.toTypedArray())
-                            appDb.highlightTagRuleDao.insert(*it.filter { item -> item.id !in existing }.toTypedArray())
+                            val (toUpdate, toInsert) = restoreItems("highlightTagRule", it, { item -> item.id.toString() }, existing.map { it.toString() }.toSet())
+                            appDb.highlightTagRuleDao.update(*toUpdate.toTypedArray())
+                            appDb.highlightTagRuleDao.insert(*toInsert.toTypedArray())
                         }
                     }
                 }.onFailure { reportCategoryFailure("highlightTagRule", it) }
@@ -1003,8 +1040,9 @@ if (selected("keyboardAssists") && BackupConfig.dbIsNotIgnored("keyboardAssists"
                             appDb.tagGroupRuleDao.replaceAll(it)
                         } else {
                             val existing = appDb.tagGroupRuleDao.getAll().mapTo(hashSetOf()) { item -> item.id }
-                            appDb.tagGroupRuleDao.update(*it.filter { item -> item.id in existing }.toTypedArray())
-                            appDb.tagGroupRuleDao.insert(*it.filter { item -> item.id !in existing }.toTypedArray())
+                            val (toUpdate, toInsert) = restoreItems("tagGroupRule", it, { item -> item.id.toString() }, existing.map { it.toString() }.toSet())
+                            appDb.tagGroupRuleDao.update(*toUpdate.toTypedArray())
+                            appDb.tagGroupRuleDao.insert(*toInsert.toTypedArray())
                         }
                     }
                 }.onFailure { reportCategoryFailure("tagGroupRule", it) }
@@ -1025,8 +1063,9 @@ if (selected("readRecord") && BackupConfig.dbIsNotIgnored("readRecord")) {
                             appDb.readRecordDao.clearDetails()
                             appDb.readRecordDao.clearSessions()
                         }
-                        records.orEmpty().forEach { restoreReadRecord(it) }
-                        details.orEmpty().forEach { restoreReadRecordDetail(it) }
+                        val readRecordMode = categoryPlans["readRecord"]?.mode
+                        records.orEmpty().forEach { restoreReadRecord(it, readRecordMode) }
+                        details.orEmpty().forEach { restoreReadRecordDetail(it, readRecordMode) }
                         sessions.orEmpty().forEach { restoreReadRecordSession(it) }
                         // 归一化和汇总重算属于阅读记录同一类别，必须和导入处于同一事务。
                         reconcileReadRecordAliases()
@@ -1044,9 +1083,10 @@ if (selected("readRecord") && BackupConfig.dbIsNotIgnored("readRecord")) {
                 val servers = readSensitiveListStrict<Server>(this, aes)
                 appDb.withTransaction {
                     if (categoryPlans["server"]?.clearApplication == true) appDb.serverDao.deleteAll()
-                    val existing = appDb.serverDao.all.mapTo(hashSetOf()) { server -> server.id }
-                    appDb.serverDao.update(*servers.filter { server -> server.id in existing }.toTypedArray())
-                    appDb.serverDao.insert(*servers.filter { server -> server.id !in existing }.toTypedArray())
+                    val existing = appDb.serverDao.all.mapTo(hashSetOf()) { server -> server.id.toString() }
+                    val (toUpdate, toInsert) = restoreItems("server", servers, { server -> server.id.toString() }, existing)
+                    appDb.serverDao.update(*toUpdate.toTypedArray())
+                    appDb.serverDao.insert(*toInsert.toTypedArray())
                 }
             }?.onFailure {
                 reportCategoryFailure("server", it)
@@ -1155,7 +1195,7 @@ File(path, DirectLinkUpload.ruleFileName).takeIf {
                 AppLog.put("恢复配置 XML 出错\n${e.localizedMessage}", e)
                 null
             }
-            if (!map.isNullOrEmpty()) {
+            if (map != null) {
                 try {
                     val decryptionFailures = applyConfigMap(
                         map,
@@ -1179,7 +1219,7 @@ File(path, DirectLinkUpload.ruleFileName).takeIf {
         }
         // 恢复完整 ReadSettings（文本选择菜单、阅读器 UI 设置等）
         File(path, "readSettings.json").takeIf {
-            it.isFile && selected("readSettings") && useBackup("readSettings")
+            it.isFile && selected("readSettings")
         }?.runCatching {
             val json = readText()
             get<ReadSettingsGateway>().importJson(
@@ -1393,7 +1433,9 @@ private fun restorePlannerCategories(
                     bookmarks + markings
                 }
                 "bookGroup" -> GSON.fromJsonArray<BookGroup>(file.readText()).getOrNull().orEmpty().map { it.groupId.toString() }.toSet()
-                "bookSource" -> GSON.fromJsonArray<BookSource>(file.readText()).getOrNull().orEmpty().map { it.bookSourceUrl }.toSet()
+                "bookSource" -> readSensitiveListStrict<BookSource>(
+                    file, BackupAES(backupPassword.takeIf { !it.isNullOrEmpty() })
+                ).map { it.bookSourceUrl }.toSet()
                 "rssSource" -> GSON.fromJsonArray<RssSource>(file.readText()).getOrNull().orEmpty().map { it.sourceUrl }.toSet()
                 "rssStar" -> GSON.fromJsonArray<RssStar>(file.readText()).getOrNull().orEmpty().map { "${it.origin}|${it.link}" }.toSet()
                 "replaceRule" -> GSON.fromJsonArray<ReplaceRule>(file.readText()).getOrNull().orEmpty().map { it.id.toString() }.toSet()
@@ -1454,11 +1496,32 @@ private fun restorePlannerCategories(
     }
 
     /** 恢复 ZIP 内按 hash 命名的背景资源；单张图片失败不影响其他类别。 */
-    private suspend fun restoreBackgroundResources(path: String): Int {
+    private suspend fun restoreBackgroundResources(
+        path: String,
+        clearApplication: Boolean = false,
+    ): Int {
         val scan = BackupManifestScanner.scan(File(path))
         val manifest = scan.manifest
-        val targetDir = appCtx.externalFiles.getFile("bg").apply { mkdirs() }
         var failures = 0
+        if (clearApplication) {
+            listOf(
+                appCtx.externalFiles.getFile("bg"),
+                File(appCtx.filesDir, "read_menu_icons"),
+                File(appCtx.filesDir, "title_bar_icons"),
+                File(appCtx.filesDir, "bookmark_badge_resources"),
+                File(appCtx.filesDir, "highlight_resources"),
+            ).forEach { directory ->
+                runCatching {
+                    if (directory.exists() && !directory.deleteRecursively()) {
+                        error("无法清空资源目录：${directory.name}")
+                    }
+                }.onFailure { error ->
+                    failures++
+                    AppLog.put("清空资源目录失败：${directory.absolutePath}\n${error.localizedMessage}", error)
+                }
+            }
+        }
+        val targetDir = appCtx.externalFiles.getFile("bg").apply { mkdirs() }
         val restoredResources = linkedSetOf<String>()
         // 兼容旧 WebDAV background/目录，以及调试期曾写入资源但未登记
         // manifest.resources 的 ZIP：这两类都只能按文件名迁移，不能做摘要校验。
@@ -1613,7 +1676,10 @@ private fun restorePlannerCategories(
     }
 
     /** 导入汇总记录时统一到本地分区，取已有与导入两者中的较大时长，保证重复导入幂等。 */
-    private suspend fun restoreReadRecord(readRecord: ReadRecord) {
+    private suspend fun restoreReadRecord(
+        readRecord: ReadRecord,
+        mode: RestoreMode? = RestoreMode.USE_BACKUP,
+    ) {
         val localRecord = readRecord.copy(
             deviceId = LOCAL_READ_RECORD_DEVICE_ID,
             bookName = ReadRecordIdentity.bookName(readRecord.bookName),
@@ -1624,6 +1690,7 @@ private fun restorePlannerCategories(
             localRecord.bookName,
             localRecord.bookAuthor
         )
+        if (mode == RestoreMode.KEEP_APPLICATION && existing != null) return
         appDb.readRecordDao.insert(
             existing?.copy(
                 readTime = maxOf(existing.readTime, localRecord.readTime),
@@ -1633,7 +1700,10 @@ private fun restorePlannerCategories(
     }
 
     /** 导入每日详情时统一到本地分区，取已有与导入两者中的较大统计值，保证重复导入幂等。 */
-    private suspend fun restoreReadRecordDetail(detail: ReadRecordDetail) {
+    private suspend fun restoreReadRecordDetail(
+        detail: ReadRecordDetail,
+        mode: RestoreMode? = RestoreMode.USE_BACKUP,
+    ) {
         val localDetail = detail.copy(
             deviceId = LOCAL_READ_RECORD_DEVICE_ID,
             bookName = ReadRecordIdentity.bookName(detail.bookName),
@@ -1645,6 +1715,7 @@ private fun restorePlannerCategories(
             localDetail.bookAuthor,
             localDetail.date
         )
+        if (mode == RestoreMode.KEEP_APPLICATION && existing != null) return
         appDb.readRecordDao.insertDetail(
             existing?.copy(
                 readTime = maxOf(existing.readTime, localDetail.readTime),

@@ -77,6 +77,22 @@ class BackupManifestScannerTest {
     }
 
     @Test
+    fun `null integrity and technical are reported without crashing`() {
+        val root = Files.createTempDirectory("null-manifest-sections").toFile()
+        try {
+            root.resolve("manifest.json").writeText(
+                """{"formatVersion":1,"appVersion":"test","createdAt":1,"categories":null,"configItems":null,"sensitiveCategories":null,"integrity":null,"technical":null}"""
+            )
+            val result = BackupManifestScanner.scan(root)
+            assertFalse(result.legacyFormat)
+            assertTrue(result.manifest != null)
+            assertTrue(result.warnings.any { it.contains("integrity.json") })
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
     fun `legacy directory without manifest is accepted`() {
         val root = Files.createTempDirectory("legacy-backup").toFile()
         try {

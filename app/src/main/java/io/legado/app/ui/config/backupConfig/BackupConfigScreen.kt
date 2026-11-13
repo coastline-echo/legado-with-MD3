@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -30,6 +31,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -93,6 +95,7 @@ fun BackupConfigRouteScreen(
     val context = LocalContext.current
     val state = viewModel.uiState.collectAsStateWithLifecycle().value
     val snackbarHostState = remember { SnackbarHostState() }
+    val backupRestoreListState = rememberSaveable(saver = LazyListState.Saver) { LazyListState() }
     val importScope = rememberCoroutineScope()
     val selectBackupPathLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocumentTree()
@@ -210,12 +213,9 @@ BackupConfigEffect.LaunchImportOldDataFilePicker ->
             sourceLabel = (state.activeDialog as? BackupConfigDialog.ConfigIntegrityReport)?.source?.let {
                 stringResource(
                     R.string.restore_result_source,
-                    stringResource(
-                        if (it == BackupConfigResultSource.WEBDAV) {
-                            R.string.restore_result_source_webdav
-                        } else {
-                            R.string.backup_source_local
-                        },
+                    restoreSourceText(
+                        source = it,
+                        detail = (state.activeDialog as? BackupConfigDialog.ConfigIntegrityReport)?.sourceDetail,
                     ),
                 )
             },
@@ -229,6 +229,7 @@ BackupConfigEffect.LaunchImportOldDataFilePicker ->
     } else {
         BackupConfigScreen(
             state = state,
+            listState = backupRestoreListState,
             onIntent = viewModel::onIntent,
             onBackClick = onBackClick,
             snackbarHostState = snackbarHostState,
@@ -240,6 +241,7 @@ BackupConfigEffect.LaunchImportOldDataFilePicker ->
 @Composable
 fun BackupConfigScreen(
     state: BackupConfigUiState,
+    listState: LazyListState,
     onIntent: (BackupConfigIntent) -> Unit,
     onBackClick: () -> Unit,
     snackbarHostState: SnackbarHostState,
@@ -258,6 +260,7 @@ fun BackupConfigScreen(
         },
     ) { paddingValues ->
         LazyColumn(
+            state = listState,
             modifier = Modifier.fillMaxSize(),
             contentPadding = adaptiveContentPadding(
                 top = paddingValues.calculateTopPadding(),
@@ -413,12 +416,16 @@ private fun BackupConfigSheets(
         onRestoreFromLocal = { mode -> onIntent(BackupConfigIntent.RequestLocalRestore(mode)) },
         onRestoreFromNetwork = { mode -> onIntent(BackupConfigIntent.RequestNetworkRestore(mode)) },
     )
+    val restoreFilesListState = rememberSaveable(saver = LazyListState.Saver) {
+        LazyListState()
+    }
     AppModalBottomSheet(
         show = state.activeSheet == BackupConfigSheet.RestoreFiles && state.backupNames.isNotEmpty(),
         onDismissRequest = { onIntent(BackupConfigIntent.DismissSheet) },
         title = stringResource(R.string.select_restore_file),
     ) {
         LazyColumn(
+            state = restoreFilesListState,
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(bottom = 16.dp),
@@ -720,8 +727,10 @@ private fun BackupConfigDialogs(
         show = fallback != null,
         onDismissRequest = { onIntent(BackupConfigIntent.DismissDialog) },
         title = stringResource(R.string.restore),
-        text = stringResource(R.string.webdav_restore_fallback_message, fallback?.error.orEmpty()),
-        confirmText = stringResource(R.string.ok),
+        text = fallback?.let {
+            stringResource(R.string.webdav_restore_fallback_message, stringResource(it.reasonRes))
+        }.orEmpty(),
+        confirmText = stringResource(R.string.restore_from_local),
         onConfirm = { onIntent(BackupConfigIntent.ConfirmLocalRestoreFallback) },
         dismissText = stringResource(R.string.cancel),
         onDismiss = { onIntent(BackupConfigIntent.DismissDialog) },
@@ -739,14 +748,24 @@ private fun BackupConfigDialogs(
             } else {
                 restoreCategoryTitle(it.category!!)
             }
-            stringResource(
-                R.string.backup_restore_progress_summary,
-                it.current,
-                it.total,
-                it.warnings,
-                it.failures,
-                categoryLabel,
-            )
+            if (categoryLabel.isBlank()) {
+                stringResource(
+                    R.string.backup_restore_progress_summary_without_category,
+                    it.current,
+                    it.total,
+                    it.warnings,
+                    it.failures,
+                )
+            } else {
+                stringResource(
+                    R.string.backup_restore_progress_summary,
+                    it.current,
+                    it.total,
+                    it.warnings,
+                    it.failures,
+                    categoryLabel,
+                )
+            }
         } ?: loading?.let { stringResource(R.string.backup_restore_progress_preparing) },
         content = {
             LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
@@ -813,19 +832,22 @@ private fun BackupConfigDialogs(
                     Text(
                         text = readableRestoreFailure(message),
                         modifier = Modifier.padding(bottom = 8.dp),
+                        color = if (report.type == BackupConfigReportType.RESTORE) {
+                            when (report.result.outcome) {
+                                BackupRestoreOutcome.FAILED,
+                                BackupRestoreOutcome.PRECONDITION_FAILED,
+                                BackupRestoreOutcome.PARTIAL -> LegadoTheme.colorScheme.error
+                                BackupRestoreOutcome.SUCCESS_WITH_WARNINGS -> LegadoTheme.colorScheme.tertiary
+                                BackupRestoreOutcome.SUCCESS -> LegadoTheme.colorScheme.onSurface
+                            }
+                        } else LegadoTheme.colorScheme.onSurface,
                     )
                 }
                 if (report.type == BackupConfigReportType.RESTORE && report.source != null) {
                     Text(
                         text = stringResource(
                             R.string.restore_result_source,
-                            stringResource(
-                                if (report.source == BackupConfigResultSource.WEBDAV) {
-                                    R.string.restore_result_source_webdav
-                                } else {
-                                    R.string.backup_source_local
-                                }
-                            ),
+                            restoreSourceText(report.source, report.sourceDetail),
                         ),
                         modifier = Modifier.padding(bottom = 8.dp),
                         color = LegadoTheme.colorScheme.onSurfaceVariant,
@@ -988,11 +1010,9 @@ private fun BackupConfigDialogs(
                     modifier = Modifier.padding(bottom = 4.dp),
                 )
                 // 分类恢复和清空恢复都必须让用户明确选择受影响的类别。
-                // 清空恢复只列出备份中实际存在的类别，避免提示用户清空不存在的数据。
+                // 清空恢复只列出备份中实际存在的类别；明确为空的类别也可由用户确认清空。
                 (if (preview.mode == io.legado.app.domain.model.RestoreMode.CLEAR_THEN_RESTORE) {
-                    preview.preview.categories
-                        .filterValues { it > 0 }
-                        .keys
+                    preview.preview.categories.keys
                 } else {
                     preview.preview.categories.keys + preview.preview.missingCategories
                 })
@@ -1070,10 +1090,10 @@ private fun BackupConfigDialogs(
         onConfirm = { preview?.let {
             if (it.mode == RestoreMode.CLEAR_THEN_RESTORE) {
                 onIntent(BackupConfigIntent.RequestClearRestoreConfirmation(
-                    it.uri, it.networkName, it.selectedCategories, it.localPassword,
+                    it.uri, it.networkName, it.selectedCategories, it.localPassword, it.mode,
                 ))
-            } else if (it.networkName != null) onIntent(BackupConfigIntent.ConfirmNetworkRestorePreview(it.networkName))
-            else onIntent(BackupConfigIntent.ConfirmRestorePreview(it.uri))
+            } else if (it.networkName != null) onIntent(BackupConfigIntent.ConfirmNetworkRestorePreview(it.networkName, it.selectedCategories, it.categoryModes, it.localPassword, it.mode))
+            else onIntent(BackupConfigIntent.ConfirmRestorePreview(it.uri, it.selectedCategories, it.categoryModes, it.localPassword, it.mode))
         } },
         dismissText = stringResource(R.string.cancel),
         onDismiss = { onIntent(BackupConfigIntent.DismissDialog) },
@@ -1126,7 +1146,7 @@ private fun BackupConfigDialogs(
         onConfirm = {
             clearRestore?.let {
                 onIntent(BackupConfigIntent.ConfirmClearRestore(
-                    it.uri, it.networkName, it.selectedCategories, it.localPassword,
+                    it.uri, it.networkName, it.selectedCategories, it.localPassword, it.mode,
                 ))
             }
         },
@@ -1212,6 +1232,25 @@ internal fun readableRestoreFailure(
     } else {
         detail
     }
+
+@Composable
+private fun restoreSourceText(
+    source: BackupConfigResultSource,
+    detail: String?,
+): String {
+    val base = stringResource(
+        if (source == BackupConfigResultSource.WEBDAV) {
+            R.string.restore_result_source_webdav
+        } else {
+            R.string.backup_source_local
+        },
+    )
+    return if (source == BackupConfigResultSource.WEBDAV && !detail.isNullOrBlank()) {
+        stringResource(R.string.restore_preview_source_webdav, detail)
+    } else {
+        base
+    }
+}
 
 @Composable
 private fun restoreOutcomeTitle(outcome: io.legado.app.domain.model.BackupRestoreOutcome): String =

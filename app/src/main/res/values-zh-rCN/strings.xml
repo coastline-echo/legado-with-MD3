@@ -172,7 +172,7 @@
     <string name="restore_fail_with_error">恢复出错：%1$s</string>
     <string name="restore_from_local">本地恢复</string>
     <string name="restore_from_network">网络恢复</string>
-    <string name="webdav_restore_fallback_message">%1$s\n将从本地备份恢复</string>
+    <string name="webdav_restore_fallback_message">%1$s\n是否使用本地备份文件？</string>
     <string name="webdav_restore_fail">WebDAV 恢复出错\n%1$s</string>
     <string name="screen_direction">屏幕方向</string>
     <string name="screen_sensor">跟随传感器</string>
@@ -3974,6 +3974,7 @@
     <string name="backup_sensitive_not_selected">不会包含在本次备份中</string>
     <string name="backup_sensitive_no_items">暂无可显示的脱敏项目</string>
     <string name="backup_restore_progress_summary">类别：%5$s\n已处理：%1$d/%2$d\n警告：%3$d\n失败：%4$d</string>
+    <string name="backup_restore_progress_summary_without_category">已处理：%1$d/%2$d\n警告：%3$d\n失败：%4$d</string>
     <string name="backup_restore_progress_preparing">正在准备操作…</string>
     <string name="backup_stage_prepare">准备数据</string>
     <string name="backup_stage_database">导出数据库</string>
@@ -4007,7 +4008,7 @@
     <string name="restore_strategy_merge_desc">保留本机独有记录，合并备份内容；备份中的设置可能更新。</string>
     <string name="restore_strategy_replace_desc">二次确认后，先清空选定类别，再恢复备份数据。</string>
     <string name="restore_clear_confirm_title">确认清空并恢复？</string>
-    <string name="restore_clear_confirm_message">将先删除所选类别的本机数据，再导入备份。\n备份中缺失或为空的类别不会被清空。</string>
+    <string name="restore_clear_confirm_message">将先删除所选类别的本机数据，再完全使用备份内容恢复。\n备份中不存在的数据也会被删除；未选择的类别不受影响。已选但备份为空的类别恢复后将为空。</string>
     <string name="restore_clear_confirm_count">将清空 %1$d 个类别</string>
     <string name="restore_clear_confirm_collapsed_hint">已选择清空范围，点击下方查看全部类别</string>
     <string name="restore_clear_confirm_view_all">查看清空范围</string>
@@ -4059,4 +4060,10 @@
     <string name="backup_local_result_failed">本地备份：失败</string>
     <string name="backup_webdav_result_success">WebDAV 上传：成功</string>
     <string name="backup_webdav_result_failed">WebDAV 备份：失败</string>
+    <string name="webdav_restore_reason_not_configured">WebDAV 账号或密码未配置。</string>
+    <string name="webdav_restore_reason_invalid_url">WebDAV 地址为空或格式不正确。</string>
+    <string name="webdav_restore_reason_auth_failed">WebDAV 认证失败，请检查账号和密码。</string>
+    <string name="webdav_restore_reason_network">无法连接 WebDAV 服务器，请检查网络连接。</string>
+    <string name="webdav_restore_reason_server">WebDAV 服务器拒绝了请求或无法处理请求。</string>
+    <string name="webdav_restore_reason_unknown">无法读取 WebDAV 备份列表。</string>
 </resources>

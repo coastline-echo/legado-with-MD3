@@ -11,8 +11,10 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AlertDialogDefaults
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -68,6 +70,7 @@ fun AppAlertDialog(
             onDismissRequest = onDismissRequest,
             content = {
                 ProvideAppDensity {
+                    CompositionLocalProvider(LocalContentColor provides LegadoTheme.colorScheme.onSurface) {
                     // WindowDialog 的标题和 summary 也占用窗口高度，正文不能按剩余窗口近似值放大，
                     // 否则正文测量完成后会把底部操作行挤出窗口。正文最多占窗口约一半，超出部分滚动。
                     val bodyMaxHeight = (contentMaxHeight ?: (maxHeight * 0.52f))
@@ -86,6 +89,7 @@ fun AppAlertDialog(
                         ) {
                             content()
                         }
+                    }
                     }
 
                     Row(

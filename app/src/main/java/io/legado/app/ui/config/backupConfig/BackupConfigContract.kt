@@ -71,7 +71,9 @@ sealed interface BackupConfigDialog {
         val passwordVisible: Boolean = false,
     ) : BackupConfigDialog
 
-    data class ConfirmLocalRestoreFallback(val error: String?) : BackupConfigDialog
+    data class ConfirmLocalRestoreFallback(
+        @StringRes val reasonRes: Int,
+    ) : BackupConfigDialog
     data class RestorePreview(
         val uri: String,
         val preview: io.legado.app.domain.model.RestorePreview,
@@ -86,6 +88,7 @@ sealed interface BackupConfigDialog {
         val networkName: String? = null,
         val selectedCategories: Set<String> = emptySet(),
         val localPassword: String = "",
+        val mode: RestoreMode = RestoreMode.CLEAR_THEN_RESTORE,
     ) : BackupConfigDialog
     data class Loading(
         @StringRes val titleRes: Int,
@@ -96,6 +99,7 @@ sealed interface BackupConfigDialog {
         val message: String? = null,
         val type: BackupConfigReportType = BackupConfigReportType.BACKUP,
         val source: BackupConfigResultSource? = null,
+        val sourceDetail: String? = null,
     ) : BackupConfigDialog
 }
 
@@ -143,11 +147,37 @@ sealed interface BackupConfigIntent {
     data class PerformBackup(val path: String, val mode: String) : BackupConfigIntent
     data class RequestLocalRestore(val mode: RestoreMode = RestoreMode.KEEP_APPLICATION) : BackupConfigIntent
     data class RestoreLocal(val uri: String) : BackupConfigIntent
-    data class ConfirmRestorePreview(val uri: String) : BackupConfigIntent
-    data class ConfirmNetworkRestorePreview(val name: String) : BackupConfigIntent
-    data class RequestClearRestoreConfirmation(val uri: String, val networkName: String? = null, val selectedCategories: Set<String> = emptySet(), val localPassword: String = "") : BackupConfigIntent
-    data class ConfirmClearRestore(val uri: String, val networkName: String? = null, val selectedCategories: Set<String> = emptySet(), val localPassword: String = "") : BackupConfigIntent
+    data class ConfirmRestorePreview(
+        val uri: String,
+        val selectedCategories: Set<String> = emptySet(),
+        val categoryModes: Map<String, RestoreMode> = emptyMap(),
+        val localPassword: String = "",
+        val mode: RestoreMode = RestoreMode.KEEP_APPLICATION,
+    ) : BackupConfigIntent
+    data class ConfirmNetworkRestorePreview(
+        val name: String,
+        val selectedCategories: Set<String> = emptySet(),
+        val categoryModes: Map<String, RestoreMode> = emptyMap(),
+        val localPassword: String = "",
+        val mode: RestoreMode = RestoreMode.KEEP_APPLICATION,
+    ) : BackupConfigIntent
+    data class RequestClearRestoreConfirmation(
+        val uri: String,
+        val networkName: String? = null,
+        val selectedCategories: Set<String> = emptySet(),
+        val localPassword: String = "",
+        val mode: RestoreMode = RestoreMode.CLEAR_THEN_RESTORE,
+    ) : BackupConfigIntent
+    data class ConfirmClearRestore(
+        val uri: String,
+        val networkName: String? = null,
+        val selectedCategories: Set<String> = emptySet(),
+        val localPassword: String = "",
+        val mode: RestoreMode = RestoreMode.CLEAR_THEN_RESTORE,
+    ) : BackupConfigIntent
     data class ToggleRestorePreviewCategory(val category: String) : BackupConfigIntent
+    data class SetAllRestorePreviewCategories(val selected: Boolean) : BackupConfigIntent
+    data class SetAllRestorePreviewCategoryModes(val mode: RestoreMode) : BackupConfigIntent
     data class SetRestorePreviewCategoryMode(val category: String, val mode: RestoreMode) : BackupConfigIntent
     data class SetRestoreBackupPassword(val value: String) : BackupConfigIntent
     data class RequestNetworkRestore(val mode: RestoreMode = RestoreMode.KEEP_APPLICATION) : BackupConfigIntent
