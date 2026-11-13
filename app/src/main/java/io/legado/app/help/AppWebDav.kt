@@ -133,12 +133,11 @@ object AppWebDav {
             password = backupGateway.currentSettings.webDavPassword,
             dir = backupGateway.currentSettings.webDavDir,
         )
-        if (appliedConfig == config) {
-            return@withLock if (_configState.value == WebDavConfigState.Ready) {
-                Result.success(Unit)
-            } else {
-                Result.failure(NoStackTraceException("WebDAV 账号或密码为空"))
-            }
+        // 只有“同一配置且上次确实 Ready”才能复用；失败状态必须允许重试。
+        // 否则：正确密码 -> 错误密码 -> 改回正确密码时，会因旧 appliedConfig
+        // 命中而直接返回“未配置”，重启应用后才恢复正常。
+        if (appliedConfig == config && _configState.value == WebDavConfigState.Ready) {
+            return@withLock Result.success(Unit)
         }
         if (config.account.isEmpty() || config.password.isEmpty()) {
             appliedConfig = config
@@ -191,6 +190,12 @@ object AppWebDav {
         val dir: String,
     )
 
+    /** 每次独立 WebDAV 操作前确保当前配置已应用，不能依赖进程内 authorization 缓存。 */
+    private suspend fun ensureReady() {
+        upConfig().getOrThrow()
+        checkNotNull(authorization) { "WebDAV 未配置或认证失败" }
+    }
+
     @Throws(WebDavException::class)
     private suspend fun checkAuthorization(authorization: Authorization) {
         if (!WebDav(rootWebDavUrl, authorization).check()) {
@@ -202,6 +207,7 @@ object AppWebDav {
 
     @Throws(Exception::class)
     suspend fun getBackupNames(): ArrayList<String> {
+        ensureReady()
         val names = arrayListOf<String>()
         authorization?.let {
             var files = WebDav(rootWebDavUrl, it).listFiles()
@@ -220,6 +226,7 @@ object AppWebDav {
 
     @Throws(WebDavException::class)
     suspend fun restoreWebDav(name: String, mode: RestoreMode = RestoreMode.KEEP_APPLICATION, selectedCategories: Set<String> = emptySet(), categoryModes: Map<String, RestoreMode> = emptyMap(), backupPassword: String? = null): String {
+        ensureReady()
         val auth = authorization ?: throw NoStackTraceException("WebDAV 未配置或认证失败")
         val webDav = WebDav(rootWebDavUrl + name, auth)
         val operationId = java.util.UUID.randomUUID().toString()
@@ -332,6 +339,7 @@ object AppWebDav {
      */
     @Throws(Exception::class)
     suspend fun backUpWebDav(fileName: String) {
+        ensureReady()
         if (!NetworkUtils.isAvailable()) {
             throw NoStackTraceException("网络不可用")
         }
@@ -376,7 +384,8 @@ object AppWebDav {
      * 下载背景图片
      */
     suspend fun previewWebDav(name: String): RestorePreview {
-        val auth = authorization ?: throw NoStackTraceException("webDav没有配置")
+        ensureReady()
+        val auth = authorization ?: throw NoStackTraceException("WebDAV 未配置或认证失败")
         return BackupRestoreLock.withLock {
             WebDav(rootWebDavUrl + name, auth).downloadTo(Backup.zipFilePath, true)
             FileUtils.delete(Backup.backupPath)
