@@ -13,6 +13,7 @@ import splitties.init.appCtx
 internal val alwaysIgnoredPreferenceKeys = setOf(
     PreferKey.defaultCover,
     PreferKey.defaultCoverDark,
+    // 设备本地备份位置不能跨设备恢复，也不能进入清单或统计。
     PreferKey.backupPath,
     PreferKey.defaultBookTreeUri,
     PreferKey.webDavDeviceName,

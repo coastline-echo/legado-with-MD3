@@ -6,6 +6,7 @@ enum class BackupConfigKeyStatus {
     IGNORED,
     UNSUPPORTED,
     WRITE_FAILED,
+    DEFAULT,
     NOT_SET,
 }
 
@@ -14,6 +15,7 @@ data class BackupConfigIntegrity(
     val ignored: Set<String>,
     val unsupported: Set<String>,
     val failed: Set<String>,
+    val defaulted: Set<String> = emptySet(),
     val notSet: Set<String>,
 ) {
     fun status(key: String): BackupConfigKeyStatus = when {
@@ -21,6 +23,7 @@ data class BackupConfigIntegrity(
         key in ignored -> BackupConfigKeyStatus.IGNORED
         key in unsupported -> BackupConfigKeyStatus.UNSUPPORTED
         key in failed -> BackupConfigKeyStatus.WRITE_FAILED
+        key in defaulted -> BackupConfigKeyStatus.DEFAULT
         else -> BackupConfigKeyStatus.NOT_SET
     }
 }
@@ -33,18 +36,21 @@ object BackupConfigIntegrityChecker {
         ignored: Set<String>,
         unsupported: Set<String>,
         requiredKeys: Set<String> = emptySet(),
+        defaultKeys: Set<String> = emptySet(),
     ): BackupConfigIntegrity {
         // 归一化为互斥状态：写入成功优先；对未写入键，类型不支持比“忽略”更具体。
         val normalizedWritten = written.intersect(snapshotKeys)
         val normalizedUnsupported = (unsupported - normalizedWritten).intersect(snapshotKeys)
         val normalizedIgnored = (ignored - normalizedWritten - normalizedUnsupported).intersect(snapshotKeys)
         val failed = snapshotKeys - normalizedWritten - normalizedIgnored - normalizedUnsupported
+        val missingKeys = requiredKeys - snapshotKeys
         return BackupConfigIntegrity(
             written = normalizedWritten,
             ignored = normalizedIgnored,
             unsupported = normalizedUnsupported,
             failed = failed,
-            notSet = requiredKeys - snapshotKeys,
+            defaulted = missingKeys.intersect(defaultKeys),
+            notSet = missingKeys - defaultKeys,
         )
     }
 }

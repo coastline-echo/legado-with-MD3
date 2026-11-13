@@ -420,23 +420,31 @@ private fun BackupConfigSheets(
         LazyListState()
     }
     AppModalBottomSheet(
-        show = state.activeSheet == BackupConfigSheet.RestoreFiles && state.backupNames.isNotEmpty(),
+        show = state.activeSheet == BackupConfigSheet.RestoreFiles,
         onDismissRequest = { onIntent(BackupConfigIntent.DismissSheet) },
         title = stringResource(R.string.select_restore_file),
     ) {
-        LazyColumn(
-            state = restoreFilesListState,
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(bottom = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            items(state.backupNames, key = { it }) { name ->
-                SelectionItemCard(
-                    title = name,
-                    containerColor = LegadoTheme.colorScheme.surface,
-                    onToggleSelection = { onIntent(BackupConfigIntent.RestoreNetwork(name)) },
-                )
+        if (state.backupNames.isEmpty()) {
+            Text(
+                text = stringResource(R.string.webdav_no_backup_files),
+                color = LegadoTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 24.dp),
+            )
+        } else {
+            LazyColumn(
+                state = restoreFilesListState,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                items(state.backupNames, key = { it }) { name ->
+                    SelectionItemCard(
+                        title = name,
+                        containerColor = LegadoTheme.colorScheme.surface,
+                        onToggleSelection = { onIntent(BackupConfigIntent.RestoreNetwork(name)) },
+                    )
+                }
             }
         }
     }

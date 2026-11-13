@@ -711,6 +711,10 @@ class BackupConfigViewModel(
     private fun webDavRestoreFailureReason(error: Throwable): Int {
         val detail = error.localizedMessage.orEmpty()
         return when {
+            detail.contains("账号和密码为空") -> R.string.webdav_restore_reason_credentials_missing
+            detail.contains("账号为空") -> R.string.webdav_restore_reason_account_missing
+            detail.contains("密码为空") -> R.string.webdav_restore_reason_password_missing
+            // 兼容旧版本抛出的合并文案。
             detail.contains("webDav没有配置", ignoreCase = true) ||
                 detail.contains("账号或密码为空") ||
                 detail.contains("未配置") -> R.string.webdav_restore_reason_not_configured
@@ -727,9 +731,9 @@ class BackupConfigViewModel(
                 detail.contains("网络不可用") ||
                 detail.contains("timeout", ignoreCase = true) ||
                 detail.contains("timed out", ignoreCase = true) -> R.string.webdav_restore_reason_network
-            detail.contains("403") || detail.contains("404") ||
-                detail.contains("500") || detail.contains("502") ||
-                detail.contains("503") -> R.string.webdav_restore_reason_server
+            detail.contains("400") || detail.contains("403") || detail.contains("404") ||
+                detail.contains("405") || detail.contains("500") || detail.contains("501") ||
+                detail.contains("502") || detail.contains("503") -> R.string.webdav_restore_reason_server
             else -> R.string.webdav_restore_reason_unknown
         }
     }

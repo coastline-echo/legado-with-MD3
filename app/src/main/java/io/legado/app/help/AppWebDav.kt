@@ -144,7 +144,12 @@ object AppWebDav {
             authorization = null
             defaultBookWebDav = null
             _configState.value = WebDavConfigState.Unconfigured
-            return@withLock Result.failure(NoStackTraceException("WebDAV 账号或密码为空"))
+            val reason = when {
+                config.account.isEmpty() && config.password.isEmpty() -> "WebDAV 账号和密码为空"
+                config.account.isEmpty() -> "WebDAV 账号为空"
+                else -> "WebDAV 密码为空"
+            }
+            return@withLock Result.failure(NoStackTraceException(reason))
         }
         _configState.value = WebDavConfigState.Preparing
         val result = kotlin.runCatching {
@@ -198,10 +203,19 @@ object AppWebDav {
 
     @Throws(WebDavException::class)
     private suspend fun checkAuthorization(authorization: Authorization) {
-        if (!WebDav(rootWebDavUrl, authorization).check()) {
-            //appCtx.removePref(PreferKey.webDavPassword)
+        try {
+            if (!WebDav(rootWebDavUrl, authorization).check()) {
+                appCtx.toastOnUi(R.string.webdav_application_authorization_error)
+                throw WebDavException(appCtx.getString(R.string.webdav_application_authorization_error))
+            }
+        } catch (error: Exception) {
             appCtx.toastOnUi(R.string.webdav_application_authorization_error)
-            throw WebDavException(appCtx.getString(R.string.webdav_application_authorization_error))
+            // 保留 WebDAV.checkResult 返回的 HTTP 状态/服务端消息，交给上层分类；
+            // 不把 Authorization.toString() 或请求头带入错误信息。
+            throw WebDavException(
+                error.localizedMessage?.takeIf { it.isNotBlank() }
+                    ?: appCtx.getString(R.string.webdav_application_authorization_error)
+            )
         }
     }
 
@@ -309,7 +323,15 @@ object AppWebDav {
             val account = backupGateway.currentSettings.webDavAccount
             val password = backupGateway.currentSettings.webDavPassword
             if (account.isNullOrEmpty() || password.isNullOrEmpty()) {
-                appCtx.toastOnUi("账号或密码为空")
+                val message = when {
+                    account.isNullOrEmpty() && password.isNullOrEmpty() ->
+                        appCtx.getString(R.string.webdav_restore_reason_credentials_missing)
+                    account.isNullOrEmpty() ->
+                        appCtx.getString(R.string.webdav_restore_reason_account_missing)
+                    else ->
+                        appCtx.getString(R.string.webdav_restore_reason_password_missing)
+                }
+                appCtx.toastOnUi(message)
                 return false
             }
 

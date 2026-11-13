@@ -41,15 +41,16 @@ internal fun BackupManifestScreen(
     BackHandler(onBack = onBackClick)
     var showAllCategories by remember { mutableStateOf(false) }
     var showNotSetConfig by remember { mutableStateOf(false) }
+    var showExcludedConfig by remember { mutableStateOf(false) }
     var showEmptySensitive by remember { mutableStateOf(false) }
     var onlyIssues by remember { mutableStateOf(false) }
     val scrollBehavior = GlassTopAppBarDefaults.defaultScrollBehavior()
-    val issueStatuses = setOf("不支持", "写入失败", "未备份")
+    val issueStatuses = setOf("不支持", "写入失败", "失败", "已忽略")
     val emptyCategories = result.backupEmptyCategories + result.backupCategoryStatus
         .filterValues { it == "无内容" }.keys
     val allCategories = result.backupCategoryStatus.entries.toList()
     val categories = allCategories.filter { (category, status) ->
-        if (onlyIssues) status in issueStatuses else category !in emptyCategories
+        if (onlyIssues) status in issueStatuses else status == "已备份"
     }
     val emptyCategoryEntries = if (!onlyIssues && showAllCategories) {
         allCategories.filter { (category, _) -> category in emptyCategories }
@@ -235,19 +236,24 @@ internal fun BackupManifestScreen(
             }
             if (!onlyIssues && excludedConfig.isNotEmpty()) {
                 item {
-                    Text(
-                        text = stringResource(R.string.backup_manifest_excluded_config_title, excludedConfig.size),
-                        color = LegadoTheme.colorScheme.primary,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                    CollapsibleHeader(
+                        isCollapsed = !showExcludedConfig,
+                        title = stringResource(
+                            R.string.backup_manifest_excluded_config_title,
+                            excludedConfig.size,
+                        ),
+                        onToggle = { showExcludedConfig = !showExcludedConfig },
                     )
                 }
-                items(excludedConfig, key = { "excluded:${it.key}" }) { (key, _) ->
-                    val label = result.backupConfigKeyLabels[key].orEmpty()
-                    Text(
-                        text = if (label.isBlank()) stringResource(R.string.backup_config_detail_other) else label,
-                        color = LegadoTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-                    )
+                if (showExcludedConfig) {
+                    items(excludedConfig, key = { "excluded:${it.key}" }) { (key, _) ->
+                        val label = result.backupConfigKeyLabels[key].orEmpty()
+                        Text(
+                            text = if (label.isBlank()) stringResource(R.string.backup_config_detail_other) else label,
+                            color = LegadoTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                        )
+                    }
                 }
             }
             if (!onlyIssues && notSetConfig.isNotEmpty()) {

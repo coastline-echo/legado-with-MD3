@@ -54,6 +54,7 @@ internal fun RestoreResultScreen(
     val skippedByIgnore = (result.restoreSelectedCategories - result.categoryStats.keys - failed).sorted()
     val notSelected = (result.restoreAvailableCategories - result.restoreSelectedCategories).sorted()
     var showNotSelected by rememberSaveable(result.operationId) { mutableStateOf(false) }
+    var showSkippedByIgnore by rememberSaveable(result.operationId) { mutableStateOf(false) }
     val scrollBehavior = GlassTopAppBarDefaults.defaultScrollBehavior()
     AppScaffold(
         topBar = {
@@ -144,13 +145,24 @@ internal fun RestoreResultScreen(
                 }
             }
             if (skippedByIgnore.isNotEmpty()) {
-                item { RestoreResultSectionTitle(R.string.restore_result_ignored_categories_title) }
-                items(skippedByIgnore, key = { "ignored:$it" }) { category ->
-                    ManifestStatusRow(
-                        name = restoreCategoryTitle(category),
-                        status = stringResource(R.string.restore_result_status_ignored),
-                        detail = "",
+                item {
+                    CollapsibleHeader(
+                        isCollapsed = !showSkippedByIgnore,
+                        title = stringResource(
+                            R.string.restore_result_ignored_categories_count,
+                            skippedByIgnore.size,
+                        ),
+                        onToggle = { showSkippedByIgnore = !showSkippedByIgnore },
                     )
+                }
+                if (showSkippedByIgnore) {
+                    items(skippedByIgnore, key = { "ignored:$it" }) { category ->
+                        ManifestStatusRow(
+                            name = restoreCategoryTitle(category),
+                            status = stringResource(R.string.restore_result_status_ignored),
+                            detail = "",
+                        )
+                    }
                 }
             }
             if (notSelected.isNotEmpty()) {
@@ -194,4 +206,3 @@ private fun RestoreResultSectionTitle(
         modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
     )
 }
-

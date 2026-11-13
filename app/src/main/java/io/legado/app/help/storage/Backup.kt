@@ -125,6 +125,12 @@ object Backup {
         PreferKey.webDavDir,
     )
 
+    /** 运行时有稳定默认值但未必落盘的配置；不应在清单中误报为“未设置”。 */
+    private val defaultConfigKeys = setOf(
+        PreferKey.webDavUrl,
+        PreferKey.webDavDir,
+    )
+
     private val backupFileNames by lazy {
         arrayOf(
             "bookshelf.json",
@@ -449,8 +455,12 @@ if (BackupConfig.sensitiveSelection.includes(BackupSensitiveCategory.DIRECT_LINK
         }
         currentCoroutineContext().ensureActive()
         BackupRestoreProgressBus.emit(BackupRestoreProgress(operationId, BackupRestoreStage.PROCESS_RESOURCES))
+        // 永久排除项必须在备份快照入口就移除，后续完整性、清单、统计和恢复定位
+        // 都只能看到可备份配置；不能先进入 configMap 再依赖下游多次过滤。
+        val excludedConfigKeys = alwaysIgnoredPreferenceKeys
         val configMap = AppConfigStore.preferences.asMap()
             .mapKeys { it.key.name }
+            .filterKeys { it !in excludedConfigKeys }
             .toMutableMap()
         if (PreferKey.bookshelfSelectedGroupId !in configMap) {
             (configMap[PreferKey.saveTabPosition] as? Long)?.let {
@@ -623,22 +633,26 @@ if (BackupConfig.sensitiveSelection.includes(BackupSensitiveCategory.DIRECT_LINK
             ),
         )
         // 永久排除项不是“备份失败/用户忽略项”，不进入清单、统计或恢复配置项集合。
-        val excludedConfigKeys = alwaysIgnoredPreferenceKeys + PreferKey.backupPath
         val configIntegrity = BackupConfigIntegrityChecker.check(
-            snapshotKeys = configMap.keys - excludedConfigKeys,
+            snapshotKeys = configMap.keys,
             written = writtenConfigKeys,
-            ignored = ignoredConfigKeys - excludedConfigKeys,
-            unsupported = unsupportedConfigKeys - excludedConfigKeys,
-            requiredKeys = requiredConfigKeys - excludedConfigKeys
+            ignored = ignoredConfigKeys,
+            unsupported = unsupportedConfigKeys,
+            requiredKeys = requiredConfigKeys - excludedConfigKeys,
+            defaultKeys = defaultConfigKeys - excludedConfigKeys,
         )
         warningCount += configIntegrity.unsupported.size +
             configIntegrity.failed.size + manifestWarnings.size
         val manifestFileNamesByCategory = manifestCategoryByFile.entries
             .groupBy({ it.value }, { it.key.name })
+        // 清单只登记实际参与本次备份的类别；没有载荷的目录类别不能先写成“未备份”
+        // 再交给 UI 隐藏，否则会被统计、警告和恢复预览误认为备份项目。
+        // 明确存在但内容为空的文件仍保留（状态为“无内容”），用户配置的忽略类别也保留。
         val manifestCategoryOrder = (
             listOf("settings", "readSettings", "themeConfig", "readConfig", "coverConfig", "resources") +
                 BackupRestoreCategoryCatalog.allCategories + manifestCategories
             ).distinct()
+                .filter { category -> categoryStatus[category] != "未备份" }
         val manifest = BackupManifestBuilder.build(
             root = File(backupPath),
             files = filesForManifest,
@@ -684,8 +698,9 @@ if (BackupConfig.sensitiveSelection.includes(BackupSensitiveCategory.DIRECT_LINK
                 if (BackupConfig.ignoreThemeConfig) add("themeConfig")
                 if (BackupConfig.ignoreCoverConfig) add("coverConfig")
             },
-            configItems = (configMap.keys + configIntegrity.notSet)
-                .filter { it !in excludedConfigKeys }
+            // configMap 在快照入口已经移除了永久排除项；这里只合并默认值/未设置键，
+            // 不再重复做第二套排除过滤。
+            configItems = (configMap.keys + configIntegrity.defaulted + configIntegrity.notSet)
                 .map { key ->
                 BackupManifestConfigItem(
                     key = key,
@@ -946,6 +961,7 @@ webDavUploadAttempted = webDavUploadAttempted,
         BackupConfigKeyStatus.IGNORED -> "已忽略"
         BackupConfigKeyStatus.UNSUPPORTED -> "不支持"
         BackupConfigKeyStatus.WRITE_FAILED -> "写入失败"
+        BackupConfigKeyStatus.DEFAULT -> "默认值"
         BackupConfigKeyStatus.NOT_SET -> "未设置"
     }
 
@@ -982,6 +998,12 @@ webDavUploadAttempted = webDavUploadAttempted,
         key == "readMenuTopBarMergeButtons" -> "阅读顶部栏合并按钮"
         key == "readMenuTopBarTitleCapsule" -> "阅读顶部栏标题胶囊"
         key == "showBookshelfFastScroller" -> "显示书架快速滚动条"
+        key == PreferKey.bgImageN -> "阅读背景图片（夜间）"
+        key == PreferKey.bookshelfGridLayout -> "书架网格布局"
+        key == PreferKey.bookshelfLayoutGridPortrait -> "书架网格布局（竖屏）"
+        key == PreferKey.enableItemDivider -> "显示设置项分隔线"
+        key == PreferKey.labelVisibilityMode -> "底部导航标签显示方式"
+        key == PreferKey.shouldShowExpandButton -> "显示展开按钮"
         key == "showLastUpdateTime" -> "显示最后更新时间"
         key == "showTitleBarIcons" -> "显示标题栏图标"
         key == "showWaitUpCount" -> "显示待更新数量"

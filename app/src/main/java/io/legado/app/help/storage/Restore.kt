@@ -1819,8 +1819,11 @@ private fun restorePlannerCategories(
                     // 恢复端本身忽略的键同样保留在本机。
                     .filter {
                         it !in finalMap &&
-                            BackupConfig.keyIsNotIgnore(it, isBackup = true) &&
-                            BackupConfig.keyIsNotIgnore(it)
+                            // 清空设置类别时，未随备份写入的 WebDAV 密码也必须移除；
+                            // 否则旧密码会继续被当前设备配置读取，造成“备份没有密码但恢复后仍可用”的假象。
+                            (it == PreferKey.webDavPassword ||
+                                (BackupConfig.keyIsNotIgnore(it, isBackup = true) &&
+                                    BackupConfig.keyIsNotIgnore(it)))
                     }
                     .associateWith { null }
                 removedKeys + finalMap

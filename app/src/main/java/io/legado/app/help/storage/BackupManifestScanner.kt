@@ -24,14 +24,6 @@ object BackupManifestScanner {
     /** 解析当前分支清单；main 无清单时由上层走旧格式路径。 */
     private fun parseManifest(json: String): BackupManifest {
         val source = JsonParser.parseString(json).asJsonObject
-        // Gson 通过反射构造 Kotlin 数据类时不应用默认值：不完整清单也要以
-        // 明确校验警告结束，而不是在合并完整性文件时抛出空指针。
-        if (!source.has("technical") || source.get("technical")?.isJsonNull == true) {
-            source.add("technical", GSON.toJsonTree(BackupManifestTechnical()))
-        }
-        if (!source.has("integrity") || source.get("integrity")?.isJsonNull == true) {
-            source.add("integrity", GSON.toJsonTree(BackupIntegrity()))
-        }
         source.getAsJsonObject("备份信息")?.let { info ->
             info.get("清单格式版本")?.let { source.add("formatVersion", it) }
             info.get("生成应用版本")?.let { source.add("appVersion", it) }
@@ -137,15 +129,7 @@ object BackupManifestScanner {
         warnings += entryWarnings.distinct()
         manifestWarning?.let { warnings += it }
         val parsedManifest = manifest
-            ?.copy(
-                // 永久排除的配置项不是备份内容；旧清单即使残留也不得进入预览、统计和恢复结果。
-                configItems = manifest?.configItems.orEmpty().filter { it.key !in alwaysIgnoredPreferenceKeys },
-                technical = (integrity?.recovery ?: BackupManifestTechnical()).let { technical ->
-                    technical.copy(configItems = technical.configItems.filter { it.key !in alwaysIgnoredPreferenceKeys })
-                },
-            )
-            ?.withTechnicalCategoryIds()
-            ?.withTechnicalSensitiveCategoryIds()
+            ?.mergeRecoveryIndex(integrity)
             ?: return BackupScanResult(false, warnings = warnings.ifEmpty { listOf("manifest.json 解析失败") })
         warnings += parsedManifest.warnings
         if (parsedManifest.formatVersion != BACKUP_MANIFEST_FORMAT_VERSION) {
@@ -207,15 +191,7 @@ object BackupManifestScanner {
                 null
             }
         }
-        val mergedManifest = manifest.copy(
-            configItems = manifest.configItems.filter { it.key !in alwaysIgnoredPreferenceKeys },
-            integrity = integrity ?: BackupIntegrity(),
-            technical = (integrity?.recovery ?: BackupManifestTechnical()).let { technical ->
-                technical.copy(configItems = technical.configItems.filter { it.key !in alwaysIgnoredPreferenceKeys })
-            },
-        )
-            .withTechnicalCategoryIds()
-            .withTechnicalSensitiveCategoryIds()
+        val mergedManifest = manifest.mergeRecoveryIndex(integrity)
         val warnings = mutableListOf<String>()
         warnings += mergedManifest.warnings
         if (mergedManifest.formatVersion != BACKUP_MANIFEST_FORMAT_VERSION) {
@@ -287,6 +263,17 @@ object BackupManifestScanner {
             warnings += "文件未归入任何类别：$it"
         }
     }
+
+    /** 合并外部清单与完整性文件中的恢复索引，并在输入边界清洗永久排除键。 */
+    private fun BackupManifest.mergeRecoveryIndex(integrity: BackupIntegrity?): BackupManifest = copy(
+        configItems = configItems.filter { it.key !in alwaysIgnoredPreferenceKeys },
+        integrity = integrity ?: BackupIntegrity(),
+        technical = (integrity?.recovery ?: BackupManifestTechnical()).let { technical ->
+            technical.copy(configItems = technical.configItems.filter { it.key !in alwaysIgnoredPreferenceKeys })
+        },
+    )
+        .withTechnicalCategoryIds()
+        .withTechnicalSensitiveCategoryIds()
 
     private fun BackupManifest.withTechnicalCategoryIds(): BackupManifest {
         if (categories.all { it.id.isNotBlank() } || technical.categoryIds.isEmpty()) return this
