@@ -89,7 +89,7 @@ class OnboardingViewModel(
             }
             OnboardingIntent.SaveAndTestWebDav -> viewModelScope.launch {
                 saveWebDavConfig()
-                runCatching { webDavBackupUseCase.test() }
+                webDavBackupUseCase.test()
                     .onFailure {
                         AppLog.put("WebDav测试连接出错\n${it.localizedMessage}", it)
                         appCtx.toastOnUi(

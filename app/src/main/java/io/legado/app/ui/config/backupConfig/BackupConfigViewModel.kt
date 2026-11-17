@@ -301,13 +301,24 @@ class BackupConfigViewModel(
     private fun testWebDav() {
         _uiState.update { it.copy(activeDialog = BackupConfigDialog.Loading(R.string.test_sync_loading_text)) }
         viewModelScope.launch {
-            val success = withContext(Dispatchers.IO) {
-                runCatching { webDavBackupUseCase.test() }.getOrDefault(false)
+            val result = withContext(Dispatchers.IO) {
+                webDavBackupUseCase.test()
             }
             _uiState.update { it.copy(activeDialog = null) }
             _effects.tryEmit(
-                BackupConfigEffect.ShowMessage(
-                    if (success) R.string.test_sync_status_success else R.string.test_sync_status_fail
+                result.fold(
+                    onSuccess = {
+                        BackupConfigEffect.ShowMessage(
+                            messageRes = R.string.test_sync_status_success,
+                            severity = BackupConfigMessageSeverity.SUCCESS,
+                        )
+                    },
+                    onFailure = { error ->
+                        BackupConfigEffect.ShowMessage(
+                            messageRes = webDavRestoreFailureReason(error),
+                            severity = BackupConfigMessageSeverity.ERROR,
+                        )
+                    },
                 )
             )
         }
@@ -573,6 +584,16 @@ class BackupConfigViewModel(
                                 backupNames = names.toImmutableList(),
                             )
                         }
+                        if (names.isEmpty()) {
+                            // 空远端不是“加载成功后无反馈”：保留列表页显示空状态，
+                            // 同时用页面公共 Snackbar 明确告知用户没有可恢复文件。
+                            _effects.tryEmit(
+                                BackupConfigEffect.ShowMessage(
+                                    messageRes = R.string.webdav_no_backup_files,
+                                    severity = BackupConfigMessageSeverity.INFO,
+                                )
+                            )
+                        }
                     }
                 }
                 .onFailure { error ->
@@ -724,7 +745,8 @@ class BackupConfigViewModel(
                 detail.contains("格式不正确") -> R.string.webdav_restore_reason_invalid_url
             detail.contains("401") ||
                 detail.contains("认证") ||
-                detail.contains("授权") -> R.string.webdav_restore_reason_auth_failed
+                detail.contains("授权") ||
+                detail.contains("验证") -> R.string.webdav_restore_reason_auth_failed
             error is UnknownHostException ||
                 error is ConnectException ||
                 error is SocketTimeoutException ||

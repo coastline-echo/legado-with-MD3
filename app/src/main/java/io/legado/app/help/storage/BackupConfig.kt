@@ -440,6 +440,18 @@ object BackupConfig {
         PreferKey.coverInfoOrientation
     )
 
+    /** 配置快照的唯一归属集合；专项配置从普通 config.xml 中移出。 */
+    val readPreferenceKeys: Set<String> get() = readPrefKeys.toSet()
+    val themePreferenceKeys: Set<String> get() = themePrefKeys.toSet() + setOf(PreferKey.appTheme, PreferKey.themeMode)
+    val bookshelfPreferenceKeys: Set<String> get() = bookshelfPrefKeys.toSet()
+    val mangaPreferenceKeys: Set<String> get() = mangaPrefKeys.toSet()
+    val coverPreferenceKeys: Set<String> get() = coverPrefKeys.toSet() + setOf(
+        "cover_album_migrated",
+        "selected_cover_album_id",
+    )
+    val specializedPreferenceKeys: Set<String>
+        get() = readPreferenceKeys + themePreferenceKeys + bookshelfPreferenceKeys + mangaPreferenceKeys + coverPreferenceKeys
+
     fun keyIsNotIgnore(key: String, isBackup: Boolean = false): Boolean {
         if (key in alwaysIgnoredPreferenceKeys) return false
         if (isBackup) {

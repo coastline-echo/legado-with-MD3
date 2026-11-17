@@ -188,6 +188,12 @@ sealed interface BackupConfigIntent {
     data object SelectOldDataDirectory : BackupConfigIntent
 }
 
+enum class BackupConfigMessageSeverity {
+    INFO,
+    SUCCESS,
+    ERROR,
+}
+
 sealed interface BackupConfigEffect {
     data object LaunchBackupDirectoryPicker : BackupConfigEffect
     data object LaunchBackupAndRunDirectoryPicker : BackupConfigEffect
@@ -196,5 +202,9 @@ sealed interface BackupConfigEffect {
     data object LaunchImportOldDataDirectoryPicker : BackupConfigEffect
     data object BackupDirectorySelectionCancelled : BackupConfigEffect
     data class RequestStoragePermission(val path: String, val mode: String) : BackupConfigEffect
-    data class ShowMessage(@StringRes val messageRes: Int, val argument: String? = null) : BackupConfigEffect
+    data class ShowMessage(
+        @StringRes val messageRes: Int,
+        val argument: String? = null,
+        val severity: BackupConfigMessageSeverity = BackupConfigMessageSeverity.INFO,
+    ) : BackupConfigEffect
 }

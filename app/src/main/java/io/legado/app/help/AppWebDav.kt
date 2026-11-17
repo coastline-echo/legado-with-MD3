@@ -31,7 +31,6 @@ import io.legado.app.utils.compress.ZipUtils
 import io.legado.app.utils.fromJsonObject
 import io.legado.app.utils.isJson
 import io.legado.app.utils.normalizeFileName
-import io.legado.app.utils.toastOnUi
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -205,11 +204,11 @@ object AppWebDav {
     private suspend fun checkAuthorization(authorization: Authorization) {
         try {
             if (!WebDav(rootWebDavUrl, authorization).check()) {
-                appCtx.toastOnUi(R.string.webdav_application_authorization_error)
                 throw WebDavException(appCtx.getString(R.string.webdav_application_authorization_error))
             }
+        } catch (error: WebDavException) {
+            throw error
         } catch (error: Exception) {
-            appCtx.toastOnUi(R.string.webdav_application_authorization_error)
             // 保留 WebDAV.checkResult 返回的 HTTP 状态/服务端消息，交给上层分类；
             // 不把 Authorization.toString() 或请求头带入错误信息。
             throw WebDavException(
@@ -318,38 +317,29 @@ object AppWebDav {
         }
     }
 
-    suspend fun testWebDav(): Boolean {
-        return kotlin.runCatching {
-            val account = backupGateway.currentSettings.webDavAccount
-            val password = backupGateway.currentSettings.webDavPassword
-            if (account.isNullOrEmpty() || password.isNullOrEmpty()) {
-                val message = when {
-                    account.isNullOrEmpty() && password.isNullOrEmpty() ->
-                        appCtx.getString(R.string.webdav_restore_reason_credentials_missing)
-                    account.isNullOrEmpty() ->
-                        appCtx.getString(R.string.webdav_restore_reason_account_missing)
-                    else ->
-                        appCtx.getString(R.string.webdav_restore_reason_password_missing)
-                }
-                appCtx.toastOnUi(message)
-                return false
+    suspend fun testWebDav(): Result<Unit> {
+        val account = backupGateway.currentSettings.webDavAccount
+        val password = backupGateway.currentSettings.webDavPassword
+        if (account.isNullOrEmpty() || password.isNullOrEmpty()) {
+            val message = when {
+                account.isNullOrEmpty() && password.isNullOrEmpty() ->
+                    appCtx.getString(R.string.webdav_restore_reason_credentials_missing)
+                account.isNullOrEmpty() ->
+                    appCtx.getString(R.string.webdav_restore_reason_account_missing)
+                else ->
+                    appCtx.getString(R.string.webdav_restore_reason_password_missing)
             }
-
+            return Result.failure(NoStackTraceException(message))
+        }
+        return runCatching {
             val auth = Authorization(account, password)
             checkAuthorization(auth)
 
             // 上游 check() 会真正建立 configuredWebDav；这里同样落一次配置，
             // 否则「测试同步」通过后 authorization 仍是空，阅读界面的进度同步入口不会出现。
             upConfig().getOrThrow()
-
-            appCtx.toastOnUi("WebDAV 服务可用")
-            true
-        }.getOrElse {
-            it.printStackTrace()
-            if (it !is WebDavException) {
-                appCtx.toastOnUi(it.message ?: "未知错误")
-            }
-            false
+        }.onFailure {
+            AppLog.put("WebDav测试连接出错\n${it.localizedMessage}", it)
         }
     }
 

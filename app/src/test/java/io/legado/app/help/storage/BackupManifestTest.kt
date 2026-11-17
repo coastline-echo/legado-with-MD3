@@ -33,11 +33,11 @@ class BackupManifestTest {
                 root = root,
                 files = listOf(file),
                 categories = listOf(
-                    BackupManifestCategory("settings", "应用设置", "已写入", files = listOf("config.xml"))
+                    BackupRecoveryCategory("settings", "应用设置", "已写入", files = listOf("config.xml"))
                 ),
                 ignoredCategories = setOf("theme"),
                 restoreIgnoredCategories = setOf("readConfig"),
-                configItems = listOf(BackupManifestConfigItem("mainNavigationOrder", "底栏顺序", "已写入")),
+                configItems = listOf(BackupConfigSnapshotItem("mainNavigationOrder", "底栏顺序", "已写入")),
             )
 
             val entry = manifest.files.single()
@@ -47,10 +47,15 @@ class BackupManifestTest {
                 "9d9782cc006b3ec78fb4f02540d2af14008e9cb2f9d5b9463e2b00c3e943b7ce",
                 entry.sha256,
             )
-            assertEquals(listOf("config.xml"), manifest.categories.single().files)
+            assertEquals(listOf("config.xml"), manifest.recovery.categoryFiles["settings"])
             assertTrue("theme" in manifest.ignoredCategories)
             assertTrue("readConfig" in manifest.restoreIgnoredCategories)
-            assertEquals("mainNavigationOrder", manifest.technical.configItems.single().key)
+            assertEquals("mainNavigationOrder", manifest.recovery.configItems.single().key)
+            assertEquals(0, manifest.recovery.configItems.single().manifestIndex)
+            val integrityJson = GSON.toJson(manifest.integrity)
+            assertTrue(integrityJson.contains("mainNavigationOrder"))
+            assertFalse(integrityJson.contains("底栏顺序"))
+            assertFalse(integrityJson.contains("已写入"))
         } finally {
             root.deleteRecursively()
         }
@@ -94,20 +99,26 @@ class BackupManifestTest {
                 root = root,
                 files = emptyList(),
                 categories = listOf(
-                    BackupManifestCategory("settings", "应用设置", "未写入"),
-                    BackupManifestCategory("bookshelf", "书架", "未写入"),
+                    BackupRecoveryCategory("settings", "应用设置", "未写入"),
+                    BackupRecoveryCategory("bookshelf", "书架", "未写入"),
                 ),
                 configItems = listOf(
-                    BackupManifestConfigItem("language", "语言", "未设置"),
+                    BackupConfigSnapshotItem("language", "语言", "未设置"),
                 ),
             )
-            val json = GSON.toJson(manifest)
+            val json = GSON.toJson(manifest.document)
             assertEquals(1, manifest.formatVersion)
-            assertEquals(listOf("settings", "bookshelf"), manifest.categories.map { it.id })
+            assertEquals(listOf("settings", "bookshelf"), manifest.categories.map { it.name })
             assertEquals("未设置", manifest.configItems.single().status)
             assertFalse(json.contains("configKeyLabels"))
             assertFalse(json.contains("configKeyStatus"))
             assertFalse(json.contains("coverageSources"))
+
+            val readableJson = GSON.toJson(BackupManifestJsonWriter.toJson(manifest.document))
+            assertTrue(readableJson.contains("备份内容"))
+            assertFalse(readableJson.contains("mainNavigationOrder"))
+            assertFalse(readableJson.contains("categoryFiles"))
+            assertFalse(readableJson.contains("sha256"))
         } finally {
             root.deleteRecursively()
         }

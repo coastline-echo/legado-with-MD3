@@ -23,7 +23,7 @@ class BackupManifestScannerTest {
                 root = root,
                 files = listOf(file),
                 categories = listOf(
-                    BackupManifestCategory("bookshelf", "书架", "已备份", files = listOf("bookshelf.json")),
+                    BackupRecoveryCategory("bookshelf", "书架", "已备份", files = listOf("bookshelf.json")),
                 ),
                 appVersion = "test",
             )
@@ -49,11 +49,11 @@ class BackupManifestScannerTest {
                 add("敏感信息", JsonArray())
             }
             root.resolve("manifest.json").writeText(GSON.toJson(readable))
-            root.resolve("integrity.json").writeText(GSON.toJson(full.integrity.copy(recovery = full.technical)))
+            root.resolve("integrity.json").writeText(GSON.toJson(full.integrity.copy(recovery = full.recovery)))
 
             val result = BackupManifestScanner.scan(root)
             assertTrue(result.isUsable)
-            assertEquals("bookshelf", result.manifest?.categories?.single()?.id)
+            assertEquals("bookshelf", result.categories.singleOrNull()?.id)
             assertTrue(result.warnings.isEmpty())
         } finally {
             root.deleteRecursively()
@@ -62,14 +62,14 @@ class BackupManifestScannerTest {
 
     @Test
     fun `missing integrity is reported without crashing`() {
-        val root = Files.createTempDirectory("null-technical").toFile()
+        val root = Files.createTempDirectory("null-recovery").toFile()
         try {
             root.resolve("manifest.json").writeText(
                 """{"备份信息":{"清单格式版本":1,"生成应用版本":"test"},"备份内容":{"类别":[],"配置项":[]},"未备份内容":{"类别":[],"配置项":[]},"敏感信息":[]}"""
             )
             val result = BackupManifestScanner.scan(root)
             assertFalse(result.legacyFormat)
-            assertTrue(result.manifest?.technical != null)
+            assertTrue(result.recovery != null)
             assertTrue(result.warnings.any { it.contains("integrity.json") })
         } finally {
             root.deleteRecursively()
@@ -77,11 +77,11 @@ class BackupManifestScannerTest {
     }
 
     @Test
-    fun `null integrity and technical are reported without crashing`() {
+    fun `null integrity and recovery are reported without crashing`() {
         val root = Files.createTempDirectory("null-manifest-sections").toFile()
         try {
             root.resolve("manifest.json").writeText(
-                """{"formatVersion":1,"appVersion":"test","createdAt":1,"categories":null,"configItems":null,"sensitiveCategories":null,"integrity":null,"technical":null}"""
+                """{"formatVersion":1,"appVersion":"test","createdAt":1,"categories":null,"configItems":null,"sensitiveCategories":null,"integrity":null,"recovery":null}"""
             )
             val result = BackupManifestScanner.scan(root)
             assertFalse(result.legacyFormat)
@@ -110,7 +110,8 @@ class BackupManifestScannerTest {
         try {
             val file = root.resolve("bookshelf.json").apply { writeText("[]") }
             val manifest = BackupManifestBuilder.build(root, listOf(file))
-            root.resolve("manifest.json").writeText(GSON.toJson(manifest))
+            root.resolve("manifest.json").writeText(GSON.toJson(manifest.document))
+            root.resolve("integrity.json").writeText(GSON.toJson(manifest.integrity))
             file.writeText("[tampered]")
             assertTrue(BackupManifestScanner.scan(root).warnings.any {
                 it.contains("校验失败") || it.contains("大小不匹配")
@@ -132,7 +133,10 @@ class BackupManifestScannerTest {
                 output.write("[tampered]".toByteArray())
                 output.closeEntry()
                 output.putNextEntry(ZipEntry("manifest.json"))
-                output.write(GSON.toJson(manifest).toByteArray())
+                output.write(GSON.toJson(manifest.document).toByteArray())
+                output.closeEntry()
+                output.putNextEntry(ZipEntry("integrity.json"))
+                output.write(GSON.toJson(manifest.integrity).toByteArray())
                 output.closeEntry()
             }
             val result = BackupManifestScanner.scanZip(zip.inputStream())
@@ -156,13 +160,14 @@ class BackupManifestScannerTest {
                 root = root,
                 files = listOf(payload),
                 categories = listOf(
-                    BackupManifestCategory("server", "服务器", "已写入", files = listOf("servers.json"))
+                    BackupRecoveryCategory("server", "服务器", "已写入", files = listOf("servers.json"))
                 ),
                 sensitiveIncluded = true,
                 sensitiveItems = setOf("SERVER_CREDENTIALS"),
                 appVersion = "test",
             )
-            root.resolve("manifest.json").writeText(GSON.toJson(manifest))
+            root.resolve("manifest.json").writeText(GSON.toJson(manifest.document))
+            root.resolve("integrity.json").writeText(GSON.toJson(manifest.integrity))
             val zip = root.resolve("backup.zip")
             ZipOutputStream(FileOutputStream(zip)).use { output ->
                 root.resolve("servers.json").inputStream().use { input ->
@@ -201,13 +206,10 @@ class BackupManifestScannerTest {
         val root = Files.createTempDirectory("sensitive-id").toFile()
         try {
             root.resolve("manifest.json").writeText(
-                GSON.toJson(
-                    BackupManifest(
-                        createdAt = 1L,
-                        appVersion = "1",
-                        technical = BackupManifestTechnical(sensitiveItems = setOf("")),
-                    ),
-                ),
+                GSON.toJson(BackupManifestDocument(createdAt = 1L, appVersion = "1")),
+            )
+            root.resolve("integrity.json").writeText(
+                GSON.toJson(BackupIntegrity(recovery = BackupRecoveryIndex(sensitiveItems = setOf("")))),
             )
             val result = BackupManifestScanner.scan(root)
             assertTrue(result.warnings.any { it.contains("敏感项目标识为空") })
@@ -225,11 +227,12 @@ class BackupManifestScannerTest {
                 root = root,
                 files = listOf(file),
                 categories = listOf(
-                    BackupManifestCategory("server", "服务器", "已写入", files = listOf("servers.json"))
+                    BackupRecoveryCategory("server", "服务器", "已写入", files = listOf("servers.json"))
                 ),
                 sensitiveItems = setOf("SERVER_CREDENTIALS"),
             )
-            root.resolve("manifest.json").writeText(GSON.toJson(manifest))
+            root.resolve("manifest.json").writeText(GSON.toJson(manifest.document))
+            root.resolve("integrity.json").writeText(GSON.toJson(manifest.integrity))
             assertTrue(BackupManifestScanner.scan(root).warnings.any { it.contains("敏感载荷未加密") })
         } finally {
             root.deleteRecursively()
@@ -241,13 +244,10 @@ class BackupManifestScannerTest {
         val root = Files.createTempDirectory("missing-sensitive-payload").toFile()
         try {
             root.resolve("manifest.json").writeText(
-                GSON.toJson(
-                    BackupManifest(
-                        createdAt = 1L,
-                        appVersion = "1",
-                        technical = BackupManifestTechnical(sensitiveItems = setOf("SERVER_CREDENTIALS")),
-                    ),
-                ),
+                GSON.toJson(BackupManifestDocument(createdAt = 1L, appVersion = "1")),
+            )
+            root.resolve("integrity.json").writeText(
+                GSON.toJson(BackupIntegrity(recovery = BackupRecoveryIndex(sensitiveItems = setOf("SERVER_CREDENTIALS")))),
             )
             assertTrue(BackupManifestScanner.scan(root).warnings.any { it.contains("敏感类别未登记载荷") })
         } finally {
@@ -261,12 +261,12 @@ class BackupManifestScannerTest {
         try {
             root.resolve("manifest.json").writeText(
                 GSON.toJson(
-                    BackupManifest(
+                    BackupManifestDocument(
                         createdAt = 1L,
                         appVersion = "1",
                         categories = listOf(
-                            BackupManifestCategory("bookshelf", "书架", "已写入", count = -1),
-                            BackupManifestCategory("bookshelf", "书架", "已写入", files = listOf("missing.json")),
+                            BackupManifestCategory("书架", "已写入", count = -1),
+                            BackupManifestCategory("书架", "已写入"),
                         ),
                     ),
                 ),
@@ -284,9 +284,9 @@ class BackupManifestScannerTest {
         val root = Files.createTempDirectory("legacy-category-counts").toFile()
         try {
             root.resolve("manifest.json").writeText(
-                GSON.toJson(BackupManifest(createdAt = 1L, appVersion = "1")),
+                GSON.toJson(BackupManifestDocument(createdAt = 1L, appVersion = "1")),
             )
-            assertTrue(BackupManifestScanner.scan(root).manifest?.categories?.isEmpty() == true)
+            assertTrue(BackupManifestScanner.scan(root).categories.isEmpty() == true)
         } finally {
             root.deleteRecursively()
         }
@@ -301,12 +301,8 @@ class BackupManifestScannerTest {
                 output.putNextEntry(ZipEntry("manifest.json"))
                 output.write(
                     GSON.toJson(
-                        BackupManifest(
+                        BackupManifestDocument(
                             createdAt = 1L,
-                            integrity = BackupIntegrity(
-                                files = emptyList(),
-                                resources = emptyList(),
-                            ),
                         )
                     ).toByteArray(),
                 )

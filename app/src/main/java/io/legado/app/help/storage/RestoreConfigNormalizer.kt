@@ -11,7 +11,7 @@ internal data class RestoreConfigNormalization(
 
 /**
  * 把 config.xml 解析出的原始键值规整为可直接批量写入设置存储的 map（纯函数，便于 JVM 单测）：
- * - [PreferKey.webDavPassword]：AES 解密；仅旧备份且本地无密码时容许明文兜底，否则丢弃；
+ * - WebDAV 账号和密码：AES 解密；仅旧备份且本机无对应凭据时容许明文兼容，否则丢弃；
  * - Double 转 Float（JSON 数字会被解析为 Double）；
  * - 旧版 [PreferKey.bookInfoBackgroundBlur] 拆分补写两个新背景键（备份中缺新键且未被忽略时）；
  * - 过滤忽略键与 null 值。
@@ -22,9 +22,11 @@ internal fun normalizeConfigMap(
     decryptWebDavPassword: (String) -> String?,
     hasLocalWebDavPassword: Boolean,
     allowLegacyPlaintextFallback: Boolean = false,
+    decryptWebDavAccount: (String) -> String? = { it },
 ): Map<String, Any> {
     return normalizeConfigMapWithReport(
-        map, keyIsNotIgnore, decryptWebDavPassword, hasLocalWebDavPassword, allowLegacyPlaintextFallback,
+        map, keyIsNotIgnore, decryptWebDavPassword, hasLocalWebDavPassword,
+        allowLegacyPlaintextFallback, decryptWebDavAccount,
     ).values
 }
 
@@ -34,6 +36,7 @@ internal fun normalizeConfigMapWithReport(
     decryptWebDavPassword: (String) -> String?,
     hasLocalWebDavPassword: Boolean,
     allowLegacyPlaintextFallback: Boolean = false,
+    decryptWebDavAccount: (String) -> String? = { it },
 ): RestoreConfigNormalization {
     val finalMap = mutableMapOf<String, Any>()
     val ignoredKeys = linkedSetOf<String>()
@@ -51,15 +54,19 @@ internal fun normalizeConfigMapWithReport(
             return@forEach
         }
         when (key) {
-            PreferKey.webDavPassword -> {
-                val decrypted = decryptWebDavPassword(value.toString())
-                val password = decrypted
+            PreferKey.webDavAccount, PreferKey.webDavPassword -> {
+                val decrypt = if (key == PreferKey.webDavAccount) {
+                    decryptWebDavAccount
+                } else decryptWebDavPassword
+                val decrypted = decrypt(value.toString())
+                val credential = decrypted
                     ?: value.toString().takeIf {
-                        allowLegacyPlaintextFallback && !hasLocalWebDavPassword &&
+                        allowLegacyPlaintextFallback &&
+                            (key == PreferKey.webDavAccount || !hasLocalWebDavPassword) &&
                             !BackupSensitiveEnvelope.isEncrypted(it)
                     }
-                if (password == null) decryptionFailedKeys += key
-                password?.let { finalMap[key] = it }
+                if (credential == null) decryptionFailedKeys += key
+                credential?.let { finalMap[key] = it }
             }
 
             else -> when (value) {

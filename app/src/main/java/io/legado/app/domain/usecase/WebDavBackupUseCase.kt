@@ -17,9 +17,13 @@ class WebDavBackupUseCase(
         return webDavBackupGateway.syncConfig()
     }
 
-    suspend fun test(): Boolean {
+    suspend fun test(): Result<Unit> {
         val syncResult = webDavBackupGateway.syncConfig()
-        if (syncResult.isFailure) throw syncResult.exceptionOrNull() ?: NoStackTraceException("WebDAV 配置同步失败")
+        if (syncResult.isFailure) {
+            return Result.failure(
+                syncResult.exceptionOrNull() ?: NoStackTraceException("WebDAV 配置同步失败")
+            )
+        }
         return webDavBackupGateway.test()
     }
 

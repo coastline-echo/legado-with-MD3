@@ -23,8 +23,11 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.Snackbar
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarVisuals
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -178,7 +181,12 @@ BackupConfigEffect.LaunchImportOldDataFilePicker ->
                 BackupConfigEffect.LaunchImportOldDataDirectoryPicker ->
                     importOldDirectoryLauncher.launch(null)
                 BackupConfigEffect.BackupDirectorySelectionCancelled ->
-                    snackbarHostState.showSnackbar(context.getString(R.string.backup_directory_not_selected))
+                    snackbarHostState.showSnackbar(
+                        BackupConfigSnackbarVisuals(
+                            message = context.getString(R.string.backup_directory_not_selected),
+                            severity = BackupConfigMessageSeverity.INFO,
+                        )
+                    )
                 is BackupConfigEffect.RequestStoragePermission -> {
                     PermissionsCompat.Builder()
                         .addPermissions(*Permissions.Group.STORAGE)
@@ -194,7 +202,12 @@ BackupConfigEffect.LaunchImportOldDataFilePicker ->
                     val message = effect.argument?.let {
                         context.getString(effect.messageRes, it)
                     } ?: context.getString(effect.messageRes)
-                    snackbarHostState.showSnackbar(message)
+                    snackbarHostState.showSnackbar(
+                        BackupConfigSnackbarVisuals(
+                            message = message,
+                            severity = effect.severity,
+                        )
+                    )
                 }
             }
         }
@@ -237,6 +250,14 @@ BackupConfigEffect.LaunchImportOldDataFilePicker ->
     }
 }
 
+private data class BackupConfigSnackbarVisuals(
+    override val message: String,
+    val severity: BackupConfigMessageSeverity,
+    override val actionLabel: String? = null,
+    override val withDismissAction: Boolean = false,
+    override val duration: SnackbarDuration = SnackbarDuration.Short,
+) : SnackbarVisuals
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun BackupConfigScreen(
@@ -250,7 +271,25 @@ fun BackupConfigScreen(
     val scrollBehavior = GlassTopAppBarDefaults.defaultScrollBehavior()
     AppScaffold(
         modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
-        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+        snackbarHost = {
+            SnackbarHost(hostState = snackbarHostState) { snackbarData ->
+                val severity = (snackbarData.visuals as? BackupConfigSnackbarVisuals)?.severity
+                    ?: BackupConfigMessageSeverity.INFO
+                val colors = when (severity) {
+                    BackupConfigMessageSeverity.INFO ->
+                        LegadoTheme.colorScheme.inverseSurface to LegadoTheme.colorScheme.inverseOnSurface
+                    BackupConfigMessageSeverity.SUCCESS ->
+                        LegadoTheme.colorScheme.tertiaryContainer to LegadoTheme.colorScheme.onTertiaryContainer
+                    BackupConfigMessageSeverity.ERROR ->
+                        LegadoTheme.colorScheme.errorContainer to LegadoTheme.colorScheme.onErrorContainer
+                }
+                Snackbar(
+                    snackbarData = snackbarData,
+                    containerColor = colors.first,
+                    contentColor = colors.second,
+                )
+            }
+        },
         topBar = {
             GlassMediumFlexibleTopAppBar(
                 title = stringResource(R.string.backup_restore),
@@ -1189,9 +1228,12 @@ internal fun restoreCategoryTitle(category: String): String = stringResource(
         "directLinkUploadRule" -> R.string.restore_category_direct_link
         "readSettings" -> R.string.restore_category_read_settings
         "settings" -> R.string.restore_category_settings
+        "sensitiveConfig" -> R.string.restore_category_sensitive_config
         "readConfig" -> R.string.restore_category_reader
         "themeConfig" -> R.string.restore_category_theme
         "coverConfig" -> R.string.restore_category_cover
+        "bookshelfSettings" -> R.string.restore_category_bookshelf_settings
+        "mangaSettings" -> R.string.restore_category_manga_settings
         "resources" -> R.string.restore_category_resources
         else -> R.string.restore_category_other
     },

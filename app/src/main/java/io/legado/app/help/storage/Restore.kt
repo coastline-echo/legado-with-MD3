@@ -42,6 +42,8 @@ import io.legado.app.help.readaloud.speech.HttpTtsCatalogParser
 import io.legado.app.domain.gateway.AppLocaleGateway
 import io.legado.app.domain.gateway.ReadStyleGateway
 import io.legado.app.domain.gateway.ReadSettingsGateway
+import io.legado.app.domain.gateway.BookshelfSettingsGateway
+import io.legado.app.domain.gateway.MangaSettingsGateway
 import io.legado.app.domain.model.settings.ReadSettings
 import io.legado.app.domain.model.RestoreMode
 import io.legado.app.domain.model.RestorePreview
@@ -84,6 +86,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.koin.core.component.KoinComponent
 import org.koin.core.component.get
+import org.koin.core.context.GlobalContext
 import org.xmlpull.v1.XmlPullParser
 import org.xmlpull.v1.XmlPullParserFactory
 import splitties.init.appCtx
@@ -154,9 +157,9 @@ object Restore : KoinComponent {
         val resourcePaths = payloadFiles.filter { it.startsWith("assets/") || it.startsWith("background/") }
         val categories = payloadFiles.filterNot { it in resourcePaths || it == "httpTtsVoices.json" }
             .groupingBy(::previewCategory).eachCount().toMutableMap()
-        scan.manifest?.categories
-            ?.filter { it.files.isNotEmpty() }
-            ?.forEach { categories[it.id] = it.count }
+        scan.categories
+            .filter { it.files.isNotEmpty() }
+            .forEach { categories[it.id] = it.count }
         resourcePaths.size.takeIf { it > 0 }?.let { categories["resources"] = it }
         val legacy = !File(root, "manifest.json").isFile
         return RestorePreview(
@@ -165,16 +168,16 @@ object Restore : KoinComponent {
             resourceCount = resourcePaths.size,
             categories = categories,
             warnings = scan.warnings,
-            sensitiveIncluded = scan.manifest?.sensitiveIncluded == true,
-            weakProtection = scan.manifest?.weakProtection == true,
-            sensitiveItems = scan.manifest?.sensitiveItems.orEmpty(),
+            sensitiveIncluded = scan.recovery.sensitiveIncluded,
+            weakProtection = scan.recovery.weakProtection,
+            sensitiveItems = scan.recovery.sensitiveItems,
             applicationCounts = applicationCategoryCounts(),
             emptyCategories = explicitEmptyCategories(root, categories.keys),
             missingCategories = previewCategories().minus(categories.keys),
-            ignoredCategories = mergedIgnoredCategories(scan.manifest?.ignoredCategories.orEmpty()),
-            backupIgnoredCategories = scan.manifest?.ignoredCategories.orEmpty(),
+            ignoredCategories = mergedIgnoredCategories(scan.recovery.ignoredCategories),
+            backupIgnoredCategories = scan.recovery.ignoredCategories,
             restoreIgnoredCategories = currentRestoreIgnoredCategories() +
-                scan.manifest?.restoreIgnoredCategories.orEmpty(),
+                scan.recovery.restoreIgnoredCategories,
             conflictCounts = previewConflictCounts(root),
         )
     }
@@ -272,7 +275,7 @@ object Restore : KoinComponent {
                 (item.origin to item.link) in rssStarIds
             })
         }
-File(root, "keyboardAssists.json").takeIf(File::isFile)?.let { file ->
+        File(root, "keyboardAssists.json").takeIf(File::isFile)?.let { file ->
             val values = runCatching { GSON.fromJsonArray<KeyboardAssist>(file.readText()).getOrNull().orEmpty() }.getOrNull()
             if (values != null) put("keyboardAssists", values.count { item ->
                 (item.type to item.key) in keyboardIds
@@ -304,12 +307,18 @@ File(root, "keyboardAssists.json").takeIf(File::isFile)?.let { file ->
         if (File(root, ReadBookConfig.configFileName).isFile && File(ReadBookConfig.configFilePath).isFile) {
             put("readConfig", 1)
         }
-        if (File(root, ThemeConfigStore.configFileName).isFile && File(ThemeConfigStore.configFilePath).isFile) {
+        if ((File(root, ThemeConfigStore.configFileName).isFile && File(ThemeConfigStore.configFilePath).isFile) ||
+            File(root, "themePreferences.xml").isFile
+        ) {
             put("themeConfig", 1)
         }
-        if (File(root, BookCover.configFileName).isFile && BookCover.getConfig() != null) {
+        if ((File(root, BookCover.configFileName).isFile && BookCover.getConfig() != null) ||
+            File(root, "coverPreferences.xml").isFile
+        ) {
             put("coverConfig", 1)
         }
+        if (File(root, "bookshelfSettings.json").isFile) put("bookshelfSettings", 1)
+        if (File(root, "mangaSettings.json").isFile) put("mangaSettings", 1)
     }
 
 private fun explicitEmptyCategories(root: File, categories: Set<String>): Set<String> =
@@ -365,6 +374,8 @@ private fun previewCategories(): Set<String> = BackupRestoreCategoryCatalog.allC
         if (BackupConfig.ignoreReadConfig) add("readConfig")
         if (BackupConfig.ignoreThemeConfig) add("themeConfig")
         if (BackupConfig.ignoreCoverConfig) add("coverConfig")
+        if (BackupConfig.ignoreBookshelfLayout) add("bookshelfSettings")
+        if (BackupConfig.ignoreManga) add("mangaSettings")
     }
 
     private fun currentRestoreIgnoredCategories(): Set<String> = buildSet {
@@ -372,21 +383,27 @@ private fun previewCategories(): Set<String> = BackupRestoreCategoryCatalog.allC
         if (BackupConfig.ignoreReadConfig) add("readConfig")
         if (BackupConfig.ignoreThemeConfig) add("themeConfig")
         if (BackupConfig.ignoreCoverConfig) add("coverConfig")
+        if (BackupConfig.ignoreBookshelfLayout) add("bookshelfSettings")
+        if (BackupConfig.ignoreManga) add("mangaSettings")
     }
 
 private fun previewCategory(name: String): String = when (name) {
         "bookshelf.json" -> "bookshelf"
         "bookmark.json", "bookMarking.json" -> "bookmark"
         "bookGroup.json" -> "bookGroup"
-        "bookSource.json" -> "bookSource"
+        "bookSource.json", "bookSourceSensitive.json" -> "bookSource"
         "rssSources.json" -> "rssSource"
         "rssStar.json" -> "rssStar"
         "replaceRule.json" -> "replaceRule"
         "readRecord.json", "readRecordDetail.json", "readRecordSession.json" -> "readRecord"
         "searchHistory.json" -> "searchHistory"
         "config.xml" -> "settings"
+        "sensitiveConfig.xml" -> "sensitiveConfig"
         "readConfig.json", "shareReadConfig.json" -> "readConfig"
-        "themeConfig.json" -> "themeConfig"
+        "themeConfig.json", "themePreferences.xml" -> "themeConfig"
+        "coverRule.json", "coverPreferences.xml" -> "coverConfig"
+        "bookshelfSettings.json" -> "bookshelfSettings"
+        "mangaSettings.json" -> "mangaSettings"
         "assets/background" -> "resources"
         "readSettings.json" -> "readSettings"
         "httpTTS.json", "httpTtsVoices.json" -> "httpTTS"
@@ -498,7 +515,7 @@ suspend fun restoreLocked(
             backupPassword,
             allowLegacyPlaintextFallback = scan.legacyFormat,
             operationId = operationId,
-            backupManifest = scan.manifest,
+            backupScan = scan,
         )
         return operationId
     }
@@ -511,13 +528,13 @@ private suspend fun restore(
         backupPassword: String? = null,
     allowLegacyPlaintextFallback: Boolean = true,
     operationId: String,
-    backupManifest: BackupManifest? = null,
+    backupScan: BackupScanResult? = null,
     ) {
         BackupRestoreProgressBus.emit(BackupRestoreProgress(operationId, BackupRestoreStage.READ_BACKUP))
+        val backupRestoreIgnoredCategories = backupScan?.recovery?.restoreIgnoredCategories.orEmpty()
+
         // 统一由 planner 决定类别是否存在、是否被忽略以及覆盖/保留模式；
         // 各 DAO 仍负责实体主键的具体合并策略。
-        val backupRestoreIgnoredCategories = BackupManifestScanner.scan(File(path)).manifest
-            ?.restoreIgnoredCategories.orEmpty()
         val plannerInputs = restorePlannerCategories(path, backupRestoreIgnoredCategories, backupPassword)
         val categoryPlans = RestoreCategoryPlanner.planByCategory(
             inputs = plannerInputs,
@@ -540,6 +557,13 @@ private suspend fun restore(
             .groupBy { previewCategory(it.name) }
             .filterValues { files -> files.all { it.readText().trim() == "[]" } }
             .keys
+        // 新格式清单声明了类别文件但 ZIP 实际缺失时，不能让全局恢复静默跳过。
+        // BY_CATEGORY 下这类类别不会进入 availableCategories，用户无法选择，也不应伪造失败。
+        val missingDeclaredCategories = backupScan?.categories.orEmpty()
+            .filter { category ->
+                category.files.isNotEmpty() && category.files.any { !File(path, it).isFile }
+            }
+            .mapTo(linkedSetOf()) { it.id }
         // 按类别/清空恢复只统计用户勾选且实际可执行的类别；
         // 之前把未勾选类别的 planner 结果也带进 categoryStats，导致详情页
         // 显示“已恢复”类别和数量高于实际执行内容。
@@ -564,7 +588,9 @@ private suspend fun restore(
             val plan = categoryPlans[category]
             // 全局模式保留旧行为（例如缺少 config.xml 仍生成明确失败报告）；
             // 只有 BY_CATEGORY 才由 planner 过滤缺失/忽略类别。
-            val enabled = if (mode == RestoreMode.BY_CATEGORY || mode == RestoreMode.CLEAR_THEN_RESTORE) {
+            val enabled = if (category in missingDeclaredCategories) {
+                false
+            } else if (mode == RestoreMode.BY_CATEGORY || mode == RestoreMode.CLEAR_THEN_RESTORE) {
                 category in selectedCategories && plan?.mode != null && !plan.skippedByIgnore
             } else {
                 // 备份 manifest 的恢复忽略和当前设备忽略在所有模式都优先于类别选择。
@@ -597,8 +623,9 @@ private suspend fun restore(
             } else {
                 mode == RestoreMode.USE_BACKUP || mode == RestoreMode.CLEAR_THEN_RESTORE
             }
-        // 空输入表示沿用当前设备本地密码；只有非空输入才覆盖默认密码。
-        // 跨设备恢复时，用户输入原设备设置的同一个本地密码即可解密。
+        // 未输入备份密码时回退到本机当前密码。预览页必须明确提示
+        // 用户这一行为；若两边密码不一致，敏感载荷会在预检阶段报告解密失败，
+        // 普通数据仍可继续恢复。
         val aes = BackupAES(backupPassword.takeIf { !it.isNullOrEmpty() })
         fun <T> restoreItems(
             category: String,
@@ -619,6 +646,7 @@ private suspend fun restore(
         var configFileMissing = false
         var configFileParseFailed = false
         val decryptionFailedConfigKeys = linkedSetOf<String>()
+        val restoreWarningDetails = backupScan?.warnings.orEmpty().toMutableList()
         fun reportCategoryFailure(category: String, error: Throwable) {
             categoryFailures++
             failedCategories += category
@@ -637,12 +665,65 @@ private suspend fun restore(
                 )
             )
         }
+        // 清单声明但实际缺失的类别只在全局恢复中报告；按类别恢复时该类别不会出现在可选列表。
+        if (mode != RestoreMode.BY_CATEGORY && mode != RestoreMode.CLEAR_THEN_RESTORE) {
+            missingDeclaredCategories.forEach { category ->
+                reportCategoryFailure(category, NoStackTraceException("备份缺少类别文件"))
+            }
+        }
+        // 新格式的敏感侧载荷按类别预检；失败只隔离对应敏感字段，普通载荷仍可恢复。
+        val sensitivePreflightFailures = linkedSetOf<String>()
+        fun preflightSensitive(category: String, check: () -> Unit) {
+            if (!selected(category)) return
+            runCatching(check).onFailure { error ->
+                sensitivePreflightFailures += category
+                reportCategoryFailure(
+                    category,
+                    NoStackTraceException("敏感备份密码错误或敏感载荷无法解密：${error.localizedMessage}"),
+                )
+            }
+        }
+        preflightSensitive("sensitiveConfig") {
+            File(path, "sensitiveConfig.xml").takeIf(File::isFile)?.let { file ->
+                val values = BackupConfigCodec.decodeWithReport(file.readText()).values
+                listOf(PreferKey.webDavAccount, PreferKey.webDavPassword).forEach { key ->
+                    val encrypted = values[key]?.toString().orEmpty()
+                    if (encrypted.isNotBlank()) BackupSensitiveEnvelope.decrypt(aes, encrypted)
+                }
+            }
+        }
+        preflightSensitive("bookSource") {
+            File(path, "bookSourceSensitive.json").takeIf(File::isFile)?.let {
+                readSensitiveListStrict<BookSourceSensitivePayload>(it, aes)
+            }
+        }
+        preflightSensitive("httpTTS") {
+            File(path, "httpTTSSensitive.json").takeIf(File::isFile)?.let {
+                readSensitiveListStrict<HttpTtsSensitivePayload>(it, aes)
+            }
+        }
+        preflightSensitive("server") {
+            File(path, "serversSensitive.json").takeIf(File::isFile)?.let {
+                readSensitiveListStrict<ServerSensitivePayload>(it, aes)
+            }
+        }
+        preflightSensitive("rssSource") {
+            File(path, "rssSourcesSensitive.json").takeIf(File::isFile)?.let {
+                readSensitiveListStrict<RssSourceSensitivePayload>(it, aes)
+            }
+        }
+        preflightSensitive("directLinkUploadRule") {
+            File(path, DirectLinkUpload.ruleFileName).takeIf(File::isFile)?.let { file ->
+                val content = file.readText()
+                if (!content.isJson()) BackupSensitiveEnvelope.decrypt(aes, content)
+            }
+        }
         if (selected("resources")) {
             val resourceFailures = restoreBackgroundResources(
                 path = path,
                 clearApplication = categoryPlans["resources"]?.clearApplication == true,
             )
-if (resourceFailures > 0) {
+        if (resourceFailures > 0) {
                 categoryFailures += resourceFailures
                 failedCategories += "resources"
                 failedCategoryCounts["resources"] =
@@ -736,7 +817,7 @@ if (resourceFailures > 0) {
                 }
             }
         }
-if (selected("bookGroup") && BackupConfig.dbIsNotIgnored("bookGroup")) {
+        if (selected("bookGroup") && BackupConfig.dbIsNotIgnored("bookGroup")) {
             readListStrict<BookGroup>(path, "bookGroup.json") { reportCategoryFailure("bookGroup", it) }?.let { groups ->
                 val plan = categoryPlans["bookGroup"]
                 try {
@@ -758,43 +839,89 @@ if (selected("bookGroup") && BackupConfig.dbIsNotIgnored("bookGroup")) {
             File(path, "bookSource.json").takeIf {
                 it.exists()
             }?.runCatching {
-                val sources = readSensitiveListStrict<BookSource>(this, aes)
+                val baseSources = if (BackupSensitiveEnvelope.isEncrypted(readText())) {
+                    // 兼容旧版整文件加密书源备份。
+                    readSensitiveListStrict<BookSource>(this, aes)
+                } else {
+                    readListStrict<BookSource>(path, "bookSource.json") { reportCategoryFailure("bookSource", it) }
+                        ?: error("书源配置为空或格式无效")
+                }
+                val sensitiveFile = File(path, "bookSourceSensitive.json")
+                val sensitiveByUrl = if ("bookSource" !in sensitivePreflightFailures && sensitiveFile.isFile) {
+                    readSensitiveListStrict<BookSourceSensitivePayload>(sensitiveFile, aes)
+                        .associateBy { it.bookSourceUrl }
+                } else emptyMap()
+                val existingSources = appDb.bookSourceDao.all.associateBy { it.bookSourceUrl }
+                val preserveLocalSensitive = "bookSource" in sensitivePreflightFailures
+                val sources = baseSources.map { source ->
+                    val sensitive = sensitiveByUrl[source.bookSourceUrl]
+                    val local = existingSources[source.bookSourceUrl]
+                    source.copy(
+                        header = if (preserveLocalSensitive) local?.header ?: source.header
+                        else sensitive?.header ?: source.header,
+                        loginUrl = if (preserveLocalSensitive) local?.loginUrl ?: source.loginUrl
+                        else sensitive?.loginUrl ?: source.loginUrl,
+                        loginUi = if (preserveLocalSensitive) local?.loginUi ?: source.loginUi
+                        else sensitive?.loginUi ?: source.loginUi,
+                        loginCheckJs = if (preserveLocalSensitive) local?.loginCheckJs ?: source.loginCheckJs
+                        else sensitive?.loginCheckJs ?: source.loginCheckJs,
+                    )
+                }
                 val plan = categoryPlans["bookSource"]
                 appDb.withTransaction {
                     if (plan?.clearApplication == true) {
                         appDb.bookSourceDao.deleteAll()
                     }
-                    val existing = appDb.bookSourceDao.all.mapTo(hashSetOf()) { it.bookSourceUrl }
+                    val existing = existingSources.keys
                     val (toUpdate, toInsert) = restoreItems("bookSource", sources, { it.bookSourceUrl }, existing)
                     appDb.bookSourceDao.update(*toUpdate.toTypedArray())
                     appDb.bookSourceDao.insert(*toInsert.toTypedArray())
-                        }
+                }
             }?.onFailure {
                 reportCategoryFailure("bookSource", it)
                 AppLog.put("恢复书源配置出错\n${it.localizedMessage}", it)
             }
         }
         if (selected("rssSource") && BackupConfig.dbIsNotIgnored("rssSource")) {
-            File(path, "rssSources.json").takeIf {
-                it.exists()
-            }?.runCatching {
-                val sources = readSensitiveListStrict<RssSource>(this, aes)
+            File(path, "rssSources.json").takeIf { it.exists() }?.runCatching {
+                val content = readText()
+                val baseSources = if (BackupSensitiveEnvelope.isEncrypted(content)) {
+                    readSensitiveListStrict<RssSource>(this, aes)
+                } else GSON.fromJsonArray<RssSource>(content).getOrThrow()
+                val sensitiveFile = File(path, "rssSourcesSensitive.json")
+                val sensitiveByUrl = if ("rssSource" !in sensitivePreflightFailures && sensitiveFile.isFile) {
+                    readSensitiveListStrict<RssSourceSensitivePayload>(sensitiveFile, aes).associateBy { it.sourceUrl }
+                } else emptyMap()
+                val existingSources = appDb.rssSourceDao.all.associateBy { it.sourceUrl }
+                val preserveLocalSensitive = "rssSource" in sensitivePreflightFailures
+                val sources = baseSources.map { source ->
+                    val sensitive = sensitiveByUrl[source.sourceUrl]
+                    val local = existingSources[source.sourceUrl]
+                    source.copy(
+                        header = if (preserveLocalSensitive) local?.header ?: source.header
+                        else sensitive?.header ?: source.header,
+                        loginUrl = if (preserveLocalSensitive) local?.loginUrl ?: source.loginUrl
+                        else sensitive?.loginUrl ?: source.loginUrl,
+                        loginUi = if (preserveLocalSensitive) local?.loginUi ?: source.loginUi
+                        else sensitive?.loginUi ?: source.loginUi,
+                        loginCheckJs = if (preserveLocalSensitive) local?.loginCheckJs ?: source.loginCheckJs
+                        else sensitive?.loginCheckJs ?: source.loginCheckJs,
+                    )
+                }
                 val plan = categoryPlans["rssSource"]
                 appDb.withTransaction {
-                    if (plan?.clearApplication == true) {
-                        appDb.rssSourceDao.deleteAll()
-                    }
-                    val existing = appDb.rssSourceDao.all.mapTo(hashSetOf()) { it.sourceUrl }
+                    if (plan?.clearApplication == true) appDb.rssSourceDao.deleteAll()
+                    val existing = existingSources.keys
                     val (toUpdate, toInsert) = restoreItems("rssSource", sources, { it.sourceUrl }, existing)
                     appDb.rssSourceDao.update(*toUpdate.toTypedArray())
                     appDb.rssSourceDao.insert(*toInsert.toTypedArray())
-                        }
+                }
             }?.onFailure {
                 reportCategoryFailure("rssSource", it)
                 AppLog.put("恢复 RSS 配置出错\n${it.localizedMessage}", it)
             }
         }
-if (selected("rssStar") && BackupConfig.dbIsNotIgnored("rssStar")) {
+        if (selected("rssStar") && BackupConfig.dbIsNotIgnored("rssStar")) {
             readListStrict<RssStar>(path, "rssStar.json") { reportCategoryFailure("rssStar", it) }?.let { stars ->
                 val plan = categoryPlans["rssStar"]
                 try {
@@ -812,7 +939,7 @@ if (selected("rssStar") && BackupConfig.dbIsNotIgnored("rssStar")) {
                 }
             }
         }
-if (selected("replaceRule") && BackupConfig.dbIsNotIgnored("replaceRule")) {
+        if (selected("replaceRule") && BackupConfig.dbIsNotIgnored("replaceRule")) {
             readListStrict<ReplaceRule>(path, "replaceRule.json") { reportCategoryFailure("replaceRule", it) }?.let { rules ->
                 val plan = categoryPlans["replaceRule"]
                 try {
@@ -830,7 +957,7 @@ if (selected("replaceRule") && BackupConfig.dbIsNotIgnored("replaceRule")) {
                 }
             }
         }
-if (selected("searchHistory") && BackupConfig.dbIsNotIgnored("searchHistory")) {
+        if (selected("searchHistory") && BackupConfig.dbIsNotIgnored("searchHistory")) {
             readListStrict<SearchKeyword>(path, "searchHistory.json") { reportCategoryFailure("searchHistory", it) }?.let { keywords ->
                 val plan = categoryPlans["searchHistory"]
                 try {
@@ -848,7 +975,7 @@ if (selected("searchHistory") && BackupConfig.dbIsNotIgnored("searchHistory")) {
                 }
             }
         }
-if (selected("sourceSub") && BackupConfig.dbIsNotIgnored("sourceSub")) {
+        if (selected("sourceSub") && BackupConfig.dbIsNotIgnored("sourceSub")) {
             readListStrict<RuleSub>(path, "sourceSub.json") { reportCategoryFailure("sourceSub", it) }?.let { subs ->
                 val plan = categoryPlans["sourceSub"]
                 try {
@@ -885,21 +1012,44 @@ if (selected("sourceSub") && BackupConfig.dbIsNotIgnored("sourceSub")) {
             }
         }
         if (selected("httpTTS") && BackupConfig.dbIsNotIgnored("httpTTS")) {
-            File(path, "httpTTS.json").takeIf {
-                it.exists()
-            }?.runCatching {
-                val ttss = readSensitiveListStrict<HttpTTS>(this, aes)
-                // Main 将语音目录保存在一个独立的权威表中。
-                // 在仓库的一个事务中将源和声音一起提交之前，解析每个输入。
+            File(path, "httpTTS.json").takeIf { it.exists() }?.runCatching {
                 val content = readText()
-                val json = if (content.isJsonArray()) content else BackupSensitiveEnvelope.decrypt(aes, content)
-                val drafts = HttpTtsCatalogParser.parseList(json)
-                require(drafts.size == ttss.size) { "httpTTS 目录条数与源条数不一致" }
+                val baseSources = if (BackupSensitiveEnvelope.isEncrypted(content)) {
+                    // 兼容旧版整文件加密 HTTP TTS 备份。
+                    readSensitiveListStrict<HttpTTS>(this, aes)
+                } else {
+                    HttpTTS.fromJsonArray(content).getOrThrow()
+                }
+                val sensitiveFile = File(path, "httpTTSSensitive.json")
+                val sensitiveById = if ("httpTTS" !in sensitivePreflightFailures && sensitiveFile.isFile) {
+                    readSensitiveListStrict<HttpTtsSensitivePayload>(sensitiveFile, aes).associateBy { it.id }
+                } else emptyMap()
+                val existingSources = appDb.httpTTSDao.all.associateBy { it.id }
+                val preserveLocalSensitive = "httpTTS" in sensitivePreflightFailures
+                val sources = baseSources.map { source ->
+                    val sensitive = sensitiveById[source.id]
+                    val local = existingSources[source.id]
+                    source.copy(
+                        header = if (preserveLocalSensitive) local?.header ?: source.header
+                        else sensitive?.header ?: source.header,
+                        loginUrl = if (preserveLocalSensitive) local?.loginUrl ?: source.loginUrl
+                        else sensitive?.loginUrl ?: source.loginUrl,
+                        loginUi = if (preserveLocalSensitive) local?.loginUi ?: source.loginUi
+                        else sensitive?.loginUi ?: source.loginUi,
+                        loginCheckJs = if (preserveLocalSensitive) local?.loginCheckJs ?: source.loginCheckJs
+                        else sensitive?.loginCheckJs ?: source.loginCheckJs,
+                    )
+                }
+                val catalogJson = if (BackupSensitiveEnvelope.isEncrypted(content)) {
+                    BackupSensitiveEnvelope.decrypt(aes, content)
+                } else content
+                val drafts = HttpTtsCatalogParser.parseList(catalogJson)
+                require(drafts.size == sources.size) { "httpTTS 目录条数与源条数不一致" }
                 val voiceFile = File(path, "httpTtsVoices.json")
                 val voices = if (voiceFile.isFile) {
                     GSON.fromJsonArray<ReadAloudVoiceEntity>(voiceFile.readText()).getOrThrow()
                 } else null
-                val entries = ttss.zip(drafts)
+                val entries = sources.zip(drafts)
                     .filter { (tts, _) -> tts.id.toString() in categoryPlans["httpTTS"]?.importItemIds.orEmpty() }
                 get<HttpTtsRepository>().restore(
                     entries = entries,
@@ -929,7 +1079,7 @@ if (selected("sourceSub") && BackupConfig.dbIsNotIgnored("sourceSub")) {
                 }
             }
         }
-if (selected("keyboardAssists") && BackupConfig.dbIsNotIgnored("keyboardAssists")) {
+        if (selected("keyboardAssists") && BackupConfig.dbIsNotIgnored("keyboardAssists")) {
             readListStrict<KeyboardAssist>(path, "keyboardAssists.json") { reportCategoryFailure("keyboardAssists", it) }?.let { assists ->
                 val plan = categoryPlans["keyboardAssists"]
                 try {
@@ -1048,7 +1198,7 @@ if (selected("keyboardAssists") && BackupConfig.dbIsNotIgnored("keyboardAssists"
                 }.onFailure { reportCategoryFailure("tagGroupRule", it) }
             }
         }
-if (selected("readRecord") && BackupConfig.dbIsNotIgnored("readRecord")) {
+        if (selected("readRecord") && BackupConfig.dbIsNotIgnored("readRecord")) {
             val records = readListStrict<ReadRecord>(path, "readRecord.json") { reportCategoryFailure("readRecord", it) }
             val details = readListStrict<ReadRecordDetail>(path, "readRecordDetail.json") { reportCategoryFailure("readRecord", it) }
             val sessions = readListStrict<ReadRecordSession>(path, "readRecordSession.json") { reportCategoryFailure("readRecord", it) }
@@ -1077,14 +1227,28 @@ if (selected("readRecord") && BackupConfig.dbIsNotIgnored("readRecord")) {
             }
         }
         if (selected("server") && BackupConfig.dbIsNotIgnored("server")) {
-            File(path, "servers.json").takeIf {
-                it.exists()
-            }?.runCatching {
-                val servers = readSensitiveListStrict<Server>(this, aes)
+            File(path, "servers.json").takeIf { it.exists() }?.runCatching {
+                val content = readText()
+                val baseServers = if (BackupSensitiveEnvelope.isEncrypted(content)) {
+                    readSensitiveListStrict<Server>(this, aes)
+                } else GSON.fromJsonArray<Server>(content).getOrThrow()
+                val sensitiveFile = File(path, "serversSensitive.json")
+                val sensitiveById = if ("server" !in sensitivePreflightFailures && sensitiveFile.isFile) {
+                    readSensitiveListStrict<ServerSensitivePayload>(sensitiveFile, aes).associateBy { it.id }
+                } else emptyMap()
+                val existingServers = appDb.serverDao.all.associateBy { it.id }
+                val preserveLocalSensitive = "server" in sensitivePreflightFailures
+                val servers = baseServers.map { server ->
+                    val local = existingServers[server.id]
+                    server.copy(
+                        config = if (preserveLocalSensitive) local?.config ?: server.config
+                        else sensitiveById[server.id]?.config ?: server.config,
+                    )
+                }
                 appDb.withTransaction {
                     if (categoryPlans["server"]?.clearApplication == true) appDb.serverDao.deleteAll()
-                    val existing = appDb.serverDao.all.mapTo(hashSetOf()) { server -> server.id.toString() }
-                    val (toUpdate, toInsert) = restoreItems("server", servers, { server -> server.id.toString() }, existing)
+                    val existing = existingServers.keys.mapTo(hashSetOf()) { it.toString() }
+                    val (toUpdate, toInsert) = restoreItems("server", servers, { it.id.toString() }, existing)
                     appDb.serverDao.update(*toUpdate.toTypedArray())
                     appDb.serverDao.insert(*toInsert.toTypedArray())
                 }
@@ -1093,8 +1257,9 @@ if (selected("readRecord") && BackupConfig.dbIsNotIgnored("readRecord")) {
                 AppLog.put("恢复服务器配置出错\n${it.localizedMessage}", it)
             }
         }
-File(path, DirectLinkUpload.ruleFileName).takeIf {
+        File(path, DirectLinkUpload.ruleFileName).takeIf {
             selected("directLinkUploadRule") &&
+            "directLinkUploadRule" !in sensitivePreflightFailures &&
             it.exists()
         }?.runCatching {
             var json = readText()
@@ -1180,6 +1345,32 @@ File(path, DirectLinkUpload.ruleFileName).takeIf {
                 )
             )
         }
+        suspend fun restorePreferenceSubset(category: String, fileName: String, keys: Set<String>) {
+            if (!selected(category) || keys.isEmpty() || category in sensitivePreflightFailures) return
+            val file = File(path, fileName)
+            if (!file.isFile) return
+            runCatching {
+                val map = readXmlToMap(file) {
+                    restoreWarningDetails += it
+                }
+                val failures = applyConfigMap(
+                    map = map,
+                    aes = aes,
+                    mode = if (useBackup(category)) RestoreMode.USE_BACKUP else RestoreMode.KEEP_APPLICATION,
+                    allowLegacyPlaintextFallback = allowLegacyPlaintextFallback,
+                    clearMissing = categoryPlans[category]?.mode == RestoreMode.CLEAR_THEN_RESTORE,
+                    clearKeys = keys,
+                )
+                decryptionFailedConfigKeys += failures
+                if (failures.isNotEmpty()) {
+                    error("专项配置解密失败：${failures.joinToString()}")
+                }
+            }.onFailure { error ->
+                reportCategoryFailure(category, error)
+                AppLog.put("恢复专项配置失败：$category\n${error.localizedMessage}", error)
+            }
+        }
+
         // 恢复配置文件 (手动解析 XML，替代反射逻辑)
         BackupRestoreProgressBus.emit(BackupRestoreProgress(operationId, BackupRestoreStage.RESTORE_CONFIG))
         val configFile = File(path, "config.xml")
@@ -1188,7 +1379,9 @@ File(path, DirectLinkUpload.ruleFileName).takeIf {
             reportCategoryFailure("settings", NoStackTraceException("备份缺少 config.xml"))
         } else if (selected("settings")) {
             val map = try {
-                readXmlToMap(configFile)
+                readXmlToMap(configFile) {
+                    restoreWarningDetails += it
+                }
             } catch (e: Exception) {
                 configFileParseFailed = true
                 reportCategoryFailure("settings", e)
@@ -1217,7 +1410,37 @@ File(path, DirectLinkUpload.ruleFileName).takeIf {
                 }
             }
         }
-        // 恢复完整 ReadSettings（文本选择菜单、阅读器 UI 设置等）
+        restorePreferenceSubset(
+            "sensitiveConfig",
+            "sensitiveConfig.xml",
+            setOf(PreferKey.webDavAccount, PreferKey.webDavPassword),
+        )
+        restorePreferenceSubset("themeConfig", "themePreferences.xml", BackupConfig.themePreferenceKeys)
+        restorePreferenceSubset("coverConfig", "coverPreferences.xml", BackupConfig.coverPreferenceKeys)
+        if (selected("bookshelfSettings")) {
+            File(path, "bookshelfSettings.json").takeIf(File::isFile)?.runCatching {
+                val value = GSON.fromJsonObject<io.legado.app.domain.model.settings.BookshelfSettings>(readText()).getOrThrow()
+                if (useBackup("bookshelfSettings")) {
+                    GlobalContext.get().get<BookshelfSettingsGateway>().update { value }
+                }
+            }?.onFailure { error ->
+                reportCategoryFailure("bookshelfSettings", error)
+                AppLog.put("恢复书架设置失败\n${error.localizedMessage}", error)
+            }
+        }
+        if (selected("mangaSettings")) {
+            File(path, "mangaSettings.json").takeIf(File::isFile)?.runCatching {
+                val value = GSON.fromJsonObject<io.legado.app.domain.model.settings.MangaSettings>(readText()).getOrThrow()
+                if (useBackup("mangaSettings")) {
+                    GlobalContext.get().get<MangaSettingsGateway>().update { value }
+                }
+            }?.onFailure { error ->
+                reportCategoryFailure("mangaSettings", error)
+                AppLog.put("恢复漫画设置失败\n${error.localizedMessage}", error)
+            }
+        }
+
+        // 恢复完整 ReadSettings（文本选择菜单、阅读器 UI 设置等)
         File(path, "readSettings.json").takeIf {
             it.isFile && selected("readSettings")
         }?.runCatching {
@@ -1278,7 +1501,7 @@ File(path, DirectLinkUpload.ruleFileName).takeIf {
                 stats.copy(deleted = deleted)
             } else stats
         }
-BackupRestoreResultBus.emit(
+        BackupRestoreResultBus.emit(
             BackupRestoreResult(
                 operationId = operationId,
                 // 结果按本次实际尝试的类别集合判断，不再用“失败类别数量 < 3”的固定阈值。
@@ -1288,6 +1511,8 @@ BackupRestoreResultBus.emit(
                     configFileMissing = configFileMissing,
                     configFileParseFailed = configFileParseFailed,
                 ),
+                warnings = restoreWarningDetails.distinct().size,
+                warningDetails = restoreWarningDetails.distinct(),
                 failures = categoryFailures,
                 failedCategories = failedCategories,
                 failedCategoryCounts = failedCategoryCounts.toMap(),
@@ -1298,23 +1523,36 @@ BackupRestoreResultBus.emit(
                 configFileMissing = configFileMissing,
                 configFileParseFailed = configFileParseFailed,
                 decryptionFailedConfigKeyNames = decryptionFailedConfigKeys.toSet(),
-                backupCategoryStatus = backupManifest?.categories?.associate { it.id to it.status }.orEmpty(),
-                backupCategoryLabels = backupManifest?.categories?.associate { it.id to it.name }.orEmpty(),
-                backupCategoryStatusDetails = backupManifest?.categories?.associate { it.id to it.detail }.orEmpty(),
-                backupEmptyCategories = backupManifest?.categories
+                backupCategoryStatus = backupScan?.categories?.associate { it.id to it.status }.orEmpty(),
+                backupCategoryLabels = backupScan?.categories?.associate { it.id to it.name }.orEmpty(),
+                backupCategoryStatusDetails = backupScan?.categories?.associate { it.id to it.detail }.orEmpty(),
+                backupEmptyCategories = backupScan?.categories
                     ?.filter { it.files.isNotEmpty() && it.count == 0 }
                     ?.mapTo(linkedSetOf<String>()) { it.id }.orEmpty(),
-                backupSensitiveStatus = backupManifest?.sensitiveCategories?.associate { it.id to it.status }.orEmpty(),
-                backupConfigKeyStatus = backupManifest?.technical?.configItems
-                    ?.filter { !it.key.isNullOrBlank() }
-                    ?.associate { it.key!! to it.status }
-                    .orEmpty(),
-                backupConfigKeyLabels = backupManifest?.technical?.configItems
-                    ?.filter { !it.key.isNullOrBlank() }
-                    ?.associate { it.key!! to it.name }
-                    .orEmpty(),
-                backupFileNames = backupManifest?.let { manifest ->
-                    manifest.files.map { it.name } + manifest.resources.map { it.name }
+                backupSensitiveStatus = backupScan?.sensitiveCategories?.associate { it.id to it.status }.orEmpty(),
+                backupConfigKeyStatus = backupScan?.let { scan ->
+                    scan.manifest?.let { manifest ->
+                        scan.recoveryConfigItems.associate { item ->
+                            item.key to manifest.configItems[item.manifestIndex].status
+                        }
+                    }
+                }.orEmpty(),
+                backupConfigKeyLabels = backupScan?.let { scan ->
+                    scan.manifest?.let { manifest ->
+                        scan.recoveryConfigItems.associate { item ->
+                            item.key to manifest.configItems[item.manifestIndex].name
+                        }
+                    }
+                }.orEmpty(),
+                backupConfigKeyDetails = backupScan?.let { scan ->
+                    scan.manifest?.let { manifest ->
+                        scan.recoveryConfigItems.associate { item ->
+                            item.key to manifest.configItems[item.manifestIndex].detail
+                        }
+                    }
+                }.orEmpty(),
+                backupFileNames = backupScan?.let { scan ->
+                    scan.files.map { it.name } + scan.resources.map { it.name }
                 }.orEmpty(),
             )
         )
@@ -1384,6 +1622,12 @@ private fun restorePlannerCategories(
                 ignored = "settings" in backupRestoreIgnoredCategories,
             ),
             RestoreCategoryInput(
+                category = "sensitiveConfig",
+                backupPresent = File(path, "sensitiveConfig.xml").isFile,
+                backupItemIds = setOf("sensitiveConfig").takeIf { File(path, "sensitiveConfig.xml").isFile }.orEmpty(),
+                ignored = "sensitiveConfig" in backupRestoreIgnoredCategories,
+            ),
+            RestoreCategoryInput(
                 category = "readConfig",
                 backupPresent = File(path, ReadBookConfig.configFileName).isFile,
                 backupItemIds = setOf("readConfig").takeIf { File(path, ReadBookConfig.configFileName).isFile }.orEmpty(),
@@ -1391,14 +1635,18 @@ private fun restorePlannerCategories(
             ),
             RestoreCategoryInput(
                 category = "themeConfig",
-                backupPresent = File(path, ThemeConfigStore.configFileName).isFile,
-                backupItemIds = setOf("themeConfig").takeIf { File(path, ThemeConfigStore.configFileName).isFile }.orEmpty(),
+                backupPresent = File(path, ThemeConfigStore.configFileName).isFile || File(path, "themePreferences.xml").isFile,
+                backupItemIds = setOf("themeConfig").takeIf {
+                    File(path, ThemeConfigStore.configFileName).isFile || File(path, "themePreferences.xml").isFile
+                }.orEmpty(),
                 ignored = "themeConfig" in backupRestoreIgnoredCategories || BackupConfig.ignoreThemeConfig,
             ),
             RestoreCategoryInput(
                 category = "coverConfig",
-                backupPresent = File(path, BookCover.configFileName).isFile,
-                backupItemIds = setOf("coverConfig").takeIf { File(path, BookCover.configFileName).isFile }.orEmpty(),
+                backupPresent = File(path, BookCover.configFileName).isFile || File(path, "coverPreferences.xml").isFile,
+                backupItemIds = setOf("coverConfig").takeIf {
+                    File(path, BookCover.configFileName).isFile || File(path, "coverPreferences.xml").isFile
+                }.orEmpty(),
                 ignored = "coverConfig" in backupRestoreIgnoredCategories || BackupConfig.ignoreCoverConfig,
             ),
             RestoreCategoryInput(
@@ -1412,6 +1660,18 @@ private fun restorePlannerCategories(
                 backupPresent = File(path, "readSettings.json").isFile,
                 backupItemIds = setOf("readSettings").takeIf { File(path, "readSettings.json").isFile }.orEmpty(),
                 ignored = "readSettings" in backupRestoreIgnoredCategories,
+            ),
+            RestoreCategoryInput(
+                category = "bookshelfSettings",
+                backupPresent = File(path, "bookshelfSettings.json").isFile,
+                backupItemIds = setOf("bookshelfSettings").takeIf { File(path, "bookshelfSettings.json").isFile }.orEmpty(),
+                ignored = "bookshelfSettings" in backupRestoreIgnoredCategories || BackupConfig.ignoreBookshelfLayout,
+            ),
+            RestoreCategoryInput(
+                category = "mangaSettings",
+                backupPresent = File(path, "mangaSettings.json").isFile,
+                backupItemIds = setOf("mangaSettings").takeIf { File(path, "mangaSettings.json").isFile }.orEmpty(),
+                ignored = "mangaSettings" in backupRestoreIgnoredCategories || BackupConfig.ignoreManga,
             ),
         )
     }
@@ -1433,17 +1693,35 @@ private fun restorePlannerCategories(
                     bookmarks + markings
                 }
                 "bookGroup" -> GSON.fromJsonArray<BookGroup>(file.readText()).getOrNull().orEmpty().map { it.groupId.toString() }.toSet()
-                "bookSource" -> readSensitiveListStrict<BookSource>(
-                    file, BackupAES(backupPassword.takeIf { !it.isNullOrEmpty() })
-                ).map { it.bookSourceUrl }.toSet()
-                "rssSource" -> GSON.fromJsonArray<RssSource>(file.readText()).getOrNull().orEmpty().map { it.sourceUrl }.toSet()
+                "bookSource" -> {
+                    val content = file.readText()
+                    val values = if (BackupSensitiveEnvelope.isEncrypted(content)) {
+                        readSensitiveListStrict<BookSource>(
+                            file, BackupAES(backupPassword.takeIf { !it.isNullOrEmpty() })
+                        )
+                    } else {
+                        GSON.fromJsonArray<BookSource>(content).getOrThrow()
+                    }
+                    values.map { it.bookSourceUrl }.toSet()
+                }
+                "rssSource" -> {
+                    val content = file.readText()
+                    val values = if (BackupSensitiveEnvelope.isEncrypted(content)) {
+                        readSensitiveListStrict<RssSource>(file, BackupAES(backupPassword.takeIf { !it.isNullOrEmpty() }))
+                    } else GSON.fromJsonArray<RssSource>(content).getOrThrow()
+                    values.map { it.sourceUrl }.toSet()
+                }
                 "rssStar" -> GSON.fromJsonArray<RssStar>(file.readText()).getOrNull().orEmpty().map { "${it.origin}|${it.link}" }.toSet()
                 "replaceRule" -> GSON.fromJsonArray<ReplaceRule>(file.readText()).getOrNull().orEmpty().map { it.id.toString() }.toSet()
                 "searchHistory" -> GSON.fromJsonArray<SearchKeyword>(file.readText()).getOrNull().orEmpty().map { it.word }.toSet()
                 "readRecord" -> GSON.fromJsonArray<ReadRecord>(file.readText()).getOrNull().orEmpty().map { "${it.bookName}|${it.bookAuthor}" }.toSet()
-                "server" -> readSensitiveListStrict<Server>(
-                    file, BackupAES(backupPassword.takeIf { !it.isNullOrEmpty() })
-                ).map { it.id.toString() }.toSet()
+                "server" -> {
+                    val content = file.readText()
+                    val values = if (BackupSensitiveEnvelope.isEncrypted(content)) {
+                        readSensitiveListStrict<Server>(file, BackupAES(backupPassword.takeIf { !it.isNullOrEmpty() }))
+                    } else GSON.fromJsonArray<Server>(content).getOrThrow()
+                    values.map { it.id.toString() }.toSet()
+                }
                 "sourceSub" -> GSON.fromJsonArray<RuleSub>(file.readText()).getOrNull().orEmpty().map { it.id.toString() }.toSet()
                 "txtTocRule" -> GSON.fromJsonArray<TxtTocRule>(file.readText()).getOrNull().orEmpty().map { it.id.toString() }.toSet()
                 "httpTTS" -> readSensitiveListStrict<HttpTTS>(
@@ -1501,7 +1779,7 @@ private fun restorePlannerCategories(
         clearApplication: Boolean = false,
     ): Int {
         val scan = BackupManifestScanner.scan(File(path))
-        val manifest = scan.manifest
+        val integrity = scan.integrity
         var failures = 0
         if (clearApplication) {
             listOf(
@@ -1524,9 +1802,9 @@ private fun restorePlannerCategories(
         val targetDir = appCtx.externalFiles.getFile("bg").apply { mkdirs() }
         val restoredResources = linkedSetOf<String>()
         // 兼容旧 WebDAV background/目录，以及调试期曾写入资源但未登记
-        // manifest.resources 的 ZIP：这两类都只能按文件名迁移，不能做摘要校验。
+        // integrity.resources 的 ZIP：这两类都只能按文件名迁移，不能做摘要校验。
         // 不能仅以 manifest 是否存在判断，否则“清单存在但资源列表为空”的备份会被静默跳过。
-        if (manifest == null || manifest.resources.isEmpty()) {
+        if (integrity == null || integrity.resources.isEmpty()) {
             val legacyDirs = listOf(File(path, "assets/background"), File(path, "background"))
             val restoredNames = linkedSetOf<String>()
             legacyDirs.flatMap { it.listFiles()?.filter(File::isFile).orEmpty() }
@@ -1546,6 +1824,10 @@ private fun restorePlannerCategories(
                     File(path, ReadBookConfig.configFileName),
                     File(path, ReadBookConfig.shareConfigFileName),
                     File(path, ThemeConfigStore.configFileName),
+                    File(path, "themePreferences.xml"),
+                    File(path, "bookshelfSettings.json"),
+                    File(path, "mangaSettings.json"),
+                    File(path, "coverPreferences.xml"),
                     File(path, "readSettings.json"),
                     File(path, "highlightRule.json"),
                     File(path, "highlightTagRule.json"),
@@ -1582,7 +1864,7 @@ private fun restorePlannerCategories(
             }
             return failures
         }
-        manifest.resources.forEach { resource ->
+        integrity.resources.forEach { resource ->
             val targetDir = resourceTargetDirectory(resource.name) ?: return@forEach
             runCatching {
                 val source = File(path, resource.name)
@@ -1598,12 +1880,16 @@ private fun restorePlannerCategories(
                 AppLog.put("恢复背景图片失败：${resource.name}\n${error.localizedMessage}", error)
             }
         }
-        if (manifest.resourceAliases.isNotEmpty()) {
+        if (integrity.resourceAliases.isNotEmpty()) {
             val files = listOf(
                 File(path, "config.xml"),
                 File(path, ReadBookConfig.configFileName),
                 File(path, ReadBookConfig.shareConfigFileName),
                 File(path, ThemeConfigStore.configFileName),
+                File(path, "themePreferences.xml"),
+                File(path, "bookshelfSettings.json"),
+                File(path, "mangaSettings.json"),
+                File(path, "coverPreferences.xml"),
                 File(path, "readSettings.json"),
                 File(path, "highlightRule.json"),
                 File(path, "highlightTagRule.json"),
@@ -1611,7 +1897,7 @@ private fun restorePlannerCategories(
             )
             files.filter(File::isFile).forEach { file ->
                 var text = file.readText()
-                manifest.resourceAliases.forEach { (alias, relative) ->
+                integrity.resourceAliases.forEach { (alias, relative) ->
                     if (relative !in restoredResources) return@forEach
                     val target = resourceTargetDirectory(relative)?.resolve(relative.substringAfterLast('/'))
                         ?: return@forEach
@@ -1785,6 +2071,7 @@ private fun restorePlannerCategories(
         mode: RestoreMode,
         allowLegacyPlaintextFallback: Boolean,
         clearMissing: Boolean = false,
+        clearKeys: Set<String>? = null,
     ): Set<String> {
         val normalization = normalizeConfigMapWithReport(
             map = map,
@@ -1795,6 +2082,15 @@ private fun restorePlannerCategories(
                         AppLog.put("恢复 WebDAV 密码解密失败，已跳过敏感配置")
                     }
                 }
+            },
+            decryptWebDavAccount = { value ->
+                runCatching { BackupSensitiveEnvelope.decrypt(aes, value) }.getOrNull()
+                    ?: value.takeIf { !BackupSensitiveEnvelope.isEncrypted(it) }
+                    .also { decrypted ->
+                        if (decrypted == null) {
+                            AppLog.put("恢复 WebDAV 账号解密失败，已跳过敏感配置")
+                        }
+                    }
             },
             hasLocalWebDavPassword = !appCtx.getPrefString(PreferKey.webDavPassword)
                 .isNullOrBlank(),
@@ -1819,6 +2115,7 @@ private fun restorePlannerCategories(
                     // 恢复端本身忽略的键同样保留在本机。
                     .filter {
                         it !in finalMap &&
+                            (clearKeys == null || it in clearKeys) &&
                             // 清空设置类别时，未随备份写入的 WebDAV 密码也必须移除；
                             // 否则旧密码会继续被当前设备配置读取，造成“备份没有密码但恢复后仍可用”的假象。
                             (it == PreferKey.webDavPassword ||
@@ -1845,10 +2142,14 @@ private fun restorePlannerCategories(
         rule.configName.orEmpty(),
     ).joinToString("\u0000")
 
-    private fun readXmlToMap(file: File): Map<String, Any?> {
+    private fun readXmlToMap(
+        file: File,
+        onWarning: (String) -> Unit = {},
+    ): Map<String, Any?> {
         val result = BackupConfigCodec.decodeWithReport(file.readText())
         result.warnings.forEach { warning ->
             AppLog.put("恢复配置警告：$warning")
+            onWarning(warning)
         }
         return result.values
     }

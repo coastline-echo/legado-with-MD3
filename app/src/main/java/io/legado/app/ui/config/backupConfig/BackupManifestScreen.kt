@@ -41,7 +41,6 @@ internal fun BackupManifestScreen(
     BackHandler(onBack = onBackClick)
     var showAllCategories by remember { mutableStateOf(false) }
     var showNotSetConfig by remember { mutableStateOf(false) }
-    var showExcludedConfig by remember { mutableStateOf(false) }
     var showEmptySensitive by remember { mutableStateOf(false) }
     var onlyIssues by remember { mutableStateOf(false) }
     val scrollBehavior = GlassTopAppBarDefaults.defaultScrollBehavior()
@@ -61,11 +60,9 @@ internal fun BackupManifestScreen(
     }
     val issueConfig = result.backupConfigKeyStatus.entries.filter { it.value in issueStatuses }
     val notSetConfig = result.backupConfigKeyStatus.entries.filter { it.value == "未设置" }
-    val visibleConfig = if (onlyIssues) issueConfig else writtenConfig
-    val knownConfig = visibleConfig.filter { (key, _) ->
-        result.backupConfigKeyLabels[key]?.let { it != "其他配置项" && it != key } == true
-    }.sortedBy { result.backupConfigKeyLabels[it.key] }
-    val otherConfig = visibleConfig.filterNot { it in knownConfig }.groupBy { it.value }
+    val visibleConfig = if (onlyIssues) issueConfig else
+        (writtenConfig + excludedConfig).distinctBy { it.key }
+    val orderedConfig = visibleConfig.sortedBy { result.backupConfigKeyLabels[it.key] }
     val sensitiveStatuses = result.backupSensitiveStatus.entries.filter { (_, status) ->
         if (onlyIssues) {
             status.contains("失败") || status.contains("失敗") || status.contains("failed", ignoreCase = true)
@@ -80,6 +77,9 @@ internal fun BackupManifestScreen(
     val hiddenSensitive = if (onlyIssues) emptyList() else {
         result.backupSensitiveStatus.entries.filterNot { it in sensitiveStatuses }
     }
+    val hasCollapsibleSections = !onlyIssues && (
+        emptyCategories.isNotEmpty() || notSetConfig.isNotEmpty() || hiddenSensitiveCount > 0
+        )
 
     AppScaffold(
         topBar = {
@@ -113,6 +113,34 @@ internal fun BackupManifestScreen(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
                 )
             }
+            if (hasCollapsibleSections) {
+                item {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 4.dp),
+                    ) {
+                        MediumTonalButton(
+                            onClick = {
+                                showAllCategories = true
+                                showNotSetConfig = true
+                                showEmptySensitive = true
+                            },
+                            text = stringResource(R.string.backup_manifest_expand_all),
+                            modifier = Modifier.weight(1f),
+                        )
+                        MediumTonalButton(
+                            onClick = {
+                                showAllCategories = false
+                                showNotSetConfig = false
+                                showEmptySensitive = false
+                            },
+                            text = stringResource(R.string.backup_manifest_collapse_all),
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            }
             if (onlyIssues && result.warnings > 0) {
                 item {
                     Text(
@@ -127,8 +155,8 @@ internal fun BackupManifestScreen(
                     )
                 }
             }
-            if (onlyIssues && result.warnings == 0 && categories.isEmpty() && knownConfig.isEmpty() &&
-                otherConfig.isEmpty() && sensitiveStatuses.isEmpty()
+            if (onlyIssues && result.warnings == 0 && categories.isEmpty() &&
+                orderedConfig.isEmpty() && sensitiveStatuses.isEmpty()
             ) {
                 item {
                     Text(
@@ -217,44 +245,14 @@ internal fun BackupManifestScreen(
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                     )
                 }
-                items(knownConfig, key = { "config:${it.key}" }) { (key, status) ->
+                items(orderedConfig, key = { "config:${it.key}" }) { (key, status) ->
                     ManifestStatusRow(
                         name = result.backupConfigKeyLabels.getValue(key),
                         status = status,
                         detail = "",
                     )
                 }
-                otherConfig.forEach { (status, entries) ->
-                    item(key = "other:$status") {
-                    ManifestStatusRow(
-                        name = stringResource(R.string.backup_config_detail_other),
-                        status = status,
-                        detail = stringResource(R.string.backup_manifest_other_config_count, "", entries.size),
-                    )
-                    }
-                }
-            }
-            if (!onlyIssues && excludedConfig.isNotEmpty()) {
-                item {
-                    CollapsibleHeader(
-                        isCollapsed = !showExcludedConfig,
-                        title = stringResource(
-                            R.string.backup_manifest_excluded_config_title,
-                            excludedConfig.size,
-                        ),
-                        onToggle = { showExcludedConfig = !showExcludedConfig },
-                    )
-                }
-                if (showExcludedConfig) {
-                    items(excludedConfig, key = { "excluded:${it.key}" }) { (key, _) ->
-                        val label = result.backupConfigKeyLabels[key].orEmpty()
-                        Text(
-                            text = if (label.isBlank()) stringResource(R.string.backup_config_detail_other) else label,
-                            color = LegadoTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-                        )
-                    }
-                }
+
             }
             if (!onlyIssues && notSetConfig.isNotEmpty()) {
                 item {
@@ -265,27 +263,15 @@ internal fun BackupManifestScreen(
                     )
                 }
                 if (showNotSetConfig) {
-                    items(notSetConfig.filter { (key, _) ->
-                        result.backupConfigKeyLabels[key]?.let { it != "其他配置项" && it != key } == true
-                    }, key = { "not-set:${it.key}" }) { (key, _) ->
-                        Text(
-                            text = result.backupConfigKeyLabels.getValue(key),
-                            color = LegadoTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                    items(notSetConfig, key = { "not-set:${it.key}" }) { (key, _) ->
+                        ManifestStatusRow(
+                            name = result.backupConfigKeyLabels.getValue(key),
+                            status = stringResource(R.string.backup_manifest_status_not_set),
+                            detail = result.backupConfigKeyDetails[key].orEmpty(),
+                            muted = true,
                         )
                     }
-                    val unnamedCount = notSetConfig.count { (key, _) ->
-                        result.backupConfigKeyLabels[key]?.let { it == "其他配置项" || it == key } != false
-                    }
-                    if (unnamedCount > 0) {
-                        item {
-                            Text(
-                                text = stringResource(R.string.backup_manifest_other_unset_count, unnamedCount),
-                                color = LegadoTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-                            )
-                        }
-                    }
+
                 }
             }
             if (sensitiveStatuses.isNotEmpty() || hiddenSensitiveCount > 0) {

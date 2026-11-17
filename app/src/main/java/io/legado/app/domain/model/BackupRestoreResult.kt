@@ -22,6 +22,7 @@ data class BackupRestoreResult(
     val operationId: String = UUID.randomUUID().toString(),
     val outcome: BackupRestoreOutcome,
     val warnings: Int = 0,
+    val warningDetails: List<String> = emptyList(),
     val failures: Int = 0,
     val failedCategories: Set<String> = emptySet(),
     /** 每个类别的失败项数；集合字段保留用于兼容旧调用方。 */
@@ -51,6 +52,7 @@ data class BackupRestoreResult(
     val backupSensitiveStatus: Map<String, String> = emptyMap(),
     val backupConfigKeyStatus: Map<String, String> = emptyMap(),
     val backupConfigKeyLabels: Map<String, String> = emptyMap(),
+    val backupConfigKeyDetails: Map<String, String> = emptyMap(),
     val backupFileNames: List<String> = emptyList(),
     val configFileMissing: Boolean = false,
     val configFileParseFailed: Boolean = false,

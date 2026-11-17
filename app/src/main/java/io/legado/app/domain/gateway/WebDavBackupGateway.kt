@@ -9,7 +9,7 @@ interface WebDavBackupGateway {
     val isJianGuoYun: Boolean
 
     suspend fun syncConfig(): Result<Unit>
-    suspend fun test(): Boolean
+    suspend fun test(): Result<Unit>
     suspend fun backup(): String
     suspend fun getBackupNames(): List<String>
     suspend fun getLatestBackup(): WebDavBackup?

@@ -21,6 +21,18 @@ class WebDavBackupUseCaseTest {
     }
 
     @Test
+    fun `test preserves a concrete gateway failure`() = runTest {
+        val gateway = FakeGateway(testResult = Result.failure(IllegalStateException("账号为空")))
+        val useCase = WebDavBackupUseCase(gateway)
+
+        val result = useCase.test()
+
+        assertTrue(result.isFailure)
+        assertEquals("账号为空", result.exceptionOrNull()?.message)
+        assertEquals(listOf("sync", "test"), gateway.calls)
+    }
+
+    @Test
     fun `sync failure prevents network operation`() = runTest {
         val gateway = FakeGateway(syncResult = Result.failure(IllegalStateException("offline")))
         val useCase = WebDavBackupUseCase(gateway)
@@ -32,6 +44,7 @@ class WebDavBackupUseCaseTest {
 
     private class FakeGateway(
         private val syncResult: Result<Unit> = Result.success(Unit),
+        private val testResult: Result<Unit> = Result.success(Unit),
     ) : WebDavBackupGateway {
         val calls = mutableListOf<String>()
         override val isJianGuoYun: Boolean = false
@@ -41,7 +54,7 @@ class WebDavBackupUseCaseTest {
             return syncResult
         }
 
-        override suspend fun test(): Boolean { calls += "test"; return true }
+        override suspend fun test(): Result<Unit> { calls += "test"; return testResult }
         override suspend fun backup(): String { calls += "backup"; return "operation-1" }
         override suspend fun getBackupNames(): List<String> { calls += "list"; return emptyList() }
         override suspend fun getLatestBackup(): WebDavBackup? { calls += "latest"; return null }

@@ -10,6 +10,8 @@ import io.legado.app.constant.PreferKey
 import io.legado.app.data.appDb
 import io.legado.app.data.repository.HttpTtsRepository
 import io.legado.app.domain.gateway.BackupSettingsGateway
+import io.legado.app.domain.gateway.BookshelfSettingsGateway
+import io.legado.app.domain.gateway.MangaSettingsGateway
 import io.legado.app.domain.gateway.ReadStyleGateway
 import io.legado.app.domain.gateway.ThemeSettingsGateway
 import io.legado.app.domain.gateway.ReadSettingsGateway
@@ -138,7 +140,9 @@ object Backup {
             "bookMarking.json",
             "bookGroup.json",
             "bookSource.json",
+            "bookSourceSensitive.json",
             "rssSources.json",
+            "rssSourcesSensitive.json",
             "rssStar.json",
             "replaceRule.json",
             "readRecord.json",
@@ -148,6 +152,7 @@ object Backup {
             "sourceSub.json",
             "txtTocRule.json",
             "httpTTS.json",
+            "httpTTSSensitive.json",
             "httpTtsVoices.json",
             "keyboardAssists.json",
             "dictRule.json",
@@ -157,13 +162,19 @@ object Backup {
             "highlightTagRule.json",
 "tagGroupRule.json",
             "servers.json",
+            "serversSensitive.json",
             DirectLinkUpload.ruleFileName,
             "readSettings.json",
+            "themePreferences.xml",
+            "bookshelfSettings.json",
+            "mangaSettings.json",
+            "coverPreferences.xml",
             ReadBookConfig.configFileName,
             ReadBookConfig.shareConfigFileName,
             ThemeConfigStore.configFileName,
             BookCover.configFileName,
             "config.xml",
+            "sensitiveConfig.xml",
             "manifest.json",
             "integrity.json"
         )
@@ -277,48 +288,45 @@ suspend fun backupLocked(context: Context, path: String?, mode: String = "both")
         if (BackupConfig.dbIsNotIgnored("bookGroup", true)) {
             writeListToJson(appDb.bookGroupDao.all, "bookGroup.json", backupPath)
         }
-if (BackupConfig.dbIsNotIgnored("bookSource", true)) {
-            val sanitized = appDb.bookSourceDao.all.map(::sanitizeBookSource)
-            if (BackupConfig.sensitiveSelection.includes(BackupSensitiveCategory.BOOK_SOURCE_AUTH) ||
-                BackupConfig.sensitiveSelection.includes(BackupSensitiveCategory.REQUEST_HEADERS)
-            ) {
-                GSON.toJson(sanitized).let { json ->
+        if (BackupConfig.dbIsNotIgnored("bookSource", true)) {
+            val sources = appDb.bookSourceDao.all
+            // 普通书源载荷始终可读取；登录信息、请求头等进入独立加密侧载荷。
+            writeListToJson(sources.map(::sanitizeBookSourceBase), "bookSource.json", backupPath)
+            val sensitivePayload = sources.mapNotNull(::bookSourceSensitivePayload)
+            if (sensitivePayload.isNotEmpty()) {
+                GSON.toJson(sensitivePayload).let { json ->
                     runCatching { BackupSensitiveEnvelope.encrypt(aes, json) }
                         .onSuccess { encrypted ->
-                            FileUtils.createFileIfNotExist(backupPath + File.separator + "bookSource.json")
+                            FileUtils.createFileIfNotExist(backupPath + File.separator + "bookSourceSensitive.json")
                                 .writeText(encrypted)
                         }
                         .onFailure {
                             sensitiveEncryptionFailures += BackupSensitiveCategory.BOOK_SOURCE_AUTH
                             sensitiveEncryptionFailures += BackupSensitiveCategory.REQUEST_HEADERS
-                            sensitiveWarnings += "备份书源配置加密失败，已跳过敏感数据"
-                            AppLog.put("备份书源配置加密失败，已跳过敏感数据", it)
+                            sensitiveWarnings += "备份书源敏感信息加密失败，已跳过敏感数据"
+                            AppLog.put("备份书源敏感信息加密失败，已跳过敏感数据", it)
                         }
                 }
-            } else {
-                writeListToJson(sanitized, "bookSource.json", backupPath)
             }
         }
         if (BackupConfig.dbIsNotIgnored("rssSource", true)) {
-            val sanitized = appDb.rssSourceDao.all.map(::sanitizeRssSource)
-            if (BackupConfig.sensitiveSelection.includes(BackupSensitiveCategory.RSS_AUTH) ||
-                BackupConfig.sensitiveSelection.includes(BackupSensitiveCategory.REQUEST_HEADERS)
-            ) {
-                GSON.toJson(sanitized).let { json ->
+            val sources = appDb.rssSourceDao.all
+            writeListToJson(sources.map(::sanitizeRssSourceBase), "rssSources.json", backupPath)
+            val sensitivePayload = sources.mapNotNull(::rssSourceSensitivePayload)
+            if (sensitivePayload.isNotEmpty()) {
+                GSON.toJson(sensitivePayload).let { json ->
                     runCatching { BackupSensitiveEnvelope.encrypt(aes, json) }
                         .onSuccess { encrypted ->
-                            FileUtils.createFileIfNotExist(backupPath + File.separator + "rssSources.json")
+                            FileUtils.createFileIfNotExist(backupPath + File.separator + "rssSourcesSensitive.json")
                                 .writeText(encrypted)
                         }
                         .onFailure {
                             sensitiveEncryptionFailures += BackupSensitiveCategory.RSS_AUTH
                             sensitiveEncryptionFailures += BackupSensitiveCategory.REQUEST_HEADERS
-                            sensitiveWarnings += "备份 RSS 配置加密失败，已跳过敏感数据"
-                            AppLog.put("备份 RSS 配置加密失败，已跳过敏感数据", it)
+                            sensitiveWarnings += "备份 RSS 敏感信息加密失败，已跳过敏感数据"
+                            AppLog.put("备份 RSS 敏感信息加密失败，已跳过敏感数据", it)
                         }
                 }
-            } else {
-                writeListToJson(sanitized, "rssSources.json", backupPath)
             }
         }
         if (BackupConfig.dbIsNotIgnored("rssStar", true)) {
@@ -341,31 +349,27 @@ if (BackupConfig.dbIsNotIgnored("bookSource", true)) {
         if (BackupConfig.dbIsNotIgnored("txtTocRule", true)) {
             writeListToJson(appDb.txtTocRuleDao.all, "txtTocRule.json", backupPath)
         }
-if (BackupConfig.dbIsNotIgnored("httpTTS", true)) {
+        if (BackupConfig.dbIsNotIgnored("httpTTS", true)) {
             // Main 将 HTTP 语音视为独立的权威表：在一个事务中对两者进行快照。
-
             val snapshot = GlobalContext.get().get<HttpTtsRepository>().backupSnapshot()
-            val sanitized = snapshot.sources.map(::sanitizeHttpTts)
-            if (BackupConfig.sensitiveSelection.includes(BackupSensitiveCategory.TTS_API_KEYS)) {
-                GSON.toJson(sanitized).let { json ->
+            writeListToJson(snapshot.sources.map(::sanitizeHttpTtsBase), "httpTTS.json", backupPath)
+            val sensitivePayload = snapshot.sources.mapNotNull(::httpTtsSensitivePayload)
+            if (sensitivePayload.isNotEmpty()) {
+                GSON.toJson(sensitivePayload).let { json ->
                     runCatching { BackupSensitiveEnvelope.encrypt(aes, json) }
                         .onSuccess { encrypted ->
-                            FileUtils.createFileIfNotExist(backupPath + File.separator + "httpTTS.json")
+                            FileUtils.createFileIfNotExist(backupPath + File.separator + "httpTTSSensitive.json")
                                 .writeText(encrypted)
                         }
                         .onFailure {
                             sensitiveEncryptionFailures += BackupSensitiveCategory.TTS_API_KEYS
-                            sensitiveWarnings += "备份 HTTP TTS 配置加密失败，已跳过敏感数据"
-                            AppLog.put("备份 HTTP TTS 配置加密失败，已跳过敏感数据", it)
+                            sensitiveWarnings += "备份 HTTP TTS 敏感信息加密失败，已跳过敏感数据"
+                            AppLog.put("备份 HTTP TTS 敏感信息加密失败，已跳过敏感数据", it)
                         }
                 }
-            } else {
-                writeListToJson(sanitized, "httpTTS.json", backupPath)
             }
             // 一个明确的空数组可以区分新备份和从未存储语音的备份。
-            if (File(backupPath, "httpTTS.json").isFile) {
-                File(backupPath, "httpTtsVoices.json").writeText(GSON.toJson(snapshot.voices))
-            }
+            File(backupPath, "httpTtsVoices.json").writeText(GSON.toJson(snapshot.voices))
         }
         if (BackupConfig.dbIsNotIgnored("keyboardAssists", true)) {
             writeListToJson(appDb.keyboardAssistsDao.all, "keyboardAssists.json", backupPath)
@@ -392,21 +396,27 @@ if (BackupConfig.dbIsNotIgnored("httpTTS", true)) {
         if (BackupConfig.dbIsNotIgnored("tagGroupRule", true)) {
             writeListToJson(appDb.tagGroupRuleDao.getAll(), "tagGroupRule.json", backupPath)
         }
-        if (BackupConfig.dbIsNotIgnored("server", true) &&
-            BackupConfig.sensitiveSelection.includes(BackupSensitiveCategory.SERVER_CREDENTIALS)
-        ) {
-            GSON.toJson(appDb.serverDao.all).let { json ->
-                // 敏感数据加密失败时必须跳过，禁止回退写入明文。
-                runCatching { BackupSensitiveEnvelope.encrypt(aes, json) }
-                    .onSuccess { encrypted ->
-                        FileUtils.createFileIfNotExist(backupPath + File.separator + "servers.json")
-                            .writeText(encrypted)
+        if (BackupConfig.dbIsNotIgnored("server", true)) {
+            val servers = appDb.serverDao.all
+            writeListToJson(servers.map { it.copy(config = null) }, "servers.json", backupPath)
+            if (BackupConfig.sensitiveSelection.includes(BackupSensitiveCategory.SERVER_CREDENTIALS)) {
+                val sensitivePayload = servers.mapNotNull { server ->
+                    server.config?.takeIf { it.isNotBlank() }?.let { ServerSensitivePayload(server.id, it) }
+                }
+                if (sensitivePayload.isNotEmpty()) {
+                    GSON.toJson(sensitivePayload).let { json ->
+                        runCatching { BackupSensitiveEnvelope.encrypt(aes, json) }
+                            .onSuccess { encrypted ->
+                                FileUtils.createFileIfNotExist(backupPath + File.separator + "serversSensitive.json")
+                                    .writeText(encrypted)
+                            }
+                            .onFailure {
+                                sensitiveEncryptionFailures += BackupSensitiveCategory.SERVER_CREDENTIALS
+                                sensitiveWarnings += "备份服务器敏感信息加密失败，已跳过敏感数据"
+                                AppLog.put("备份服务器敏感信息加密失败，已跳过敏感数据", it)
+                            }
                     }
-                    .onFailure {
-                        sensitiveEncryptionFailures += BackupSensitiveCategory.SERVER_CREDENTIALS
-                        sensitiveWarnings += "备份服务器配置加密失败，已跳过敏感数据"
-                        AppLog.put("备份服务器配置加密失败，已跳过敏感数据", it)
-                    }
+                }
             }
         }
         currentCoroutineContext().ensureActive()
@@ -431,7 +441,7 @@ if (BackupConfig.dbIsNotIgnored("httpTTS", true)) {
                     .writeText(it)
             }
         }
-if (BackupConfig.sensitiveSelection.includes(BackupSensitiveCategory.DIRECT_LINK_CREDENTIALS)) {
+        if (BackupConfig.sensitiveSelection.includes(BackupSensitiveCategory.DIRECT_LINK_CREDENTIALS)) {
             DirectLinkUpload.getConfig()?.let {
                 GSON.toJson(it).let { json ->
                     runCatching { BackupSensitiveEnvelope.encrypt(aes, json) }
@@ -458,29 +468,86 @@ if (BackupConfig.sensitiveSelection.includes(BackupSensitiveCategory.DIRECT_LINK
         // 永久排除项必须在备份快照入口就移除，后续完整性、清单、统计和恢复定位
         // 都只能看到可备份配置；不能先进入 configMap 再依赖下游多次过滤。
         val excludedConfigKeys = alwaysIgnoredPreferenceKeys
-        val configMap = AppConfigStore.preferences.asMap()
+        val rawConfigMap = AppConfigStore.preferences.asMap()
             .mapKeys { it.key.name }
-            .filterKeys { it !in excludedConfigKeys }
+        val specializedConfigKeys = BackupConfig.specializedPreferenceKeys + setOf(
+            PreferKey.textSelectMenuConfig,
+            PreferKey.saveTabPosition,
+            PreferKey.bookshelfSelectedGroupId,
+            PreferKey.showBrightnessView,
+            PreferKey.brightnessVwPos,
+            // WebDAV 账号和密码属于同一组敏感凭据，不能把账号单独写入 config.xml。
+            PreferKey.webDavAccount,
+            PreferKey.webDavPassword,
+        )
+        val configMap = rawConfigMap
+            .filterKeys { it !in excludedConfigKeys && it !in specializedConfigKeys }
             .toMutableMap()
-        if (PreferKey.bookshelfSelectedGroupId !in configMap) {
-            (configMap[PreferKey.saveTabPosition] as? Long)?.let {
-                configMap[PreferKey.bookshelfSelectedGroupId] = it
+            .also { values ->
+                // 空 WebDAV 地址在运行时代表坚果云默认地址，不应作为空字符串写入并显示为“已写入/未设置”。
+                if (values[PreferKey.webDavUrl]?.toString().isNullOrBlank()) {
+                    values.remove(PreferKey.webDavUrl)
+                }
+            }
+        // 专项偏好使用独立载荷，避免再次混入普通 config.xml。
+        fun writePreferenceSubset(fileName: String, keys: Set<String>, enabled: Boolean = true) {
+            if (!enabled) return
+            val values = rawConfigMap.filterKeys { it in keys }
+            if (values.isNotEmpty()) {
+                FileUtils.createFileIfNotExist(backupPath + File.separator + fileName)
+                    .writeText(BackupConfigCodec.encode(values).xml)
             }
         }
-        if (PreferKey.readBrightnessMode !in configMap) {
-            when (val legacy = configMap[PreferKey.showBrightnessView]) {
-                is String -> configMap[PreferKey.readBrightnessMode] = legacy
-                is Boolean -> configMap[PreferKey.readBrightnessMode] = if (legacy) "1" else "0"
+        writePreferenceSubset(
+            "themePreferences.xml",
+            BackupConfig.themePreferenceKeys,
+            !BackupConfig.backupIgnoreThemeConfig,
+        )
+        if (!BackupConfig.backupIgnoreBookshelfLayout) {
+            GSON.toJson(GlobalContext.get().get<BookshelfSettingsGateway>().currentSettings).let { json ->
+                FileUtils.createFileIfNotExist(backupPath + File.separator + "bookshelfSettings.json")
+                    .writeText(json)
             }
         }
-        if (PreferKey.readBrightnessControlPosition !in configMap) {
-            when (val legacy = configMap[PreferKey.brightnessVwPos]) {
-                is String -> configMap[PreferKey.readBrightnessControlPosition] = legacy
-                is Boolean -> configMap[PreferKey.readBrightnessControlPosition] = if (legacy) "1" else "0"
+        if (!BackupConfig.backupIgnoreManga) {
+            GSON.toJson(GlobalContext.get().get<MangaSettingsGateway>().currentSettings).let { json ->
+                FileUtils.createFileIfNotExist(backupPath + File.separator + "mangaSettings.json")
+                    .writeText(json)
             }
         }
-        // 文本选择菜单顺序保存在 ReadSettings DataStore，不在 AppConfigStore 中。
-        configMap[PreferKey.textSelectMenuConfig] = GlobalContext.get().get<ReadSettingsGateway>().currentSettings.textSelectMenuConfig
+        writePreferenceSubset(
+            "coverPreferences.xml",
+            BackupConfig.coverPreferenceKeys,
+            !BackupConfig.backupIgnoreCoverConfig,
+        )
+        val sensitiveConfigToEncode = linkedMapOf<String, Any?>()
+        if (BackupConfig.sensitiveSelection.includes(BackupSensitiveCategory.WEBDAV_CREDENTIALS)) {
+            val webDavAccount = rawConfigMap[PreferKey.webDavAccount]
+                ?.toString()
+                ?.takeIf { it.isNotBlank() }
+            val webDavPassword = rawConfigMap[PreferKey.webDavPassword]
+                ?.toString()
+                ?.takeIf { it.isNotBlank() }
+            if (webDavAccount != null || webDavPassword != null) {
+                runCatching {
+                    webDavAccount?.let { account ->
+                        sensitiveConfigToEncode[PreferKey.webDavAccount] =
+                            BackupSensitiveEnvelope.encrypt(aes, account)
+                    }
+                    webDavPassword?.let { password ->
+                        sensitiveConfigToEncode[PreferKey.webDavPassword] =
+                            BackupSensitiveEnvelope.encrypt(aes, password)
+                    }
+                    FileUtils.createFileIfNotExist(backupPath + File.separator + "sensitiveConfig.xml")
+                        .writeText(BackupConfigCodec.encode(sensitiveConfigToEncode).xml)
+                }.onFailure {
+                    sensitiveEncryptionFailures += BackupSensitiveCategory.WEBDAV_CREDENTIALS
+                    sensitiveConfigToEncode.clear()
+                    sensitiveWarnings += "备份配置加密失败，已跳过 WebDAV 账号与密码"
+                    AppLog.put("备份配置加密失败，已跳过 WebDAV 账号与密码", it)
+                }
+            }
+        }
         val writtenConfigKeys = mutableSetOf<String>()
         val ignoredConfigKeys = mutableSetOf<String>()
         val unsupportedConfigKeys = mutableSetOf<String>()
@@ -492,22 +559,12 @@ if (BackupConfig.sensitiveSelection.includes(BackupSensitiveCategory.DIRECT_LINK
                 ignoredConfigKeys += key
                 return@forEach
             }
-            val shouldEncode = BackupConfig.keyIsNotIgnore(key, true) &&
-                (key != PreferKey.webDavPassword ||
-                    BackupConfig.sensitiveSelection.includes(BackupSensitiveCategory.WEBDAV_CREDENTIALS))
+            val shouldEncode = BackupConfig.keyIsNotIgnore(key, true)
             if (!shouldEncode) {
                 ignoredConfigKeys += key
                 return@forEach
             }
-            val finalValue = if (key == PreferKey.webDavPassword) {
-                runCatching { BackupSensitiveEnvelope.encrypt(aes, value.toString()) }.getOrElse {
-                    sensitiveEncryptionFailures += BackupSensitiveCategory.WEBDAV_CREDENTIALS
-                    sensitiveWarnings += "备份配置加密失败，已跳过敏感键：$key"
-                    AppLog.put("备份配置加密失败，已跳过敏感键：$key", it)
-                    return@forEach
-                }
-            } else value
-            configToEncode[key] = finalValue
+            configToEncode[key] = value
         }
         val configEncoding = BackupConfigCodec.encode(configToEncode)
         writtenConfigKeys += configEncoding.writtenKeys
@@ -555,9 +612,10 @@ if (BackupConfig.sensitiveSelection.includes(BackupSensitiveCategory.DIRECT_LINK
             "httpTTS" to "在线朗读引擎（HTTP TTS）", "keyboardAssists" to "键盘辅助按键", "dictRule" to "字典规则",
             "homepageModules" to "主页模块", "homepageCustomSets" to "主页自定义布局",
             "highlightRule" to "高亮规则", "highlightTagRule" to "高亮标签规则", "tagGroupRule" to "标签分组规则",
-            "settings" to "应用设置", "readConfig" to "阅读器内容与排版设置", "themeConfig" to "主题与外观设置",
-            "coverConfig" to "封面生成规则", "directLinkUploadRule" to "直链上传规则", "resources" to "背景图片与界面资源",
-            "readSettings" to "阅读界面与操作设置",
+            "settings" to "应用设置", "sensitiveConfig" to "敏感配置", "readConfig" to "阅读器内容、字体与排版", "themeConfig" to "主题与外观设置",
+            "coverConfig" to "封面生成与缓存规则", "bookshelfSettings" to "书架设置", "mangaSettings" to "漫画阅读设置",
+            "directLinkUploadRule" to "直链上传规则", "resources" to "背景图片与界面资源",
+            "readSettings" to "阅读界面、翻页与操作",
         )
         val categoryStatusDetails = categoryStatus.mapValues { (category, status) ->
             when (status) {
@@ -596,35 +654,35 @@ if (BackupConfig.sensitiveSelection.includes(BackupSensitiveCategory.DIRECT_LINK
         val sensitiveStatus = mapOf(
             "WEBDAV_CREDENTIALS" to sensitiveStatus(
                 BackupSensitiveCategory.WEBDAV_CREDENTIALS,
-                PreferKey.webDavPassword in writtenConfigKeys &&
-                    !configMap[PreferKey.webDavPassword]?.toString().isNullOrBlank(),
-                "config.xml",
+                sensitiveConfigToEncode.containsKey(PreferKey.webDavAccount) ||
+                    sensitiveConfigToEncode.containsKey(PreferKey.webDavPassword),
+                "sensitiveConfig.xml",
             ),
             "SERVER_CREDENTIALS" to sensitiveStatus(
                 BackupSensitiveCategory.SERVER_CREDENTIALS,
                 appDb.serverDao.all.isNotEmpty(),
-                "servers.json",
+                "serversSensitive.json",
             ),
             "BOOK_SOURCE_AUTH" to sensitiveStatus(
                 BackupSensitiveCategory.BOOK_SOURCE_AUTH,
                 bookSources.any { !it.loginUrl.isNullOrBlank() || !it.loginUi.isNullOrBlank() || !it.loginCheckJs.isNullOrBlank() },
-                "bookSource.json",
+                "bookSourceSensitive.json",
             ),
             "REQUEST_HEADERS" to sensitiveStatus(
                 BackupSensitiveCategory.REQUEST_HEADERS,
                 bookSources.any { !it.header.isNullOrBlank() } || rssSources.any { !it.header.isNullOrBlank() },
-                "bookSource.json", "rssSources.json",
+                "bookSourceSensitive.json", "rssSourcesSensitive.json",
             ),
             "RSS_AUTH" to sensitiveStatus(
                 BackupSensitiveCategory.RSS_AUTH,
                 rssSources.any { !it.loginUrl.isNullOrBlank() || !it.loginUi.isNullOrBlank() || !it.loginCheckJs.isNullOrBlank() },
-                "rssSources.json",
+                "rssSourcesSensitive.json",
             ),
             "TTS_API_KEYS" to sensitiveStatus(
                 BackupSensitiveCategory.TTS_API_KEYS,
                 httpTtsSources.any { !it.header.isNullOrBlank() || !it.loginUrl.isNullOrBlank() ||
                     !it.loginUi.isNullOrBlank() || !it.loginCheckJs.isNullOrBlank() },
-                "httpTTS.json",
+                "httpTTSSensitive.json",
             ),
             "DIRECT_LINK_CREDENTIALS" to sensitiveStatus(
                 BackupSensitiveCategory.DIRECT_LINK_CREDENTIALS,
@@ -638,8 +696,8 @@ if (BackupConfig.sensitiveSelection.includes(BackupSensitiveCategory.DIRECT_LINK
             written = writtenConfigKeys,
             ignored = ignoredConfigKeys,
             unsupported = unsupportedConfigKeys,
-            requiredKeys = requiredConfigKeys - excludedConfigKeys,
-            defaultKeys = defaultConfigKeys - excludedConfigKeys,
+            requiredKeys = requiredConfigKeys - excludedConfigKeys - specializedConfigKeys,
+            defaultKeys = defaultConfigKeys - excludedConfigKeys - specializedConfigKeys,
         )
         warningCount += configIntegrity.unsupported.size +
             configIntegrity.failed.size + manifestWarnings.size
@@ -649,7 +707,7 @@ if (BackupConfig.sensitiveSelection.includes(BackupSensitiveCategory.DIRECT_LINK
         // 再交给 UI 隐藏，否则会被统计、警告和恢复预览误认为备份项目。
         // 明确存在但内容为空的文件仍保留（状态为“无内容”），用户配置的忽略类别也保留。
         val manifestCategoryOrder = (
-            listOf("settings", "readSettings", "themeConfig", "readConfig", "coverConfig", "resources") +
+            listOf("settings", "sensitiveConfig", "readSettings", "themeConfig", "readConfig", "coverConfig", "bookshelfSettings", "mangaSettings", "resources") +
                 BackupRestoreCategoryCatalog.allCategories + manifestCategories
             ).distinct()
                 .filter { category -> categoryStatus[category] != "未备份" }
@@ -657,13 +715,15 @@ if (BackupConfig.sensitiveSelection.includes(BackupSensitiveCategory.DIRECT_LINK
             root = File(backupPath),
             files = filesForManifest,
             categories = manifestCategoryOrder.map { category ->
-                BackupManifestCategory(
+                BackupRecoveryCategory(
                     id = category,
                     name = categoryLabels[category] ?: appCtx.getString(R.string.restore_category_other),
                     status = categoryStatus[category] ?: "未备份",
                     detail = categoryStatusDetails[category].orEmpty(),
                     count = when (category) {
                         "settings" -> configIntegrity.written.size
+                        "sensitiveConfig" -> sensitiveConfigToEncode.size
+                        "bookshelfSettings", "mangaSettings" -> manifestCounts[category] ?: 0
                         "resources" -> resourceFiles.size
                         else -> manifestCounts[category] ?: 0
                     },
@@ -675,7 +735,7 @@ if (BackupConfig.sensitiveSelection.includes(BackupSensitiveCategory.DIRECT_LINK
                 )
             },
             sensitiveCategories = sensitiveStatus.map { (category, status) ->
-                BackupManifestSensitiveCategory(
+                BackupRecoverySensitiveCategory(
                     id = category,
                     name = appCtx.getString(
                         when (category) {
@@ -691,23 +751,35 @@ if (BackupConfig.sensitiveSelection.includes(BackupSensitiveCategory.DIRECT_LINK
                     status = status,
                 )
             },
-            ignoredCategories = BackupConfig.backupIgnoreConfig.filterValues { it }.keys,
+            ignoredCategories = buildSet {
+                addAll(BackupConfig.backupIgnoreConfig.filterValues { it }.keys)
+                if (BackupConfig.backupIgnoreBookshelfLayout) add("bookshelfSettings")
+                if (BackupConfig.backupIgnoreManga) add("mangaSettings")
+            },
             restoreIgnoredCategories = buildSet {
                 addAll(BackupConfig.dbIgnoreConfig.filterValues { it }.keys)
                 if (BackupConfig.ignoreReadConfig) add("readConfig")
                 if (BackupConfig.ignoreThemeConfig) add("themeConfig")
                 if (BackupConfig.ignoreCoverConfig) add("coverConfig")
+                if (BackupConfig.ignoreBookshelfLayout) add("bookshelfSettings")
+                if (BackupConfig.ignoreManga) add("mangaSettings")
             },
-            // configMap 在快照入口已经移除了永久排除项；这里只合并默认值/未设置键，
-            // 不再重复做第二套排除过滤。
+            // configMap 在快照入口已经移除了永久排除项；用户主动设置的忽略键仍保留在清单，
+            // 以便显示“已忽略”，只有永久排除项和专项配置不进入用户层清单。
             configItems = (configMap.keys + configIntegrity.defaulted + configIntegrity.notSet)
+                .distinct()
+                .filterNot { key ->
+                    key in alwaysIgnoredPreferenceKeys ||
+                        key in specializedConfigKeys
+                }
                 .map { key ->
-                BackupManifestConfigItem(
-                    key = key,
-                    name = configKeyLabel(key),
-                    status = configKeyStatusLabel(configIntegrity.status(key)),
-                )
-            },
+                    BackupConfigSnapshotItem(
+                        key = key,
+                        name = configKeyLabel(key),
+                        status = configKeyStatusLabel(configIntegrity.status(key)),
+                        detail = configKeyDetail(key),
+                    )
+                },
             appVersion = BuildConfig.VERSION_NAME,
             resources = resourceFiles,
             resourceAliases = resourceAliases,
@@ -757,68 +829,12 @@ sensitiveItems = buildSet {
             },
             weakProtection = BackupPasswordPolicyResolver.resolve(LocalConfig.password).weakProtection,
         )
-        val readableManifest = com.google.gson.JsonObject().apply {
-            add("备份信息", com.google.gson.JsonObject().apply {
-                addProperty("清单格式版本", manifest.formatVersion)
-                addProperty("生成应用版本", manifest.appVersion)
-                addProperty(
-                    "备份时间",
-                    SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date(manifest.createdAt)),
-                )
-            })
-            fun readableItem(name: String, status: String, detail: String?): com.google.gson.JsonObject =
-                com.google.gson.JsonObject().apply {
-                    addProperty("名称", name)
-                    addProperty("状态", status)
-                    detail?.takeIf { it.isNotBlank() }?.let {
-                        addProperty("原因", it)
-                    }
-                }
-            fun readableItems(source: Collection<BackupManifestSensitiveCategory>): com.google.gson.JsonArray =
-                com.google.gson.JsonArray().apply {
-                    source.forEach { add(readableItem(it.name, it.status, null)) }
-                }
-            fun readableConfigItems(source: Collection<BackupManifestConfigItem>): com.google.gson.JsonArray =
-                com.google.gson.JsonArray().apply {
-                    source.groupingBy { it.name to it.status }.eachCount()
-                        .entries.sortedWith(compareBy({ it.key.second }, { it.key.first }))
-                        .forEach { (key, count) ->
-                            val (name, status) = key
-                            add(readableItem(
-                                if (count > 1) "$name（${count}项）" else name,
-                                status,
-                                null,
-                            ))
-                        }
-                }
-            val backedCategories = com.google.gson.JsonArray()
-            val notBackedCategories = com.google.gson.JsonArray()
-            manifest.categories.forEach { category ->
-                val item = readableItem(category.name, category.status, category.detail)
-                item.addProperty("数量", category.count)
-                if (category.status == "已备份") {
-                    backedCategories.add(item)
-                } else {
-                    notBackedCategories.add(item)
-                }
-            }
-            val backedConfig = readableConfigItems(manifest.configItems.filter { it.status == "已写入" })
-            val notBackedConfig = readableConfigItems(manifest.configItems.filter { it.status != "已写入" })
-            add("备份内容", com.google.gson.JsonObject().apply {
-                add("类别", backedCategories)
-                add("配置项", backedConfig)
-            })
-            add("未备份内容", com.google.gson.JsonObject().apply {
-                add("类别", notBackedCategories)
-                add("配置项", notBackedConfig)
-            })
-            add("敏感信息", readableItems(manifest.sensitiveCategories))
-        }
+        val readableManifest = BackupManifestJsonWriter.toJson(manifest.document)
         val manifestFile = FileUtils.createFileIfNotExist(backupPath + File.separator + "manifest.json")
         manifestFile.writeText(GSON.toJson(readableManifest))
         val integrity = manifest.integrity.copy(
             manifestSha256 = manifestFile.sha256(),
-            recovery = manifest.technical,
+            recovery = manifest.recovery,
         )
         FileUtils.createFileIfNotExist(backupPath + File.separator + "integrity.json")
             .writeText(GSON.toJson(integrity))
@@ -897,19 +913,19 @@ BackupRestoreResultBus.emit(
                 unsupportedConfigKeyNames = configIntegrity.unsupported,
                 failedConfigKeyNames = configIntegrity.failed,
                 notSetConfigKeyNames = configIntegrity.notSet,
-                backupCategoryStatus = manifest.categories.associate { it.id to it.status },
-                backupCategoryLabels = manifest.categories.associate { it.id to it.name },
-                backupCategoryCounts = manifest.categories.associate { it.id to it.count },
-                backupCategoryStatusDetails = manifest.categories.associate { it.id to it.detail },
-                backupEmptyCategories = manifest.categories.filter { it.files.isNotEmpty() && it.count == 0 }
+                backupCategoryStatus = manifest.recoveryCategories.associate { it.id to it.status },
+                backupCategoryLabels = manifest.recoveryCategories.associate { it.id to it.name },
+                backupCategoryCounts = manifest.recoveryCategories.associate { it.id to it.count },
+                backupCategoryStatusDetails = manifest.recoveryCategories.associate { it.id to it.detail },
+                backupEmptyCategories = manifest.recoveryCategories.filter { it.files.isNotEmpty() && it.count == 0 }
                     .mapTo(linkedSetOf<String>()) { it.id },
-                backupSensitiveStatus = manifest.sensitiveCategories.associate { it.id to it.status },
-                backupConfigKeyStatus = manifest.technical.configItems
-                    .filter { !it.key.isNullOrBlank() }
-                    .associate { it.key!! to it.status },
-                backupConfigKeyLabels = manifest.technical.configItems
-                    .filter { !it.key.isNullOrBlank() }
-                    .associate { it.key!! to it.name },
+                backupSensitiveStatus = manifest.recoverySensitiveCategories.associate { it.id to it.status },
+                backupConfigKeyStatus = manifest.recoveryConfigItems
+                    .associate { item -> item.key to manifest.configItems[item.manifestIndex].status },
+                backupConfigKeyLabels = manifest.recoveryConfigItems
+                    .associate { item -> item.key to manifest.configItems[item.manifestIndex].name },
+                backupConfigKeyDetails = manifest.recoveryConfigItems
+                    .associate { item -> item.key to manifest.configItems[item.manifestIndex].detail },
                 backupFileNames = manifest.files.map { it.name } + manifest.resources.map { it.name },
 webDavUploadFailed = webDavUploadFailed,
 localBackupAttempted = localBackupAttempted,
@@ -927,23 +943,26 @@ webDavUploadAttempted = webDavUploadAttempted,
 
     private fun manifestCategory(fileName: String): String = when (fileName) {
         "config.xml" -> "settings"
+        "sensitiveConfig.xml" -> "sensitiveConfig"
         "readConfig.json", "shareReadConfig.json" -> "readConfig"
         "readSettings.json" -> "readSettings"
-        "themeConfig.json" -> "themeConfig"
-        "coverRule.json" -> "coverConfig"
+        "themeConfig.json", "themePreferences.xml" -> "themeConfig"
+        "coverRule.json", "coverPreferences.xml" -> "coverConfig"
+        "bookshelfSettings.json" -> "bookshelfSettings"
+        "mangaSettings.json" -> "mangaSettings"
         "directLinkUploadRule.json" -> "directLinkUploadRule"
         "bookshelf.json" -> "bookshelf"
         "bookmark.json", "bookMarking.json" -> "bookmark"
         "bookGroup.json" -> "bookGroup"
-        "bookSource.json" -> "bookSource"
-        "rssSources.json" -> "rssSource"
+        "bookSource.json", "bookSourceSensitive.json" -> "bookSource"
+        "rssSources.json", "rssSourcesSensitive.json" -> "rssSource"
         "rssStar.json" -> "rssStar"
         "replaceRule.json" -> "replaceRule"
         "readRecord.json", "readRecordDetail.json", "readRecordSession.json" -> "readRecord"
         "searchHistory.json" -> "searchHistory"
         "sourceSub.json" -> "sourceSub"
         "txtTocRule.json" -> "txtTocRule"
-        "httpTTS.json", "httpTtsVoices.json" -> "httpTTS"
+        "httpTTS.json", "httpTTSSensitive.json", "httpTtsVoices.json" -> "httpTTS"
         "keyboardAssists.json" -> "keyboardAssists"
         "dictRule.json" -> "dictRule"
         "homepageModules.json" -> "homepageModules"
@@ -951,11 +970,11 @@ webDavUploadAttempted = webDavUploadAttempted,
         "highlightRule.json" -> "highlightRule"
         "highlightTagRule.json" -> "highlightTagRule"
         "tagGroupRule.json" -> "tagGroupRule"
-        "servers.json" -> "server"
+        "servers.json", "serversSensitive.json" -> "server"
         else -> "other"
     }
 
-    /** 清单面向人工核对，状态使用中文；稳定配置键仅写入 technical 节点供恢复定位。 */
+    /** 清单面向人工核对，状态使用中文；稳定配置键仅写入恢复索引供恢复定位。 */
     private fun configKeyStatusLabel(status: BackupConfigKeyStatus): String = when (status) {
         BackupConfigKeyStatus.WRITTEN -> "已写入"
         BackupConfigKeyStatus.IGNORED -> "已忽略"
@@ -965,9 +984,12 @@ webDavUploadAttempted = webDavUploadAttempted,
         BackupConfigKeyStatus.NOT_SET -> "未设置"
     }
 
-    /** 用户层只写名称和状态；稳定内部键写入 technical.configItems 供恢复使用。 */
+    /** 用户层只写名称和状态；稳定内部键写入恢复索引供恢复使用。 */
     private fun configKeyLabel(key: String): String = when {
         key == PreferKey.webDavUrl -> "WebDAV 地址"
+        key == "enableCustomTagColors" -> "书架标签自定义颜色"
+        key == PreferKey.showBookIntro -> "书架显示简介"
+        key == "privacy_policy_ok" -> "隐私政策确认"
         key == PreferKey.webDavDir -> "WebDAV 目录"
         key == PreferKey.webDavAccount -> "WebDAV 账号"
         key == PreferKey.webDavPassword -> "WebDAV 密码"
@@ -1032,9 +1054,14 @@ webDavUploadAttempted = webDavUploadAttempted,
         key == PreferKey.defaultCoverDark -> "夜间默认封面"
         key == "cover_album_migrated" -> "封面相册迁移状态"
         key == "selected_cover_album_id" -> "当前封面相册"
-        key == "privacy_policy_ok" -> "隐私政策确认状态"
         key == "__local_ui_status_migrated_to_settings" -> "界面状态迁移标记"
-        else -> "其他配置项"
+        else -> "未映射配置"
+    }
+
+    private fun configKeyDetail(key: String): String = when {
+        key in alwaysIgnoredPreferenceKeys -> "按设计永久排除"
+        key in BackupConfig.specializedPreferenceKeys -> "由专项配置单独备份"
+        else -> "尚未建立该配置项的用户名称映射"
     }
 
     /** 记录类别中的数据项数量；加密文件无法解析时回退到当前数据库快照。 */
@@ -1047,7 +1074,11 @@ webDavUploadAttempted = webDavUploadAttempted,
                 categoryFiles
             }
             val parsed = countFiles.mapNotNull { file ->
-                GSON.fromJsonArray<Any>(file.readText()).getOrNull()?.size
+                if (file.extension.equals("xml", ignoreCase = true)) {
+                    BackupConfigCodec.decodeWithReport(file.readText()).values.size
+                } else {
+                    GSON.fromJsonArray<Any>(file.readText()).getOrNull()?.size
+                }
             }
             val count = if (parsed.size == countFiles.size) {
                 parsed.sum()
@@ -1090,50 +1121,73 @@ webDavUploadAttempted = webDavUploadAttempted,
         true
     }.getOrDefault(false)
 
-    private fun sanitizeBookSource(source: io.legado.app.data.entities.BookSource) = source.copy(
-        header = source.header.takeIf {
-            BackupConfig.sensitiveSelection.includes(BackupSensitiveCategory.REQUEST_HEADERS)
-        },
-        loginUrl = source.loginUrl.takeIf {
-            BackupConfig.sensitiveSelection.includes(BackupSensitiveCategory.BOOK_SOURCE_AUTH)
-        },
-        loginUi = source.loginUi.takeIf {
-            BackupConfig.sensitiveSelection.includes(BackupSensitiveCategory.BOOK_SOURCE_AUTH)
-        },
-        loginCheckJs = source.loginCheckJs.takeIf {
-            BackupConfig.sensitiveSelection.includes(BackupSensitiveCategory.BOOK_SOURCE_AUTH)
-        },
+    private fun sanitizeBookSourceBase(source: io.legado.app.data.entities.BookSource) = source.copy(
+        header = null,
+        loginUrl = null,
+        loginUi = null,
+        loginCheckJs = null,
     )
 
-    private fun sanitizeRssSource(source: io.legado.app.data.entities.RssSource) = source.copy(
-        header = source.header.takeIf {
-            BackupConfig.sensitiveSelection.includes(BackupSensitiveCategory.REQUEST_HEADERS)
-        },
-        loginUrl = source.loginUrl.takeIf {
-            BackupConfig.sensitiveSelection.includes(BackupSensitiveCategory.RSS_AUTH)
-        },
-        loginUi = source.loginUi.takeIf {
-            BackupConfig.sensitiveSelection.includes(BackupSensitiveCategory.RSS_AUTH)
-        },
-        loginCheckJs = source.loginCheckJs.takeIf {
-            BackupConfig.sensitiveSelection.includes(BackupSensitiveCategory.RSS_AUTH)
-        },
+    private fun bookSourceSensitivePayload(source: io.legado.app.data.entities.BookSource): BookSourceSensitivePayload? {
+        val includeAuth = BackupConfig.sensitiveSelection.includes(BackupSensitiveCategory.BOOK_SOURCE_AUTH)
+        val includeHeaders = BackupConfig.sensitiveSelection.includes(BackupSensitiveCategory.REQUEST_HEADERS)
+        val payload = BookSourceSensitivePayload(
+            bookSourceUrl = source.bookSourceUrl,
+            header = source.header.takeIf { includeHeaders && !it.isNullOrBlank() },
+            loginUrl = source.loginUrl.takeIf { includeAuth && !it.isNullOrBlank() },
+            loginUi = source.loginUi.takeIf { includeAuth && !it.isNullOrBlank() },
+            loginCheckJs = source.loginCheckJs.takeIf { includeAuth && !it.isNullOrBlank() },
+        )
+        return payload.takeIf {
+            !it.header.isNullOrBlank() || !it.loginUrl.isNullOrBlank() ||
+                !it.loginUi.isNullOrBlank() || !it.loginCheckJs.isNullOrBlank()
+        }
+    }
+
+    private fun sanitizeRssSourceBase(source: io.legado.app.data.entities.RssSource) = source.copy(
+        header = null,
+        loginUrl = null,
+        loginUi = null,
+        loginCheckJs = null,
     )
 
-    private fun sanitizeHttpTts(source: io.legado.app.data.entities.HttpTTS) = source.copy(
-        header = source.header.takeIf {
-            BackupConfig.sensitiveSelection.includes(BackupSensitiveCategory.TTS_API_KEYS)
-        },
-        loginUrl = source.loginUrl.takeIf {
-            BackupConfig.sensitiveSelection.includes(BackupSensitiveCategory.TTS_API_KEYS)
-        },
-        loginUi = source.loginUi.takeIf {
-            BackupConfig.sensitiveSelection.includes(BackupSensitiveCategory.TTS_API_KEYS)
-        },
-        loginCheckJs = source.loginCheckJs.takeIf {
-            BackupConfig.sensitiveSelection.includes(BackupSensitiveCategory.TTS_API_KEYS)
-        },
+    private fun rssSourceSensitivePayload(source: io.legado.app.data.entities.RssSource): RssSourceSensitivePayload? {
+        val includeAuth = BackupConfig.sensitiveSelection.includes(BackupSensitiveCategory.RSS_AUTH)
+        val includeHeaders = BackupConfig.sensitiveSelection.includes(BackupSensitiveCategory.REQUEST_HEADERS)
+        val payload = RssSourceSensitivePayload(
+            sourceUrl = source.sourceUrl,
+            header = source.header.takeIf { includeHeaders && !it.isNullOrBlank() },
+            loginUrl = source.loginUrl.takeIf { includeAuth && !it.isNullOrBlank() },
+            loginUi = source.loginUi.takeIf { includeAuth && !it.isNullOrBlank() },
+            loginCheckJs = source.loginCheckJs.takeIf { includeAuth && !it.isNullOrBlank() },
+        )
+        return payload.takeIf {
+            !it.header.isNullOrBlank() || !it.loginUrl.isNullOrBlank() ||
+                !it.loginUi.isNullOrBlank() || !it.loginCheckJs.isNullOrBlank()
+        }
+    }
+
+    private fun sanitizeHttpTtsBase(source: io.legado.app.data.entities.HttpTTS) = source.copy(
+        header = null,
+        loginUrl = null,
+        loginUi = null,
+        loginCheckJs = null,
     )
+
+    private fun httpTtsSensitivePayload(source: io.legado.app.data.entities.HttpTTS): HttpTtsSensitivePayload? {
+        if (!BackupConfig.sensitiveSelection.includes(BackupSensitiveCategory.TTS_API_KEYS)) return null
+        val payload = HttpTtsSensitivePayload(
+            id = source.id,
+            header = source.header?.takeIf { it.isNotBlank() },
+            loginUrl = source.loginUrl?.takeIf { it.isNotBlank() },
+            loginUi = source.loginUi?.takeIf { it.isNotBlank() },
+            loginCheckJs = source.loginCheckJs?.takeIf { it.isNotBlank() },
+        )
+        return payload.takeIf {
+            !it.header.isNullOrBlank() || !it.loginUrl.isNullOrBlank() ||
+                !it.loginUi.isNullOrBlank() || !it.loginCheckJs.isNullOrBlank()
+        }
+    }
 
 /** 将配置引用的背景图片复制进 ZIP，避免依赖设备绝对路径或独立 WebDAV 目录。 */
     private fun copyBackgroundResources(rootPath: String): Triple<List<File>, Map<String, String>, List<String>> {
@@ -1298,7 +1352,9 @@ webDavUploadAttempted = webDavUploadAttempted,
         if (references.isEmpty()) return
         val configFileNames = setOf(
             "config.xml", ReadBookConfig.configFileName, ReadBookConfig.shareConfigFileName,
-            ThemeConfigStore.configFileName, "readSettings.json", "highlightRule.json",
+            ThemeConfigStore.configFileName, "readSettings.json", "themePreferences.xml",
+            "bookshelfSettings.json", "mangaSettings.json", "coverPreferences.xml",
+            "highlightRule.json",
             "highlightTagRule.json", "tagGroupRule.json",
         )
         configFileNames.map { File(root, it) }.filter(File::isFile).forEach { file ->
@@ -1394,7 +1450,9 @@ internal fun redactResourceAliases(root: File, aliases: Map<String, String>): Ma
     val safeAliases = linkedMapOf<String, String>()
     val configFileNames = setOf(
         "config.xml", ReadBookConfig.configFileName, ReadBookConfig.shareConfigFileName,
-        ThemeConfigStore.configFileName, "readSettings.json", "highlightRule.json",
+        ThemeConfigStore.configFileName, "readSettings.json", "themePreferences.xml",
+            "bookshelfSettings.json", "mangaSettings.json", "coverPreferences.xml",
+            "highlightRule.json",
         "highlightTagRule.json", "tagGroupRule.json",
     )
     val configFiles = configFileNames.map { File(root, it) }.filter(File::isFile)

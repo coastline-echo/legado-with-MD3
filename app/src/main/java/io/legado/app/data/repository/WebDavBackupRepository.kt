@@ -21,7 +21,7 @@ class WebDavBackupRepository : WebDavBackupGateway {
         }
     }
 
-    override suspend fun test(): Boolean {
+    override suspend fun test(): Result<Unit> {
         return withContext(IO) {
             AppWebDav.testWebDav()
         }

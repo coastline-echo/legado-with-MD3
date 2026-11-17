@@ -183,6 +183,13 @@ internal fun RestorePreviewScreen(
                         backgroundColor = LegadoTheme.colorScheme.surface,
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                     )
+                    if (preview.localPassword.isBlank()) {
+                        Text(
+                            text = stringResource(R.string.restore_sensitive_password_warning),
+                            color = LegadoTheme.colorScheme.error,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                        )
+                    }
                 }
                 Text(
                     text = stringResource(R.string.restore_preview_contents_title),

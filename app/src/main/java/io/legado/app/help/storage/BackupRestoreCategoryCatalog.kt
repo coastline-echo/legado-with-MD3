@@ -26,7 +26,8 @@ object BackupRestoreCategoryCatalog {
     )
 
     val configurationCategories: Set<String> = setOf(
-        "settings", "readConfig", "themeConfig", "coverConfig",
+        "settings", "sensitiveConfig", "readConfig", "themeConfig", "coverConfig",
+        "bookshelfSettings", "mangaSettings",
         "directLinkUploadRule", "resources", "readSettings",
     )
 
