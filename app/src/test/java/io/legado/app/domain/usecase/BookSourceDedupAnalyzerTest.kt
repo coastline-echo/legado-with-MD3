@@ -1,0 +1,114 @@
+package io.legado.app.domain.usecase
+
+import io.legado.app.data.entities.BookSource
+import io.legado.app.data.entities.rule.BookInfoRule
+import io.legado.app.data.entities.rule.ContentRule
+import io.legado.app.data.entities.rule.SearchRule
+import io.legado.app.data.entities.rule.TocRule
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class BookSourceDedupAnalyzerTest {
+
+    private fun makeSource(
+        url: String,
+        name: String,
+        searchUrl: String? = "/search?q={{key}}",
+    ) = BookSource(
+        bookSourceUrl = url,
+        bookSourceName = name,
+        searchUrl = searchUrl,
+        ruleSearch = SearchRule(bookList = "//div[@class='item']"),
+        ruleBookInfo = BookInfoRule(name = "//h1"),
+        ruleToc = TocRule(chapterList = "//li"),
+        ruleContent = ContentRule(content = "//p"),
+    )
+
+    @Test
+    fun `acceptance 5 avoids transitive chain merging and keeps each source once with secondary evidence`() = runBlocking {
+        // A-B：规范化 URL 相同；B-C：同主机不同端点；C-D：同名不同 URL
+        val a = makeSource("https://api.example.com/books", "起点书站")
+        val b = makeSource("https://api.example.com/books/", "起点小说")
+        val c = makeSource("http://api.example.com/other", "全网小说库")
+        val d = makeSource("https://another-domain.example.org/lib", "全网小说库")
+
+        val groups = BookSourceDedupAnalyzer.analyze(
+            inputs = listOf(
+                BookSourceDedupSourceInput(a),
+                BookSourceDedupSourceInput(b),
+                BookSourceDedupSourceInput(c),
+                BookSourceDedupSourceInput(d),
+            )
+        )
+
+        // 不会合并成 4 个源的错误大组；每个书源最多出现一次
+        val allGroupedUrls = groups.flatMap { group -> group.sources.map { it.source.bookSourceUrl } }
+        assertEquals(allGroupedUrls.size, allGroupedUrls.distinct().size)
+        assertTrue(groups.none { it.sources.size >= 3 })
+
+        val abGroup = groups.first { group ->
+            group.sources.any { it.source.bookSourceUrl == a.bookSourceUrl }
+        }
+        assertEquals(BookSourceMatchType.SameBaseAddress, abGroup.matchType)
+        assertEquals(BookSourceMatchLevel.HighlySuspected, abGroup.level)
+        assertEquals(setOf(a.bookSourceUrl, b.bookSourceUrl), abGroup.sources.map { it.source.bookSourceUrl }.toSet())
+
+        // B 归属 A-B，但仍保留同主机附加证据
+        val bProfile = abGroup.sources.first { it.source.bookSourceUrl == b.bookSourceUrl }
+        assertTrue(BookSourceMatchType.SameHostDifferentEndpoint in bProfile.evidenceTypes)
+
+        // C 与 D 仅同名不同 URL，绝不能标为确定重复，只能是 WeakHint
+        val cdGroup = groups.firstOrNull { group ->
+            group.sources.any { it.source.bookSourceUrl == d.bookSourceUrl }
+        }
+        assertNotEquals(null, cdGroup)
+        assertEquals(BookSourceMatchType.SimilarName, cdGroup?.matchType)
+        assertEquals(BookSourceMatchLevel.WeakHint, cdGroup?.level)
+        assertNotEquals(BookSourceMatchLevel.Determined, cdGroup?.level)
+    }
+
+    @Test
+    fun `acceptance 4 expired check results do not contribute to recommendation score`() = runBlocking {
+        val freshSource = makeSource("https://site.example.com", "已验证有效")
+        val staleSource = makeSource("https://site.example.com/", "已过期")
+        val validSnapshot = BookSourceCheckSnapshot(
+            status = BookSourceCheckEffectiveStatus.Succeeded,
+            stageStatuses = mapOf(
+                BookSourceCheckStage.Search to BookSourceCheckEffectiveStatus.Succeeded,
+                BookSourceCheckStage.Content to BookSourceCheckEffectiveStatus.Succeeded,
+            ),
+            sourceFingerprint = freshSource.behaviorFingerprint(),
+        )
+        val staleSnapshot = BookSourceCheckSnapshot(
+            status = BookSourceCheckEffectiveStatus.Succeeded,
+            stageStatuses = mapOf(
+                BookSourceCheckStage.Search to BookSourceCheckEffectiveStatus.Succeeded,
+                BookSourceCheckStage.Content to BookSourceCheckEffectiveStatus.Succeeded,
+            ),
+            sourceFingerprint = "outdated-fingerprint",
+        )
+
+        val groups = BookSourceDedupAnalyzer.analyze(
+            inputs = listOf(
+                BookSourceDedupSourceInput(freshSource, checkSnapshot = validSnapshot),
+                BookSourceDedupSourceInput(staleSource, checkSnapshot = staleSnapshot),
+            )
+        )
+
+        val group = groups.single()
+        val freshProfile = group.sources.first { it.source.bookSourceUrl == freshSource.bookSourceUrl }
+        val staleProfile = group.sources.first { it.source.bookSourceUrl == staleSource.bookSourceUrl }
+
+        assertEquals(BookSourceCheckEffectiveStatus.Succeeded, freshProfile.checkStatus)
+        assertEquals(BookSourceCheckEffectiveStatus.Expired, staleProfile.checkStatus)
+        assertTrue(freshProfile.availabilityCapabilities.isNotEmpty())
+        assertTrue(staleProfile.availabilityCapabilities.isEmpty())
+        assertTrue(freshProfile.score > staleProfile.score)
+        assertEquals(freshSource.bookSourceUrl, group.recommendation.sourceUrl)
+        assertFalse(BookSourceRecommendationReason.SearchValidated in staleProfile.reasons)
+    }
+}

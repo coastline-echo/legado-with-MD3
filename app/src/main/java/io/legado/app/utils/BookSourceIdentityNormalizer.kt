@@ -1,0 +1,179 @@
+package io.legado.app.utils
+
+import java.net.IDN
+import java.net.URI
+import java.util.Locale
+
+/**
+ * 书源地址规范化后的分层身份：
+ * - [canonicalUrl] 用于精确去重与规范化冲突判定（保留协议、有效端口、路径、查询参数及普通 fragment）；
+ * - [accessSite] 用于同协议+主机+有效端口的弱关联提示；
+ * - [host] 用于同主机名不同端点的弱关联提示。
+ *
+ * 所有返回值仅用于比较与分组，绝不写回或覆盖 [io.legado.app.data.entities.BookSource.bookSourceUrl]。
+ */
+data class BookSourceUrlIdentity(
+    val canonicalUrl: String,
+    val accessSite: String,
+    val host: String,
+)
+
+enum class BookSourceUrlConflict {
+    None,
+    Exact,
+    Normalized,
+    SameHost,
+    Invalid,
+}
+
+private val EXPLICIT_SCHEME_REGEX = Regex("^[A-Za-z][A-Za-z0-9+.-]*://")
+private val INVALID_PATTERN_REGEX = Regex("^https\\?://", RegexOption.IGNORE_CASE)
+private val REQUEST_WITHOUT_UA_REGEX = Regex("#requestWithoutUA$", RegexOption.IGNORE_CASE)
+private val STATUS_SUFFIX_REGEX = Regex("(?:已校验|已验证|已整理)$")
+
+/** 识别不能作为书源地址保存的正则式地址写法。 */
+fun isInvalidBookSourceImportPattern(value: String): Boolean =
+    INVALID_PATTERN_REGEX.containsMatchIn(value) ||
+        value.contains("(?!") ||
+        value.contains(".*")
+
+/** 普通自定义书源主键，不参与 URL 规范化但可作为稳定存储键。 */
+fun isCustomBookSourceKey(value: String): Boolean {
+    val key = value.trim()
+    if (key.isEmpty() || isInvalidBookSourceImportPattern(key)) return false
+    if (key.any { it.isWhitespace() || it.isISOControl() }) return false
+    if (EXPLICIT_SCHEME_REGEX.containsMatchIn(key)) return false
+    // 历史书源允许使用任意无空白自定义主键（含中文、点号、下划线及 # 后缀如 DQuestQBall#001），
+    // 仅排除明显带有路径或查询参数的 URL 写法。
+    return !key.contains('/') && !key.contains('?')
+}
+
+/**
+ * 统一构造书源 URL 的比较身份（导入冲突与本地去重共用）。
+ *
+ * - 仅剥离明确书源标注（`##...`、全角 `＃...`、`#requestWithoutUA`、无 fragment 时的状态后缀）；
+ * - 保留协议（区分 http/https）、非默认端口、路径（仅去末尾斜杠）、查询参数及普通 URL fragment；
+ * - 保持完整主机名，不将 `www.example.com` 与 `api.example.com` 合并；
+ * - 非网络地址的自定义主键返回 `null`，避免被猜测成网络域名。
+ */
+fun normalizeBookSourceIdentity(value: String): BookSourceUrlIdentity? {
+    val cleaned = stripBookSourceAnnotations(value) ?: return null
+    if (isInvalidBookSourceImportPattern(cleaned)) return null
+
+    val hasExplicitScheme = EXPLICIT_SCHEME_REGEX.containsMatchIn(cleaned)
+    val withoutScheme = cleaned.substringAfter("://", cleaned)
+    val authorityCandidate = withoutScheme.substringBefore('/').substringBefore('?').substringBefore('#')
+    val looksLikeHost = authorityCandidate.startsWith("[") || authorityCandidate.contains('.')
+    if (!hasExplicitScheme && !looksLikeHost) return null
+
+    val parseValue = if (hasExplicitScheme) cleaned else "https://$cleaned"
+    val uri = runCatching { URI(parseValue) }.getOrNull() ?: return null
+    val scheme = uri.scheme?.lowercase(Locale.ROOT)?.takeIf(String::isNotEmpty) ?: return null
+    val host = normalizeUriHost(uri) ?: return null
+    val defaultPort = defaultPortForScheme(scheme)
+    val rawPort = uri.port
+    if (rawPort > 65535) return null
+    val effectivePort = rawPort.takeIf { it in 1..65535 } ?: defaultPort
+
+    val authorityHost = if (host.contains(':')) "[$host]" else host
+    val accessSite = buildString {
+        append(scheme).append("://").append(authorityHost)
+        if (effectivePort != null && effectivePort != defaultPort) {
+            append(':').append(effectivePort)
+        }
+    }
+
+    val normalizedPath = uri.rawPath.orEmpty().trimEnd('/')
+    val rawQuery = uri.rawQuery?.takeIf(String::isNotEmpty)
+    val rawFragment = uri.rawFragment?.takeIf(String::isNotEmpty)
+
+    val canonicalUrl = buildString {
+        append(accessSite)
+        append(normalizedPath)
+        if (rawQuery != null) append('?').append(rawQuery)
+        if (rawFragment != null) append('#').append(rawFragment)
+    }
+
+    return BookSourceUrlIdentity(
+        canonicalUrl = canonicalUrl,
+        accessSite = accessSite,
+        host = host,
+    )
+}
+
+/**
+ * 返回导入文件内部判重使用的键。
+ * URL 型标识按规范化地址比较；自定义主键按去除首尾空白后的原始值比较。
+ */
+fun bookSourceImportDuplicateKey(value: String): String =
+    normalizeBookSourceIdentity(value)?.canonicalUrl ?: value.trim()
+
+/** 分类导入书源与本地已有书源地址列表之间的冲突级别。 */
+fun classifyBookSourceUrlConflict(
+    incoming: String,
+    existingUrls: Collection<String>,
+): BookSourceUrlConflict {
+    if (existingUrls.any { it == incoming }) return BookSourceUrlConflict.Exact
+    val incomingIdentity = normalizeBookSourceIdentity(incoming)
+        ?: return if (isCustomBookSourceKey(incoming)) {
+            BookSourceUrlConflict.None
+        } else {
+            BookSourceUrlConflict.Invalid
+        }
+    val existingIdentities = existingUrls.mapNotNull(::normalizeBookSourceIdentity)
+    if (existingIdentities.any { it.canonicalUrl == incomingIdentity.canonicalUrl }) {
+        return BookSourceUrlConflict.Normalized
+    }
+    if (existingIdentities.any { it.host == incomingIdentity.host }) {
+        return BookSourceUrlConflict.SameHost
+    }
+    return BookSourceUrlConflict.None
+}
+
+private fun stripBookSourceAnnotations(value: String): String? {
+    val compact = value
+        .filterNot { it.isWhitespace() || it.isISOControl() || Character.getType(it) == Character.FORMAT.toInt() }
+        .replace("\\://", "://")
+    if (compact.isEmpty()) return null
+
+    val withoutDoubleMarker = compact.substringBefore("##")
+    val withoutFullWidthMarker = withoutDoubleMarker.substringBefore('＃')
+    val withoutUaTag = withoutFullWidthMarker.replace(REQUEST_WITHOUT_UA_REGEX, "")
+    val hasFragment = withoutUaTag.contains('#')
+    val withoutStatusSuffix = if (hasFragment) {
+        withoutUaTag
+    } else {
+        withoutUaTag.replace(STATUS_SUFFIX_REGEX, "")
+    }
+    val trimmed = withoutStatusSuffix.trimEnd('#')
+    return trimmed.takeIf(String::isNotEmpty)
+}
+
+private fun normalizeUriHost(uri: URI): String? {
+    val rawAuthorityHost = uri.host ?: uri.rawAuthority
+        ?.substringAfterLast('@')
+        ?.let { authority ->
+            if (authority.startsWith('[')) {
+                val endBracket = authority.indexOf(']')
+                if (endBracket > 0) authority.substring(1, endBracket) else authority.trimStart('[')
+            } else {
+                authority.substringBeforeLast(':').takeIf { authority.count { c -> c == ':' } == 1 }
+                    ?: authority
+            }
+        }
+        ?: return null
+    val hostWithoutZone = rawAuthorityHost.substringBefore('%').trim()
+    val cleanedHost = hostWithoutZone.trimStart('[').trimEnd(']').lowercase(Locale.ROOT)
+    if (cleanedHost.isEmpty()) return null
+    return if (cleanedHost.contains(':')) {
+        cleanedHost
+    } else {
+        runCatching { IDN.toASCII(cleanedHost).lowercase(Locale.ROOT) }.getOrDefault(cleanedHost)
+    }
+}
+
+private fun defaultPortForScheme(scheme: String): Int? = when (scheme) {
+    "http" -> 80
+    "https" -> 443
+    else -> null
+}
