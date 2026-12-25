@@ -4110,4 +4110,8 @@
     <string name="dimensional_bookshelf_counter" translatable="false">%1$02d / %2$02d</string>
     <string name="dimensional_bookshelf_previous_book">Previous book</string>
     <string name="dimensional_bookshelf_next_book">Next book</string>
+
+    <!-- 书源治理 -->
+    <string name="book_source_check_results_expired">Source changed; check results have expired</string>
+    <string name="book_source_check_cancel_all">Cancel all checks</string>
 </resources>

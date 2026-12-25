@@ -22,6 +22,7 @@ object DatabaseMigrations {
             migration_39_40, migration_40_41, migration_41_42, migration_42_43,
             migration_82_83, migration_98_99, migration_99_100,
             migration_102_103, migration_123_124, migration_124_125, migration_127_128,
+            migration_137_138,
         )
     }
 
@@ -896,6 +897,53 @@ object DatabaseMigrations {
             )
             db.execSQL("DROP TABLE highlightRules")
             db.execSQL("ALTER TABLE highlightRules_r56 RENAME TO highlightRules")
+        }
+    }
+
+    /** 137 → 138：新增书源检测结果缓存表与去重扫描快照表。 */
+    private val migration_137_138 = object : Migration(137, 138) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            db.execSQL(
+                """CREATE TABLE IF NOT EXISTS `book_source_check_records` (
+                    `sourceUrl` TEXT NOT NULL,
+                    `checkedAt` INTEGER NOT NULL,
+                    `sourceFingerprint` TEXT NOT NULL,
+                    `overallStatus` TEXT NOT NULL,
+                    `searchStatus` TEXT,
+                    `exploreStatus` TEXT,
+                    `infoStatus` TEXT,
+                    `tocStatus` TEXT,
+                    `contentStatus` TEXT,
+                    `searchInfoStatus` TEXT,
+                    `exploreInfoStatus` TEXT,
+                    `searchTocStatus` TEXT,
+                    `exploreTocStatus` TEXT,
+                    `searchContentStatus` TEXT,
+                    `exploreContentStatus` TEXT,
+                    `loginStatus` TEXT,
+                    `responseTime` INTEGER NOT NULL,
+                    `errorMessage` TEXT,
+                    `keyword` TEXT NOT NULL,
+                    `settingsJson` TEXT NOT NULL,
+                    `resolvedUrl` TEXT,
+                    PRIMARY KEY(`sourceUrl`)
+                )""".trimIndent()
+            )
+            db.execSQL(
+                """CREATE TABLE IF NOT EXISTS `book_source_dedup_scan_records` (
+                    `id` INTEGER NOT NULL,
+                    `status` TEXT NOT NULL,
+                    `phase` TEXT,
+                    `completed` INTEGER NOT NULL,
+                    `total` INTEGER NOT NULL,
+                    `sourceSignature` TEXT NOT NULL,
+                    `algorithmVersion` INTEGER NOT NULL,
+                    `resultJson` TEXT,
+                    `checkpointJson` TEXT,
+                    `updatedAt` INTEGER NOT NULL,
+                    PRIMARY KEY(`id`)
+                )""".trimIndent()
+            )
         }
     }
 }

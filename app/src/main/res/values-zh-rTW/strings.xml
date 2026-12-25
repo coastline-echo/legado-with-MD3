@@ -3202,4 +3202,8 @@
     <string name="dimensional_bookshelf_book_position">第 %1$d 本，共 %2$d 本</string>
     <string name="dimensional_bookshelf_previous_book">上一本</string>
     <string name="dimensional_bookshelf_next_book">下一本</string>
+
+    <!-- 书源治理 -->
+    <string name="book_source_check_results_expired">書源已修改，檢測結果已過期</string>
+    <string name="book_source_check_cancel_all">取消全部檢測</string>
 </resources>

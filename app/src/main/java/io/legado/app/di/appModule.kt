@@ -43,7 +43,11 @@ import io.legado.app.data.repository.BookMarkingRepository
 import io.legado.app.data.repository.BookRepository
 import io.legado.app.data.repository.BookSourceCallbackRepository
 import io.legado.app.data.repository.BookSourceCheckRepository
+import io.legado.app.data.repository.BookSourceDedupScanRepository
+import io.legado.app.data.repository.BookSourceGovernancePreferencesRepository
 import io.legado.app.data.repository.BookSourceRepository
+import io.legado.app.data.repository.DefaultBookSourceDedupScanRepository
+import io.legado.app.data.repository.DefaultBookSourceGovernancePreferencesRepository
 import io.legado.app.data.repository.VideoContentRepository
 import io.legado.app.data.repository.BookmarkRepository
 import io.legado.app.data.repository.BookshelfAutoGroupPromptRepository
@@ -389,6 +393,8 @@ val appModule = module {
     single<BookshelfAutoGroupGateway> { BookshelfAutoGroupRepository(get()) }
     single<BookshelfAutoGroupPromptGateway> { BookshelfAutoGroupPromptRepository(get()) }
     singleOf(::BookSourceRepository)
+    single<BookSourceDedupScanRepository> { DefaultBookSourceDedupScanRepository(get()) }
+    single<BookSourceGovernancePreferencesRepository> { DefaultBookSourceGovernancePreferencesRepository(get()) }
     single { BookshelfRepository(get(), get()) }
     singleOf(::DictRuleRepository)
     singleOf(::TxtTocRuleRepository)
@@ -415,7 +421,7 @@ val appModule = module {
     }
     single<OtherSettingsGateway> { OtherSettingsRepository() }
     single<CheckSourceSettingsGateway> { CheckSourceSettingsRepository() }
-    single { BookSourceCheckRepository(get(), get()) }
+    single { BookSourceCheckRepository(get(), get(), get()) }
     single<BookSourceCheckGateway> { get<BookSourceCheckRepository>() }
     singleOf(::StartBookSourceCheckUseCase)
     single<DirectLinkSettingsGateway> { DirectLinkSettingsRepository() }

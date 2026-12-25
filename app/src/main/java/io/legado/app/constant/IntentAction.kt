@@ -6,6 +6,7 @@ object IntentAction {
     const val play = "play"
     const val playNew = "playNew"
     const val stop = "stop"
+    const val stopAll = "stopAll"
     const val resume = "resume"
     /** 仅清除全局暂停并继续调度，不解冻各书已单章暂停的章节 */
     const val continueDownload = "continueDownload"

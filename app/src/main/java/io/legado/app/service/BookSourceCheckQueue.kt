@@ -1,0 +1,135 @@
+package io.legado.app.service
+
+import io.legado.app.domain.usecase.deduplicateBookSourceCheckIds
+import io.legado.app.utils.GSON
+import java.util.UUID
+
+const val BOOK_SOURCE_CHECK_QUEUE_VERSION = 1
+const val MAX_BOOK_SOURCE_CHECK_HISTORY = 32
+
+enum class BookSourceCheckTaskStatus {
+    Queued,
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+data class BookSourceCheckQueueEntry(
+    val ids: Set<String> = emptySet(),
+    val keyword: String = "",
+    val settingsJson: String? = null,
+    val taskId: String = UUID.randomUUID().toString(),
+    val status: BookSourceCheckTaskStatus = BookSourceCheckTaskStatus.Queued,
+    val createdAt: Long = System.currentTimeMillis(),
+    val startedAt: Long? = null,
+    val finishedAt: Long? = null,
+)
+
+data class BookSourceCheckQueueSnapshot(
+    val version: Int = BOOK_SOURCE_CHECK_QUEUE_VERSION,
+    val active: BookSourceCheckQueueEntry? = null,
+    val queued: List<BookSourceCheckQueueEntry> = emptyList(),
+    val history: List<BookSourceCheckQueueEntry> = emptyList(),
+)
+
+/** 将书源校验队列快照编码为 JSON；全部为空时返回 null 以便清理存储键。 */
+fun encodeBookSourceCheckQueue(snapshot: BookSourceCheckQueueSnapshot): String? {
+    val trimmedHistory = snapshot.history.takeLast(MAX_BOOK_SOURCE_CHECK_HISTORY)
+    if (snapshot.active == null && snapshot.queued.isEmpty() && trimmedHistory.isEmpty()) {
+        return null
+    }
+    return GSON.toJson(
+        snapshot.copy(
+            version = BOOK_SOURCE_CHECK_QUEUE_VERSION,
+            history = trimmedHistory,
+        )
+    )
+}
+
+/** 从 JSON 解码校验队列快照；损坏或版本不匹配的旧数据安全回退为空快照。 */
+fun decodeBookSourceCheckQueue(raw: String?): BookSourceCheckQueueSnapshot {
+    if (raw.isNullOrBlank()) return BookSourceCheckQueueSnapshot()
+    val decoded = runCatching {
+        GSON.fromJson(raw, BookSourceCheckQueueSnapshot::class.java)
+    }.getOrNull() ?: return BookSourceCheckQueueSnapshot()
+    if (decoded.version != BOOK_SOURCE_CHECK_QUEUE_VERSION) {
+        return BookSourceCheckQueueSnapshot()
+    }
+    @Suppress("USELESS_ELVIS")
+    val safeQueued = (decoded.queued ?: emptyList()).filter { it.ids.isNotEmpty() }
+    @Suppress("USELESS_ELVIS")
+    val safeHistory = (decoded.history ?: emptyList()).takeLast(MAX_BOOK_SOURCE_CHECK_HISTORY)
+    val safeActive = decoded.active?.takeIf { it.ids.isNotEmpty() }
+    return BookSourceCheckQueueSnapshot(
+        version = BOOK_SOURCE_CHECK_QUEUE_VERSION,
+        active = safeActive,
+        queued = safeQueued,
+        history = safeHistory,
+    )
+}
+
+/** 判断持久化队列中是否仍有待用户确认恢复的未完成任务。 */
+fun hasPendingBookSourceCheckQueue(raw: String?): Boolean {
+    val snapshot = decodeBookSourceCheckQueue(raw)
+    return snapshot.active != null || snapshot.queued.isNotEmpty()
+}
+
+/** 进程重启后恢复队列：把中断前的活动任务移回等待队首，不自动触发联网。 */
+fun restorePendingBookSourceCheckQueue(
+    snapshot: BookSourceCheckQueueSnapshot,
+): BookSourceCheckQueueSnapshot {
+    val restoredQueued = buildList {
+        snapshot.active?.let {
+            add(
+                it.copy(
+                    status = BookSourceCheckTaskStatus.Queued,
+                    startedAt = null,
+                    finishedAt = null,
+                )
+            )
+        }
+        addAll(snapshot.queued)
+    }
+    return snapshot.copy(
+        version = BOOK_SOURCE_CHECK_QUEUE_VERSION,
+        active = null,
+        queued = restoredQueued,
+        history = snapshot.history.takeLast(MAX_BOOK_SOURCE_CHECK_HISTORY),
+    )
+}
+
+/**
+ * 将新请求加入校验队列：
+ * 仅移除与当前活动/排队任务中「关键词且设置完全一致」的重复书源 ID；
+ * 不同关键词或不同设置的请求必须完整保留。
+ */
+fun enqueueBookSourceCheckEntry(
+    snapshot: BookSourceCheckQueueSnapshot,
+    incoming: BookSourceCheckQueueEntry,
+    isGatewayRunning: Boolean,
+    activeGatewayIds: Set<String>,
+): BookSourceCheckQueueSnapshot {
+    if (incoming.ids.isEmpty()) return snapshot
+    val active = snapshot.active
+    val activeIds = if (
+        isGatewayRunning &&
+        (active == null || (active.keyword == incoming.keyword && active.settingsJson == incoming.settingsJson))
+    ) {
+        activeGatewayIds
+    } else {
+        emptySet()
+    }
+    val queuedIds = snapshot.queued.asSequence()
+        .filter { it.keyword == incoming.keyword && it.settingsJson == incoming.settingsJson }
+        .flatMap { it.ids.asSequence() }
+        .toSet()
+    val newIds = deduplicateBookSourceCheckIds(incoming.ids, activeIds, queuedIds)
+    if (newIds.isEmpty()) return snapshot
+    return snapshot.copy(
+        queued = snapshot.queued + incoming.copy(
+            ids = newIds,
+            status = BookSourceCheckTaskStatus.Queued,
+        )
+    )
+}

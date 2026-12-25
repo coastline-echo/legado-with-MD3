@@ -285,7 +285,11 @@ class BookSourceViewModel(
             }
 
             is BookSourceIntent.SetExploreEnabled -> updateExplore(intent.ids, intent.enabled)
-            is BookSourceIntent.Delete -> launch { repository.deleteSourceParts(parts(intent.ids)); selectedIds.update { it - intent.ids } }
+            is BookSourceIntent.Delete -> launch {
+                repository.deleteSourceParts(parts(intent.ids))
+                checkGateway.clearResults(intent.ids)
+                selectedIds.update { it - intent.ids }
+            }
             is BookSourceIntent.MoveToEdge -> moveToEdge(intent.ids, intent.toTop)
             is BookSourceIntent.MoveItem -> moveItem(intent.from, intent.to)
             BookSourceIntent.SaveSortOrder -> saveSortOrder()
@@ -806,6 +810,10 @@ private fun BookSourceCheckResult.displayMessage(application: Application): Stri
 
         BookSourceCheckStatus.Cancelled -> application.getString(
             io.legado.app.R.string.book_source_check_item_cancelled
+        )
+
+        BookSourceCheckStatus.Expired -> application.getString(
+            io.legado.app.R.string.book_source_check_results_expired
         )
 
         BookSourceCheckStatus.Failed -> when (failure) {

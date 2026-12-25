@@ -23,7 +23,9 @@ import io.legado.app.data.dao.BookGroupDao
 import io.legado.app.data.dao.BookKnowledgeDao
 import io.legado.app.data.dao.BookMarkingDao
 import io.legado.app.data.dao.BookSeriesDao
+import io.legado.app.data.dao.BookSourceCheckRecordDao
 import io.legado.app.data.dao.BookSourceDao
+import io.legado.app.data.dao.BookSourceDedupScanRecordDao
 import io.legado.app.data.dao.BookmarkDao
 import io.legado.app.data.dao.CacheDao
 import io.legado.app.data.dao.BookCastMemoryDao
@@ -85,6 +87,8 @@ import io.legado.app.data.entities.ReadAloudAudioDownload
 import io.legado.app.data.entities.BookOutlineNode
 import io.legado.app.data.entities.BookSeries
 import io.legado.app.data.entities.BookSource
+import io.legado.app.data.entities.BookSourceCheckRecord
+import io.legado.app.data.entities.BookSourceDedupScanRecord
 import io.legado.app.data.entities.BookSourcePart
 import io.legado.app.data.entities.BookVoiceBindingEntity
 import io.legado.app.data.entities.Bookmark
@@ -138,9 +142,10 @@ val appDb by lazy {
 }
 
 @Database(
-    version = 137,
+    version = 138,
     exportSchema = true,
     entities = [Book::class, BookSeries::class, BookGroup::class, BookSource::class, BookChapter::class,
+        BookSourceCheckRecord::class, BookSourceDedupScanRecord::class,
         ReplaceRule::class, SearchBook::class, SearchKeyword::class, Cookie::class,
         RssSource::class, Bookmark::class, RssArticle::class,
         RssReadRecord::class, ReadRecordDetail::class, ReadRecordSession::class,
@@ -347,6 +352,8 @@ abstract class AppDatabase : RoomDatabase() {
     abstract val aiChatDao: AiChatDao
     abstract val aiMemoryDao: AiMemoryDao
     abstract val aiPromptPresetDao: AiPromptPresetDao
+    abstract val bookSourceCheckRecordDao: BookSourceCheckRecordDao
+    abstract val bookSourceDedupScanRecordDao: BookSourceDedupScanRecordDao
 
     companion object {
 

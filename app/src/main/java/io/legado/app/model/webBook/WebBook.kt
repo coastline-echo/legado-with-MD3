@@ -69,7 +69,8 @@ object WebBook {
         key: String,
         page: Int? = 1,
         filter: ((name: String, author: String, kind: String?) -> Boolean)? = null,
-        shouldBreak: ((size: Int) -> Boolean)? = null
+        shouldBreak: ((size: Int) -> Boolean)? = null,
+        onResponseUrl: ((String) -> Unit)? = null,
     ): ArrayList<SearchBook> {
         val searchUrl = bookSource.searchUrl
         if (searchUrl.isNullOrBlank()) {
@@ -93,6 +94,7 @@ object WebBook {
             }
         }
         checkRedirect(bookSource, res)
+        res.url.takeIf { it.isNotBlank() }?.let { onResponseUrl?.invoke(it) }
         return BookList.analyzeBookList(
             bookSource = bookSource,
             ruleData = ruleData,
@@ -129,6 +131,7 @@ object WebBook {
         key: String? = null,
         isSearch: Boolean = false,
         shouldBreak: ((size: Int) -> Boolean)? = null,
+        onResponseUrl: ((String) -> Unit)? = null,
     ): ArrayList<SearchBook> {
         val analyzeUrl = AnalyzeUrl(
             mUrl = url,
@@ -147,6 +150,7 @@ object WebBook {
             }
         }
         checkRedirect(bookSource, res)
+        res.url.takeIf { it.isNotBlank() }?.let { onResponseUrl?.invoke(it) }
         val listRuleData = when (ruleData) {
             is RuleData -> ruleData
             is Book -> RuleData()
@@ -262,6 +266,7 @@ object WebBook {
         bookSource: BookSource,
         book: Book,
         canReName: Boolean = true,
+        onResponseUrl: ((String) -> Unit)? = null,
     ): Book {
         if (!book.config.fixedType) {
             book.removeAllBookType()
@@ -292,6 +297,7 @@ object WebBook {
                 }
             }
             checkRedirect(bookSource, res)
+            res.url.takeIf { it.isNotBlank() }?.let { onResponseUrl?.invoke(it) }
             BookInfo.analyzeBookInfo(
                 bookSource = bookSource,
                 book = book,
@@ -336,7 +342,8 @@ object WebBook {
     suspend fun getChapterListAwait(
         bookSource: BookSource,
         book: Book,
-        runPerJs: Boolean = false
+        runPerJs: Boolean = false,
+        onResponseUrl: ((String) -> Unit)? = null,
     ): Result<List<BookChapter>> {
         if (!book.config.fixedType) {
             book.removeAllBookType()
@@ -370,6 +377,7 @@ object WebBook {
                     }
                 }
                 checkRedirect(bookSource, res)
+                res.url.takeIf { it.isNotBlank() }?.let { onResponseUrl?.invoke(it) }
                 BookChapterList.analyzeChapterList(
                     bookSource = bookSource,
                     book = book,
@@ -430,8 +438,16 @@ object WebBook {
         bookChapter: BookChapter,
         nextChapterUrl: String? = null,
         needSave: Boolean = true,
+        onResponseUrl: ((String) -> Unit)? = null,
     ): String {
-        return getChapterContentResult(bookSource, book, bookChapter, nextChapterUrl, needSave).content
+        return getChapterContentResult(
+            bookSource = bookSource,
+            book = book,
+            bookChapter = bookChapter,
+            nextChapterUrl = nextChapterUrl,
+            needSave = needSave,
+            onResponseUrl = onResponseUrl,
+        ).content
     }
 
     internal suspend fun getChapterContentResult(
@@ -441,17 +457,32 @@ object WebBook {
         nextChapterUrl: String? = null,
         needSave: Boolean = true,
         maxAttempts: Int = DEFAULT_CHAPTER_THEME_ATTEMPTS,
+        onResponseUrl: ((String) -> Unit)? = null,
     ): ChapterContentResult = trackContentRequest(book.bookUrl) {
         // Even needSave=false may update a chapter title in BookContent.
         var theme = ChapterCacheTheme.current(bookSource)
-            ?: return@trackContentRequest fetchContent(bookSource, book, bookChapter, nextChapterUrl, needSave)
+            ?: return@trackContentRequest fetchContent(
+                bookSource = bookSource,
+                book = book,
+                bookChapter = bookChapter,
+                nextChapterUrl = nextChapterUrl,
+                needSave = needSave,
+                onResponseUrl = onResponseUrl,
+            )
         // Allow two retries when a preset changes during a fetch. The reader checks
         // the actual fingerprint again before publishing even the last attempt.
         var attempts = 0
         var result: ChapterContentResult
         do {
             result = withContext(theme) {
-                fetchContent(bookSource, book, bookChapter, nextChapterUrl, needSave)
+                fetchContent(
+                    bookSource = bookSource,
+                    book = book,
+                    bookChapter = bookChapter,
+                    nextChapterUrl = nextChapterUrl,
+                    needSave = needSave,
+                    onResponseUrl = onResponseUrl,
+                )
             }
             attempts++
             theme = ChapterCacheTheme.current(bookSource) ?: break
@@ -475,7 +506,8 @@ object WebBook {
         book: Book,
         bookChapter: BookChapter,
         nextChapterUrl: String? = null,
-        needSave: Boolean = true
+        needSave: Boolean = true,
+        onResponseUrl: ((String) -> Unit)? = null,
     ): ChapterContentResult {
         val fingerprint = coroutineContext[ChapterCacheTheme]?.fingerprint
         if (bookSource.getContentRule().content.isNullOrEmpty()) {
@@ -517,6 +549,7 @@ object WebBook {
                 }
             }
             checkRedirect(bookSource, res)
+            res.url.takeIf { it.isNotBlank() }?.let { onResponseUrl?.invoke(it) }
             BookContent.analyzeContent(
                 bookSource = bookSource,
                 book = book,
