@@ -24,8 +24,14 @@ import io.legado.app.domain.gateway.BookSourceCheckStatus
 import io.legado.app.domain.gateway.CheckSourceSettings
 import io.legado.app.domain.gateway.CheckSourceSettingsGateway
 import io.legado.app.domain.gateway.OtherSettingsGateway
+import io.legado.app.domain.usecase.BookSourceDeleteImpactUseCase
 import io.legado.app.domain.usecase.BookSourceImportDecision
+import io.legado.app.domain.usecase.BookSourceSafeDeleteUseCase
+import io.legado.app.domain.usecase.CookieMigrationDecision
 import io.legado.app.domain.usecase.analyzeBookSourceImport
+import io.legado.app.feature.booksource.delete.BookSourceDeletePreviewState
+import io.legado.app.feature.booksource.delete.BookSourceDeleteTargetOptionUi
+import io.legado.app.feature.booksource.delete.toDeleteImpactItemUi
 import io.legado.app.help.book.ContentProcessor
 import io.legado.app.help.http.decompressed
 import io.legado.app.help.http.newCallResponseBody
@@ -43,6 +49,7 @@ import io.legado.app.utils.splitNotBlank
 import java.io.Reader
 import java.io.StringReader
 import kotlinx.collections.immutable.toImmutableList
+import kotlinx.collections.immutable.toImmutableMap
 import kotlinx.collections.immutable.toImmutableSet
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -64,6 +71,8 @@ class BookSourceViewModel(
     private val otherSettingsGateway: OtherSettingsGateway,
     private val checkGateway: BookSourceCheckGateway,
     private val checkSettingsGateway: CheckSourceSettingsGateway,
+    private val deleteImpactUseCase: BookSourceDeleteImpactUseCase,
+    private val safeDeleteUseCase: BookSourceSafeDeleteUseCase,
 ) : ViewModel() {
     companion object {
         const val FILTER_ENABLED = "@enabled"
@@ -86,6 +95,7 @@ class BookSourceViewModel(
     private val enabledOverrides = MutableStateFlow<Map<String, Boolean>>(emptyMap())
     private val importState =
         MutableStateFlow<BaseImportUiState<BookSource>>(BaseImportUiState.Idle)
+    private val deletePreview = MutableStateFlow<BookSourceDeletePreviewState?>(null)
     private val _effects = MutableSharedFlow<BookSourceEffect>(extraBufferCapacity = 16)
     val effects = _effects.asSharedFlow()
 
@@ -221,7 +231,8 @@ class BookSourceViewModel(
         importState,
         checkGateway.state,
         checkSettingsGateway.settings,
-    ) { state, importing, check, settings ->
+        deletePreview,
+    ) { state, importing, check, settings, deleteState ->
         state.copy(
             items = state.items.map { item ->
                 item.copy(
@@ -248,6 +259,7 @@ class BookSourceViewModel(
                 checkCategory = settings.checkCategory,
                 checkContent = settings.checkContent,
             ),
+            deletePreview = deleteState,
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), BookSourceUiState())
 
@@ -294,6 +306,30 @@ class BookSourceViewModel(
                 checkGateway.clearResults(intent.ids)
                 selectedIds.update { it - intent.ids }
             }
+            is BookSourceIntent.PrepareDelete -> prepareDelete(intent.ids)
+            BookSourceIntent.CancelDelete -> deletePreview.value = null
+            is BookSourceIntent.SelectDeleteTarget -> deletePreview.update { state ->
+                state?.copy(
+                    targetsBySource = (state.targetsBySource + (intent.sourceUrl to intent.targetUrl))
+                        .toImmutableMap(),
+                )
+            }
+            is BookSourceIntent.SelectDeleteTargetForAll -> deletePreview.update { state ->
+                state?.copy(
+                    targetsBySource = state.items
+                        .associate { it.sourceUrl to intent.targetUrl }
+                        .toImmutableMap(),
+                )
+            }
+            is BookSourceIntent.SetDeleteCookieDecision -> deletePreview.update { state ->
+                state?.copy(cookieDecision = intent.decision)
+            }
+            is BookSourceIntent.SetDeleteOverwriteConflicts -> deletePreview.update { state ->
+                state?.copy(overwriteDataConflicts = intent.overwrite)
+            }
+            BookSourceIntent.ConfirmDirectDelete -> executeDirectDelete()
+            BookSourceIntent.ConfirmMigrateAndDelete -> executeMigrateAndDelete()
+            BookSourceIntent.DismissDeleteOutcomes -> deletePreview.value = null
             is BookSourceIntent.MoveToEdge -> moveToEdge(intent.ids, intent.toTop)
             is BookSourceIntent.MoveItem -> moveItem(intent.from, intent.to)
             BookSourceIntent.SaveSortOrder -> saveSortOrder()
@@ -370,6 +406,63 @@ class BookSourceViewModel(
 
             BookSourceIntent.CancelImport -> importState.value = BaseImportUiState.Idle
             BookSourceIntent.SaveImportedSources -> saveImportedSources()
+        }
+    }
+
+    private fun prepareDelete(ids: Set<String>) {
+        if (ids.isEmpty()) return
+        val sourceIds = ids.toImmutableSet()
+        deletePreview.value = BookSourceDeletePreviewState(sourceUrls = sourceIds, loading = true)
+        launch {
+            val namesByUrl = repository.getAllPart().associate { it.bookSourceUrl to it.bookSourceName }
+            val impacts = deleteImpactUseCase.analyze(sourceIds)
+            val targets = deleteImpactUseCase.listAvailableTargets(sourceIds)
+            val defaultTarget = targets.firstOrNull()?.bookSourceUrl
+            deletePreview.value = BookSourceDeletePreviewState(
+                sourceUrls = sourceIds,
+                items = impacts.map { it.toDeleteImpactItemUi(namesByUrl[it.sourceUrl].orEmpty()) }
+                    .toImmutableList(),
+                targetOptions = targets.map {
+                    BookSourceDeleteTargetOptionUi(it.bookSourceUrl, it.bookSourceName)
+                }.toImmutableList(),
+                targetsBySource = impacts.associate { it.sourceUrl to defaultTarget }.toImmutableMap(),
+                loading = false,
+            )
+        }
+    }
+
+    private fun executeDirectDelete() {
+        val state = deletePreview.value ?: return
+        deletePreview.update { it?.copy(executing = true) }
+        launch {
+            val outcomes = safeDeleteUseCase.deleteDirect(state.sourceUrls)
+            val deleted = outcomes.filter { it.deleted }.mapTo(hashSetOf()) { it.sourceUrl }
+            selectedIds.update { it - deleted }
+            if (outcomes.all { it.deleted }) {
+                deletePreview.value = null
+            } else {
+                deletePreview.update {
+                    it?.copy(executing = false, outcomes = outcomes.toImmutableList())
+                }
+            }
+        }
+    }
+
+    private fun executeMigrateAndDelete() {
+        val state = deletePreview.value ?: return
+        deletePreview.update { it?.copy(executing = true) }
+        launch {
+            val outcomes = safeDeleteUseCase.migrateAndDelete(
+                sourceUrls = state.sourceUrls,
+                targetsBySource = state.targetsBySource,
+                cookieDecision = state.cookieDecision,
+                overwriteDataConflicts = state.overwriteDataConflicts,
+            )
+            val deleted = outcomes.filter { it.deleted }.mapTo(hashSetOf()) { it.sourceUrl }
+            selectedIds.update { it - deleted }
+            deletePreview.update {
+                it?.copy(executing = false, outcomes = outcomes.toImmutableList())
+            }
         }
     }
 

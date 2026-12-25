@@ -297,6 +297,12 @@ import io.legado.app.ui.book.readaloud.player.ReadAloudPlayerCoordinator
 import io.legado.app.ui.book.readaloud.player.ReadAloudPlayerViewModel
 import io.legado.app.ui.book.search.SearchViewModel
 import io.legado.app.ui.book.searchContent.SearchContentViewModel
+import io.legado.app.domain.usecase.BookSourceDedupScanCoordinator
+import io.legado.app.domain.usecase.BookSourceDedupScanRunner
+import io.legado.app.domain.usecase.BookSourceDedupUseCase
+import io.legado.app.domain.usecase.BookSourceDeleteImpactUseCase
+import io.legado.app.domain.usecase.BookSourceSafeDeleteUseCase
+import io.legado.app.feature.booksource.dedup.BookSourceDedupViewModel
 import io.legado.app.ui.book.source.debug.BookSourceDebugViewModel
 import io.legado.app.ui.book.source.edit.BookSourceEditViewModel
 import io.legado.app.ui.book.source.manage.BookSourceViewModel
@@ -640,7 +646,13 @@ val appModule = module {
     viewModelOf(::TagGroupRuleViewModel)
     viewModelOf(::DictViewModel)
     viewModelOf(::RssSourceViewModel)
+    singleOf(::BookSourceDedupUseCase)
+    singleOf(::BookSourceDedupScanRunner)
+    single { BookSourceDedupScanCoordinator(get()) }
+    singleOf(::BookSourceDeleteImpactUseCase)
+    singleOf(::BookSourceSafeDeleteUseCase)
     viewModelOf(::BookSourceViewModel)
+    viewModelOf(::BookSourceDedupViewModel)
     viewModelOf(::BookSourceEditViewModel)
     viewModelOf(::BookSourceDebugViewModel)
     viewModelOf(::RssSourceEditViewModel)

@@ -30,6 +30,7 @@ import io.legado.app.utils.jsonPath
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.collections.immutable.toImmutableMap
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asSharedFlow
@@ -50,6 +51,7 @@ class BookSourceEditViewModel(
     private var originalSource: BookSource? = null
     private var draftJson = JsonObject()
     private var baselineJson = ""
+    private var loadJob: Job? = null
 
     fun onIntent(intent: BookSourceEditIntent) {
         when (intent) {
@@ -112,11 +114,32 @@ class BookSourceEditViewModel(
         }
     }
 
-    private fun load(sourceUrl: String?) = viewModelScope.launch(Dispatchers.IO) {
-        val source = sourceUrl?.let { repository.getBookSource(it) } ?: BookSource()
-        withContext(Dispatchers.Main) {
-            applySource(source, asOriginal = true)
-            if (sourceUrl == null) originalSource = null
+    private fun load(sourceUrl: String?) {
+        loadJob?.cancel()
+        loadJob = viewModelScope.launch(Dispatchers.IO) {
+            _uiState.update { it.copy(loading = true, errorMessage = null) }
+            val result = runCatching {
+                if (sourceUrl.isNullOrBlank()) {
+                    BookSource()
+                } else {
+                    repository.getBookSource(sourceUrl)
+                        ?: error(application.getString(R.string.book_source_edit_load_failed))
+                }
+            }
+            withContext(Dispatchers.Main) {
+                result.onSuccess { source ->
+                    applySource(source, asOriginal = true)
+                    if (sourceUrl == null) originalSource = null
+                }.onFailure { error ->
+                    _uiState.update {
+                        it.copy(
+                            loading = false,
+                            errorMessage = error.localizedMessage?.takeIf(String::isNotBlank)
+                                ?: application.getString(R.string.book_source_edit_load_failed),
+                        )
+                    }
+                }
+            }
         }
     }
 
@@ -220,14 +243,14 @@ class BookSourceEditViewModel(
                     if (old.exploreUrl != source.exploreUrl) old.clearExploreKindsCache()
                     if (old.jsLib != source.jsLib) SharedJsScope.remove(old.jsLib)
                 }
-                originalSource?.let {
-                    if (it.bookSourceUrl != source.bookSourceUrl) SourceHelp.deleteBookSource(it.bookSourceUrl)
-                    else {
-                        repository.delete(it); SourceConfig.removeSource(it.bookSourceUrl)
-                    }
-            }
-            repository.insert(source)
-            concurrentRecordMap.remove(source.bookSourceUrl)
+                val oldSource = originalSource
+                // 修改主键地址时先写入新书源，确认写入成功后再删除旧书源，避免写入失败丢源；
+                // 同一主键直接覆盖写入，不再先删后插。
+                repository.insert(source)
+                if (oldSource != null && oldSource.bookSourceUrl != source.bookSourceUrl) {
+                    SourceHelp.deleteBookSource(oldSource.bookSourceUrl)
+                }
+                concurrentRecordMap.remove(source.bookSourceUrl)
                 originalSource = source
                 baselineJson = GSON.toJson(source)
                 source.bookSourceUrl

@@ -56,6 +56,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.legado.app.R
 import io.legado.app.data.entities.BookSource
 import io.legado.app.domain.usecase.BookSourceImportDecision
+import io.legado.app.feature.booksource.delete.BookSourceDeleteImpactDialog
 import io.legado.app.service.BookSourceCheckService
 import io.legado.app.ui.qrcode.QrCodeResult
 import io.legado.app.ui.theme.LegadoTheme
@@ -112,6 +113,7 @@ fun BookSourceRouteScreen(
     onLoginSource: (String) -> Unit,
     onSearchSource: (String, String) -> Unit,
     onDebugSource: (String) -> Unit,
+    onOpenDedup: () -> Unit = {},
 ) {
     LaunchedEffect(initialImportUrl) {
         initialImportUrl?.let { viewModel.onIntent(BookSourceIntent.Import(it)) }
@@ -161,6 +163,7 @@ fun BookSourceRouteScreen(
         onLoginSource = onLoginSource,
         onSearchSource = onSearchSource,
         onDebugSource = onDebugSource,
+        onOpenDedup = onOpenDedup,
     )
 }
 
@@ -177,12 +180,12 @@ fun BookSourceScreen(
     onLoginSource: (String) -> Unit,
     onSearchSource: (String, String) -> Unit,
     onDebugSource: (String) -> Unit,
+    onOpenDedup: () -> Unit = {},
 ) {
     val rules = state.items
     val selectedIds = state.selectedIds
     val context = LocalContext.current
     val listState = rememberLazyListState()
-    var deleteIds by remember { mutableStateOf<Set<String>?>(null) }
     var addGroup by remember { mutableStateOf(false) }
     var removeGroup by remember { mutableStateOf(false) }
     var groupManage by remember { mutableStateOf(false) }
@@ -477,15 +480,25 @@ fun BookSourceScreen(
         onDeleteGroup = { onIntent(BookSourceIntent.DeleteGroup(it)) },
         onDeleteGroups = { onIntent(BookSourceIntent.DeleteGroups(it)) }
     )
-    AppAlertDialog(
-        deleteIds,
-        { deleteIds = null },
-        stringResource(R.string.delete),
-        text = stringResource(R.string.sure_del),
-        confirmText = stringResource(R.string.ok),
-        onConfirm = { ids -> onIntent(BookSourceIntent.Delete(ids)); deleteIds = null },
-        dismissText = stringResource(R.string.cancel),
-        onDismiss = { deleteIds = null })
+    BookSourceDeleteImpactDialog(
+        state = state.deletePreview,
+        onDismissRequest = { onIntent(BookSourceIntent.CancelDelete) },
+        onSelectTarget = { sourceUrl, targetUrl ->
+            onIntent(BookSourceIntent.SelectDeleteTarget(sourceUrl, targetUrl))
+        },
+        onSelectTargetForAll = { targetUrl ->
+            onIntent(BookSourceIntent.SelectDeleteTargetForAll(targetUrl))
+        },
+        onCookieDecisionChange = { decision ->
+            onIntent(BookSourceIntent.SetDeleteCookieDecision(decision))
+        },
+        onOverwriteConflictsChange = { overwrite ->
+            onIntent(BookSourceIntent.SetDeleteOverwriteConflicts(overwrite))
+        },
+        onConfirmDirectDelete = { onIntent(BookSourceIntent.ConfirmDirectDelete) },
+        onConfirmMigrateAndDelete = { onIntent(BookSourceIntent.ConfirmMigrateAndDelete) },
+        onDismissOutcomes = { onIntent(BookSourceIntent.DismissDeleteOutcomes) },
+    )
 
     RuleListScaffold(
         title = stringResource(R.string.book_source),
@@ -583,12 +596,13 @@ fun BookSourceScreen(
         ),
         onDeleteSelected = {
             @Suppress("UNCHECKED_CAST")
-            onIntent(BookSourceIntent.Delete(it as Set<String>))
+            onIntent(BookSourceIntent.PrepareDelete(it as Set<String>))
         },
         menuGroups = persistentListOf(
             AppActionGroup(
                 id = "source_actions",
                 actions = persistentListOf(
+                    AppAction("book_source_dedup", stringResource(R.string.book_source_dedup)),
                     AppAction("group_manage", stringResource(R.string.group_manage)),
                     AppAction("import_local", stringResource(R.string.import_local)),
                     AppAction("import_by_qr_code", stringResource(R.string.import_by_qr_code)),
@@ -651,6 +665,7 @@ fun BookSourceScreen(
             }
             when {
                 sort != null -> onIntent(BookSourceIntent.SetSort(sort))
+                id == "book_source_dedup" -> onOpenDedup()
                 id == "sort_desc" -> onIntent(BookSourceIntent.ToggleSortDirection)
                 id == "group_manage" -> groupManage = true
                 id == "import_local" -> importDocument.launch(
@@ -794,7 +809,7 @@ fun BookSourceScreen(
                                     onLogin = { onLoginSource(item.id) },
                                     onSearch = { onSearchSource(item.name, item.id) },
                                     onDebug = { onDebugSource(item.id) },
-                                    onDelete = { deleteIds = setOf(item.id) },
+                                    onDelete = { onIntent(BookSourceIntent.PrepareDelete(setOf(item.id))) },
                                     onSetExploreEnabled = { enabled ->
                                         onIntent(
                                             BookSourceIntent.SetExploreEnabled(

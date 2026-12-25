@@ -5,6 +5,7 @@ import androidx.annotation.StringRes
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -52,6 +53,7 @@ import io.legado.app.ui.widget.components.menu.AppChoiceDropdown
 import io.legado.app.ui.widget.components.menu.AppChoiceOption
 import io.legado.app.ui.widget.components.modalBottomSheet.AppModalBottomSheet
 import io.legado.app.ui.widget.components.modalBottomSheet.MarkdownSheet
+import io.legado.app.ui.widget.components.progressIndicator.AppCircularProgressIndicator
 import io.legado.app.ui.widget.components.tabRow.AppTabRow
 import io.legado.app.ui.widget.components.text.AppText
 import io.legado.app.ui.widget.components.topbar.GlassMediumFlexibleTopAppBar
@@ -129,10 +131,39 @@ fun BookSourceEditScreen(
             )
         },
     ) { padding ->
-        HorizontalPager(
-            state = pagerState,
-            modifier = Modifier.fillMaxSize(),
-        ) { page ->
+        when {
+            state.loading -> {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(padding),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    AppCircularProgressIndicator()
+                }
+            }
+
+            state.errorMessage != null -> {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(padding)
+                        .padding(horizontal = 24.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    AppText(
+                        text = state.errorMessage,
+                        style = LegadoTheme.typography.bodyLarge,
+                        color = LegadoTheme.colorScheme.error,
+                    )
+                }
+            }
+
+            else -> {
+                HorizontalPager(
+                    state = pagerState,
+                    modifier = Modifier.fillMaxSize(),
+                ) { page ->
             val tab = tabs[page]
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
@@ -153,13 +184,15 @@ fun BookSourceEditScreen(
                     items = state.fieldGroups[tab].orEmpty(),
                     key = { it.path },
                     contentType = { "field" },
-                ) { field ->
-                    SourceEditFieldCard(
-                        field = field,
-                        modifier = Modifier.fillMaxWidth(),
-                        onClick = { editingFieldPath = field.path },
-                    )
+                    ) { field ->
+                        SourceEditFieldCard(
+                            field = field,
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = { editingFieldPath = field.path },
+                        )
+                    }
                 }
+            }
             }
         }
     }

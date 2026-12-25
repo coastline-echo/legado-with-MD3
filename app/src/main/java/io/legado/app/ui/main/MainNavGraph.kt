@@ -43,6 +43,7 @@ import io.legado.app.core.ui.morph.isAnchorVisibleInScreen
 import io.legado.app.core.ui.player.PlayerMorphAppearance
 import io.legado.app.core.ui.player.PlayerMorphHost
 import io.legado.app.domain.model.AiChatReadingContext
+import io.legado.app.feature.booksource.dedup.BookSourceDedupRoute
 import io.legado.app.domain.model.BookSearchScope
 import io.legado.app.domain.model.PlaybackCapsuleSource
 import io.legado.app.domain.model.PlaybackCapsuleState
@@ -451,6 +452,13 @@ fun MainActivity.mainEntryProvider(
             onDebugSource = { sourceUrl ->
                 onNavigateToRoute(MainRouteBookSourceDebug(sourceUrl))
             },
+            onOpenDedup = { onNavigateToRoute(MainRouteBookSourceDedup) },
+        )
+    }
+    entry<MainRouteBookSourceDedup> {
+        BookSourceDedupRoute(
+            onBackClick = onNavigateBack,
+            onEditSource = { onNavigateToRoute(MainRouteBookSourceEdit(it)) },
         )
     }
     entry<MainRouteBookSourceEdit> { route ->

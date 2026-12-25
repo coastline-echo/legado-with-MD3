@@ -1,0 +1,120 @@
+package io.legado.app.domain.usecase
+
+import android.app.Application
+import io.legado.app.data.entities.BookSource
+import io.legado.app.data.entities.BookSourceDedupScanRecord
+import io.legado.app.data.entities.rule.SearchRule
+import io.legado.app.data.repository.BookSourceLocalReferenceRepository
+import io.legado.app.data.repository.BookSourceRepository
+import io.legado.app.data.repository.DefaultBookSourceDedupScanRepository
+import io.legado.app.support.InMemoryAppDatabaseFixture
+import kotlinx.coroutines.runBlocking
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import splitties.init.injectAsAppCtx
+
+@RunWith(RobolectricTestRunner::class)
+@Config(application = Application::class, sdk = [35])
+class BookSourceDedupScanRunnerTest {
+
+    private lateinit var fixture: InMemoryAppDatabaseFixture
+    private val db get() = fixture.database
+    private lateinit var scanRepository: DefaultBookSourceDedupScanRepository
+    private lateinit var runner: BookSourceDedupScanRunner
+
+    @Before
+    fun setUp() {
+        val app = RuntimeEnvironment.getApplication()
+        app.injectAsAppCtx()
+        fixture = InMemoryAppDatabaseFixture(app)
+        scanRepository = DefaultBookSourceDedupScanRepository(db.bookSourceDedupScanRecordDao)
+        val useCase = BookSourceDedupUseCase(
+            bookSourceRepository = BookSourceRepository(db.bookSourceDao),
+            checkRecordDao = db.bookSourceCheckRecordDao,
+            localReferenceRepository = BookSourceLocalReferenceRepository(
+                bookDao = db.bookDao,
+                cookieDao = db.cookieDao,
+                cacheDao = db.cacheDao,
+            ),
+        )
+        runner = BookSourceDedupScanRunner(useCase, scanRepository)
+    }
+
+    @After
+    fun tearDown() {
+        fixture.close()
+    }
+
+    @Test
+    fun `run persists compressed results and detects staleness when sources change`() = runBlocking {
+        val sourceA = BookSource(
+            bookSourceUrl = "https://dup.example.com/",
+            bookSourceName = "书源A",
+            ruleSearch = SearchRule(bookList = "//div"),
+        )
+        val sourceB = BookSource(
+            bookSourceUrl = "https://dup.example.com",
+            bookSourceName = "书源B",
+            ruleSearch = SearchRule(bookList = "//div"),
+        )
+        db.bookSourceDao.insert(sourceA, sourceB)
+
+        val groups = runner.run(resumeFromCheckpoint = false)
+        assertEquals(1, groups.size)
+        assertEquals(2, groups.single().sources.size)
+
+        val persisted = runner.loadPersisted()!!
+        assertEquals(BookSourceDedupScanRunner.STATUS_COMPLETED, persisted.status)
+        assertFalse(persisted.hasCheckpoint)
+        assertFalse(persisted.isStale)
+        assertEquals(1, persisted.groups.size)
+
+        // 修改任一书源的行为规则后，持久化扫描结果应标记为过期
+        db.bookSourceDao.update(sourceB.copy(searchUrl = "/v2/search?q={{key}}"))
+        val stalePersisted = runner.loadPersisted()!!
+        assertTrue(stalePersisted.isStale)
+    }
+
+    @Test
+    fun `discardCheckpoint clears checkpoint while keeping last completed groups`() = runBlocking {
+        val sourceA = BookSource(bookSourceUrl = "https://a.example.com", bookSourceName = "A")
+        val sourceB = BookSource(bookSourceUrl = "https://a.example.com/", bookSourceName = "B")
+        db.bookSourceDao.insert(sourceA, sourceB)
+
+        runner.run(resumeFromCheckpoint = false)
+        val saved = scanRepository.get()!!
+        scanRepository.save(
+            saved.copy(
+                status = BookSourceDedupScanRunner.STATUS_CANCELLED,
+                checkpointJson = """{"sourceSignature":"sig"}""",
+            )
+        )
+        assertTrue(runner.loadPersisted()!!.hasCheckpoint)
+
+        runner.discardCheckpoint()
+        val afterDiscard = runner.loadPersisted()!!
+        assertFalse(afterDiscard.hasCheckpoint)
+        assertEquals(1, afterDiscard.groups.size)
+        assertNull(scanRepository.get()?.checkpointJson)
+
+        // 无历史结果时直接清空记录
+        scanRepository.save(
+            BookSourceDedupScanRecord(
+                status = BookSourceDedupScanRunner.STATUS_CANCELLED,
+                resultJson = null,
+                checkpointJson = """{"sourceSignature":"sig"}""",
+            )
+        )
+        runner.discardCheckpoint()
+        assertNull(scanRepository.get())
+    }
+}

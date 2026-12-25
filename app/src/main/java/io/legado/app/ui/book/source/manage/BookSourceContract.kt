@@ -6,6 +6,8 @@ import androidx.compose.runtime.Stable
 import io.legado.app.data.entities.BookSource
 import io.legado.app.domain.gateway.CheckSourceSettings
 import io.legado.app.domain.usecase.BookSourceImportDecision
+import io.legado.app.domain.usecase.CookieMigrationDecision
+import io.legado.app.feature.booksource.delete.BookSourceDeletePreviewState
 import io.legado.app.ui.widget.components.importComponents.BaseImportUiState
 import io.legado.app.ui.widget.components.importComponents.ImportStatus
 import io.legado.app.ui.widget.components.list.InteractionState
@@ -60,6 +62,7 @@ data class BookSourceUiState(
     val checkProgress: String? = null,
     val checkOptions: BookSourceCheckOptionsUi = BookSourceCheckOptionsUi(),
     val interaction: InteractionState = InteractionState(isLoading = true),
+    val deletePreview: BookSourceDeletePreviewState? = null,
 ) : ListUiState<BookSourceItemUi> {
     override val isSearch get() = interaction.isSearchMode
     override val isLoading get() = interaction.isLoading
@@ -78,6 +81,15 @@ sealed interface BookSourceIntent {
     data class SetEnabledForSelection(val ids: Set<String>, val enabled: Boolean) : BookSourceIntent
     data class SetExploreEnabled(val ids: Set<String>, val enabled: Boolean) : BookSourceIntent
     data class Delete(val ids: Set<String>) : BookSourceIntent
+    data class PrepareDelete(val ids: Set<String>) : BookSourceIntent
+    data object CancelDelete : BookSourceIntent
+    data class SelectDeleteTarget(val sourceUrl: String, val targetUrl: String) : BookSourceIntent
+    data class SelectDeleteTargetForAll(val targetUrl: String) : BookSourceIntent
+    data class SetDeleteCookieDecision(val decision: CookieMigrationDecision) : BookSourceIntent
+    data class SetDeleteOverwriteConflicts(val overwrite: Boolean) : BookSourceIntent
+    data object ConfirmDirectDelete : BookSourceIntent
+    data object ConfirmMigrateAndDelete : BookSourceIntent
+    data object DismissDeleteOutcomes : BookSourceIntent
     data class MoveToEdge(val ids: Set<String>, val toTop: Boolean) : BookSourceIntent
     data class MoveItem(val from: Int, val to: Int) : BookSourceIntent
     data object SaveSortOrder : BookSourceIntent
