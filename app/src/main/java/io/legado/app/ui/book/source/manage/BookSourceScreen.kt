@@ -54,6 +54,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.legado.app.R
+import io.legado.app.data.entities.BookSource
+import io.legado.app.domain.usecase.BookSourceImportDecision
 import io.legado.app.service.BookSourceCheckService
 import io.legado.app.ui.qrcode.QrCodeResult
 import io.legado.app.ui.theme.LegadoTheme
@@ -76,8 +78,11 @@ import io.legado.app.ui.widget.components.filePicker.FilePickerSheet
 import io.legado.app.ui.widget.components.icon.AppIcons
 import io.legado.app.ui.widget.components.importComponents.BaseImportUiState
 import io.legado.app.ui.widget.components.importComponents.BatchImportDialog
+import io.legado.app.ui.widget.components.importComponents.ImportItemWrapper
 import io.legado.app.ui.widget.components.importComponents.ImportStatus
 import io.legado.app.ui.widget.components.importComponents.SourceInputDialog
+import io.legado.app.ui.widget.components.importComponents.labelText
+import io.legado.app.utils.toastOnUi
 import io.legado.app.ui.widget.components.lazylist.FastScrollLazyColumn
 
 import io.legado.app.ui.widget.components.modalBottomSheet.AppModalBottomSheet
@@ -175,6 +180,7 @@ fun BookSourceScreen(
 ) {
     val rules = state.items
     val selectedIds = state.selectedIds
+    val context = LocalContext.current
     val listState = rememberLazyListState()
     var deleteIds by remember { mutableStateOf<Set<String>?>(null) }
     var addGroup by remember { mutableStateOf(false) }
@@ -309,9 +315,57 @@ fun BookSourceScreen(
                 title = stringResource(R.string.select_update_source),
                 onClick = { onIntent(BookSourceIntent.SelectImportStatus(ImportStatus.Update)) },
             )
+            SettingItem(
+                title = stringResource(R.string.import_decision_use_import_all),
+                onClick = {
+                    onIntent(BookSourceIntent.SetImportDecisionForAll(BookSourceImportDecision.UseImport))
+                },
+            )
+            SettingItem(
+                title = stringResource(R.string.import_decision_keep_local_all),
+                onClick = {
+                    onIntent(BookSourceIntent.SetImportDecisionForAll(BookSourceImportDecision.KeepLocal))
+                },
+            )
+            SettingItem(
+                title = stringResource(R.string.import_decision_skip_all),
+                onClick = {
+                    onIntent(BookSourceIntent.SetImportDecisionForAll(BookSourceImportDecision.Skip))
+                },
+            )
         },
         itemTitle = { it.bookSourceName },
         itemSubtitle = { it.bookSourceUrl },
+        groupInternalDuplicates = true,
+        itemConflictSubtitle = { item -> formatBookSourceImportSubtitle(item) },
+        itemDetailText = { item -> formatBookSourceImportDetail(item) },
+        itemDecisionLabel = { item, decision ->
+            if (!item.isSelectable || item.status == ImportStatus.InternalDuplicate) {
+                null
+            } else {
+                when (decision) {
+                    BookSourceImportDecision.KeepLocal -> stringResource(R.string.import_decision_keep_local)
+                    BookSourceImportDecision.UseImport -> stringResource(R.string.import_decision_use_import)
+                    BookSourceImportDecision.KeepBoth -> stringResource(R.string.import_decision_keep_both)
+                    BookSourceImportDecision.Skip, null -> stringResource(R.string.import_decision_skip)
+                }
+            }
+        },
+        itemDecisionEnabled = { item ->
+            item.isSelectable && item.status != ImportStatus.InternalDuplicate
+        },
+        onNextItemDecision = ::nextBookSourceImportDecision,
+        onSetItemDecision = { index, decision ->
+            onIntent(BookSourceIntent.SetImportDecision(index, decision))
+        },
+        onItemBlockedClick = { item ->
+            val reason = when (item.status) {
+                ImportStatus.InvalidPattern -> context.getString(R.string.import_status_invalid_pattern)
+                ImportStatus.MissingSourceKey -> context.getString(R.string.import_status_missing_source_key)
+                else -> context.getString(R.string.import_status_invalid_url)
+            }
+            context.toastOnUi(reason)
+        },
     )
 
     BookSourceImportGroupDialog(
@@ -767,6 +821,97 @@ fun BookSourceScreen(
             )
         }
     }
+}
+
+@Composable
+private fun formatBookSourceImportSubtitle(item: ImportItemWrapper<BookSource>): String {
+    val parts = buildList {
+        item.data.bookSourceUrl.takeIf { it.isNotBlank() }?.let(::add)
+        item.oldData?.let { local ->
+            add(stringResource(R.string.import_detail_local_source_name, local.bookSourceName))
+        }
+        item.localReference?.let { ref ->
+            if (ref.bookCount > 0 || ref.hasCookie || ref.hasVariablesOrCache) {
+                val yesText = stringResource(R.string.import_detail_yes)
+                val noText = stringResource(R.string.import_detail_no)
+                add(
+                    stringResource(
+                        R.string.import_detail_local_usage,
+                        ref.bookCount,
+                        if (ref.hasCookie) yesText else noText,
+                        if (ref.hasVariablesOrCache) yesText else noText,
+                    )
+                )
+            }
+        }
+        if (item.duplicatePeers.size > 1 && item.status != ImportStatus.InternalDuplicate) {
+            add(stringResource(R.string.import_detail_duplicate_peers, item.duplicatePeers.size))
+        }
+    }
+    return parts.joinToString("\n")
+}
+
+@Composable
+private fun formatBookSourceImportDetail(item: ImportItemWrapper<BookSource>): String {
+    val source = item.data
+    val sourceType = when (source.bookSourceType) {
+        1 -> stringResource(R.string.import_source_type_audio)
+        2 -> stringResource(R.string.import_source_type_image)
+        3 -> stringResource(R.string.import_source_type_file)
+        else -> stringResource(R.string.import_source_type_text)
+    }
+    val detailText = StringBuilder()
+    detailText.appendLine(stringResource(R.string.import_detail_import_section))
+    detailText.appendLine(stringResource(R.string.import_detail_name, source.bookSourceName.ifBlank { "-" }))
+    detailText.appendLine(stringResource(R.string.import_detail_address, source.bookSourceUrl.ifBlank { "-" }))
+    detailText.appendLine(stringResource(R.string.import_detail_type_group, sourceType, source.bookSourceGroup ?: "-"))
+    detailText.appendLine()
+    detailText.appendLine(stringResource(R.string.import_detail_result_section))
+    detailText.appendLine(item.status.labelText())
+    item.oldData?.let { local ->
+        detailText.appendLine(stringResource(R.string.import_detail_local_source_name, local.bookSourceName))
+        detailText.appendLine(stringResource(R.string.import_detail_local_address, local.bookSourceUrl))
+        item.localReference?.let { ref ->
+            val yesText = stringResource(R.string.import_detail_yes)
+            val noText = stringResource(R.string.import_detail_no)
+            detailText.appendLine(
+                stringResource(
+                    R.string.import_detail_local_usage,
+                    ref.bookCount,
+                    if (ref.hasCookie) yesText else noText,
+                    if (ref.hasVariablesOrCache) yesText else noText,
+                )
+            )
+        }
+        if (!item.canKeepBoth) {
+            detailText.appendLine(stringResource(R.string.import_detail_keep_both_unavailable))
+        }
+    }
+    if (item.duplicatePeers.size > 1) {
+        detailText.appendLine(stringResource(R.string.import_detail_duplicate_peers, item.duplicatePeers.size))
+    }
+    if (item.isSelectable) {
+        val ruleStates = listOf(
+            stringResource(R.string.source_tab_search) to (source.ruleSearch != null),
+            stringResource(R.string.source_tab_find) to (source.ruleExplore != null),
+            stringResource(R.string.source_tab_info) to (source.ruleBookInfo != null),
+            stringResource(R.string.source_tab_toc) to (source.ruleToc != null),
+            stringResource(R.string.source_tab_content) to (source.ruleContent != null),
+            stringResource(R.string.login) to (!source.loginUrl.isNullOrBlank()),
+        )
+        val missingRules = ruleStates.filterNot { it.second }.map { it.first }
+        detailText.appendLine()
+        detailText.appendLine(stringResource(R.string.import_detail_rules_section))
+        detailText.appendLine(
+            stringResource(
+                R.string.import_detail_rule_configured_count,
+                ruleStates.count { it.second },
+                if (missingRules.isEmpty()) stringResource(R.string.import_detail_none)
+                else missingRules.joinToString(stringResource(R.string.import_detail_list_separator)),
+            )
+        )
+    }
+    return detailText.toString().trimEnd()
 }
 
 @Composable

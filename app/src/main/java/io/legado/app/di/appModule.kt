@@ -45,6 +45,7 @@ import io.legado.app.data.repository.BookSourceCallbackRepository
 import io.legado.app.data.repository.BookSourceCheckRepository
 import io.legado.app.data.repository.BookSourceDedupScanRepository
 import io.legado.app.data.repository.BookSourceGovernancePreferencesRepository
+import io.legado.app.data.repository.BookSourceLocalReferenceRepository
 import io.legado.app.data.repository.BookSourceRepository
 import io.legado.app.data.repository.DefaultBookSourceDedupScanRepository
 import io.legado.app.data.repository.DefaultBookSourceGovernancePreferencesRepository
@@ -393,6 +394,7 @@ val appModule = module {
     single<BookshelfAutoGroupGateway> { BookshelfAutoGroupRepository(get()) }
     single<BookshelfAutoGroupPromptGateway> { BookshelfAutoGroupPromptRepository(get()) }
     singleOf(::BookSourceRepository)
+    singleOf(::BookSourceLocalReferenceRepository)
     single<BookSourceDedupScanRepository> { DefaultBookSourceDedupScanRepository(get()) }
     single<BookSourceGovernancePreferencesRepository> { DefaultBookSourceGovernancePreferencesRepository(get()) }
     single { BookshelfRepository(get(), get()) }

@@ -5,6 +5,7 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.Stable
 import io.legado.app.data.entities.BookSource
 import io.legado.app.domain.gateway.CheckSourceSettings
+import io.legado.app.domain.usecase.BookSourceImportDecision
 import io.legado.app.ui.widget.components.importComponents.BaseImportUiState
 import io.legado.app.ui.widget.components.importComponents.ImportStatus
 import io.legado.app.ui.widget.components.list.InteractionState
@@ -108,6 +109,8 @@ sealed interface BookSourceIntent {
     data class Upload(val ids: Set<String>) : BookSourceIntent
     data class ToggleImportItem(val index: Int) : BookSourceIntent
     data class ToggleImportAll(val selected: Boolean) : BookSourceIntent
+    data class SetImportDecision(val index: Int, val decision: BookSourceImportDecision) : BookSourceIntent
+    data class SetImportDecisionForAll(val decision: BookSourceImportDecision) : BookSourceIntent
     data class UpdateImportItem(val index: Int, val source: BookSource) : BookSourceIntent
     data class SelectImportStatus(val status: ImportStatus) : BookSourceIntent
     data class SetImportKeepName(val enabled: Boolean) : BookSourceIntent

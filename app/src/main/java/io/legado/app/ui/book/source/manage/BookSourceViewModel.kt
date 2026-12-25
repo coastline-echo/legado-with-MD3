@@ -14,6 +14,7 @@ import io.legado.app.constant.AppConst
 import io.legado.app.constant.AppPattern
 import io.legado.app.data.entities.BookSource
 import io.legado.app.data.entities.BookSourcePart
+import io.legado.app.data.repository.BookSourceLocalReferenceRepository
 import io.legado.app.data.repository.BookSourceRepository
 import io.legado.app.data.repository.UploadRepository
 import io.legado.app.domain.gateway.BookSourceCheckFailure
@@ -23,6 +24,8 @@ import io.legado.app.domain.gateway.BookSourceCheckStatus
 import io.legado.app.domain.gateway.CheckSourceSettings
 import io.legado.app.domain.gateway.CheckSourceSettingsGateway
 import io.legado.app.domain.gateway.OtherSettingsGateway
+import io.legado.app.domain.usecase.BookSourceImportDecision
+import io.legado.app.domain.usecase.analyzeBookSourceImport
 import io.legado.app.help.book.ContentProcessor
 import io.legado.app.help.http.decompressed
 import io.legado.app.help.http.newCallResponseBody
@@ -56,6 +59,7 @@ import kotlinx.coroutines.launch
 class BookSourceViewModel(
     private val application: Application,
     private val repository: BookSourceRepository,
+    private val localReferenceRepository: BookSourceLocalReferenceRepository,
     private val uploadRepository: UploadRepository,
     private val otherSettingsGateway: OtherSettingsGateway,
     private val checkGateway: BookSourceCheckGateway,
@@ -324,15 +328,19 @@ class BookSourceViewModel(
             is BookSourceIntent.Export -> exportSources(intent.uri, intent.ids)
             is BookSourceIntent.Upload -> uploadSources(intent.ids)
             is BookSourceIntent.ToggleImportItem -> updateImportItems { items ->
-                items.mapIndexed { index, item -> if (index == intent.index) item.copy(isSelected = !item.isSelected) else item }
+                toggleBookSourceImportItem(items, intent.index)
             }
 
             is BookSourceIntent.ToggleImportAll -> updateImportItems { items ->
-                items.map {
-                    it.copy(
-                        isSelected = intent.selected
-                    )
-                }
+                toggleAllBookSourceImportItems(items, intent.selected)
+            }
+
+            is BookSourceIntent.SetImportDecision -> updateImportItems { items ->
+                setBookSourceImportDecision(items, intent.index, intent.decision)
+            }
+
+            is BookSourceIntent.SetImportDecisionForAll -> updateImportItems { items ->
+                setBookSourceImportDecisionForAll(items, intent.decision)
             }
 
             is BookSourceIntent.UpdateImportItem -> updateImportItems { items ->
@@ -494,31 +502,23 @@ class BookSourceViewModel(
                         parseImportSources(reader)
                     }
                 }
-                val existingSources = if (sources.size <= 1) {
-                    sources.associate { it.bookSourceUrl to repository.getBookSource(it.bookSourceUrl) }
-                } else {
-                    repository.getAll().associateBy { it.bookSourceUrl }
-                }
+                val existingSources = repository.getAll()
+                val localReferences = localReferenceRepository.loadReferenceSummaries(
+                    existingSources.map { it.bookSourceUrl }
+                )
+                val analysis = analyzeBookSourceImport(
+                    incoming = sources,
+                    existingSources = existingSources,
+                    localReferences = localReferences,
+                )
                 val settings = otherSettingsGateway.currentSettings
                 BaseImportUiState.Success(
                     source = input,
-                    items = sources.map { source ->
-                        val old = existingSources[source.bookSourceUrl]
-                        val status = when {
-                            old == null -> ImportStatus.New
-                            source.lastUpdateTime > old.lastUpdateTime -> ImportStatus.Update
-                            else -> ImportStatus.Existing
-                        }
-                        ImportItemWrapper(
-                            data = source,
-                            oldData = old,
-                            isSelected = status != ImportStatus.Existing,
-                            status = status,
-                        )
-                    },
+                    items = buildBookSourceImportWrappers(analysis),
                     keepOriginalName = settings.importKeepName,
                     keepOriginalGroup = settings.importKeepGroup,
                     keepOriginalEnable = settings.importKeepEnable,
+                    internalDuplicateCount = analysis.internalDuplicateCount,
                 )
             }.onSuccess { importState.value = it }
                 .onFailure {
@@ -546,7 +546,7 @@ class BookSourceViewModel(
             is BookSourceImportDocument.Sources -> document.sources
             is BookSourceImportDocument.RemoteUrls -> document.urls.flatMap { readRemoteSources(it) }
         }
-        require(sources.all { it.bookSourceUrl.isNotBlank() }) {
+        require(sources.isNotEmpty()) {
             application.getString(io.legado.app.R.string.book_source_invalid_source)
         }
         return sources
@@ -588,47 +588,62 @@ class BookSourceViewModel(
 
     private fun selectImportStatus(status: ImportStatus) {
         val state = importState.value as? BaseImportUiState.Success<BookSource> ?: return
-        val matching = state.items.filter { it.status == status }
+        val matching = state.items.filter { it.status == status && it.isSelectable }
+        if (matching.isEmpty()) return
         val select = matching.any { !it.isSelected }
         importState.value = state.copy(
-            items = state.items.map { if (it.status == status) it.copy(isSelected = select) else it }
+            items = state.items.map { item ->
+                if (item.status == status && item.isSelectable) {
+                    val nextDecision = if (select) {
+                        if (item.status == ImportStatus.HostConflict && item.canKeepBoth) {
+                            BookSourceImportDecision.KeepBoth
+                        } else {
+                            BookSourceImportDecision.UseImport
+                        }
+                    } else if (item.oldData != null) {
+                        BookSourceImportDecision.KeepLocal
+                    } else {
+                        BookSourceImportDecision.Skip
+                    }
+                    item.copy(isSelected = select, decision = nextDecision)
+                } else {
+                    item
+                }
+            }
         )
     }
 
     private fun saveImportedSources() {
         val state = importState.value as? BaseImportUiState.Success<BookSource> ?: return
         launch {
-            val sources = state.items.filter { it.isSelected }.map { wrapper ->
-                wrapper.data.copy().apply {
-                    wrapper.oldData?.let { old ->
-                        if (state.keepOriginalName) bookSourceName = old.bookSourceName
-                        if (state.keepOriginalGroup) bookSourceGroup = old.bookSourceGroup
-                        if (state.keepOriginalEnable) {
-                            enabled = old.enabled
-                            enabledExplore = old.enabledExplore
-                        }
-                        customOrder = old.customOrder
-                    }
-                    state.customGroup?.let { group ->
-                        bookSourceGroup = if (state.isAddGroup) {
-                            linkedSetOf<String>().apply {
-                                bookSourceGroup?.splitNotBlank(AppPattern.splitGroupRegex)
-                                    ?.let(::addAll)
-                                add(group)
-                            }.joinToString(",")
-                        } else group
-                    }
+            when (val plan = prepareBookSourcesForSave(state)) {
+                is BookSourceSavePlan.DuplicateTargetUrls -> {
+                    _effects.tryEmit(
+                        BookSourceEffect.ShowSnackbar(
+                            application.getString(io.legado.app.R.string.import_conflict_duplicate_target)
+                        )
+                    )
+                }
+
+                is BookSourceSavePlan.Ready -> {
+                    SourceHelp.insertBookSource(*plan.sources.toTypedArray())
+                    ContentProcessor.upReplaceRules()
+                    checkGateway.refreshExpiration(plan.sources.mapTo(hashSetOf()) { it.bookSourceUrl })
+                    importState.value = BaseImportUiState.Idle
+                    _effects.tryEmit(BookSourceEffect.ImportFinished)
+                    _effects.tryEmit(
+                        BookSourceEffect.ShowSnackbar(
+                            application.getString(
+                                io.legado.app.R.string.book_source_import_summary,
+                                plan.newCount,
+                                plan.updateCount,
+                                plan.keepBothCount,
+                                plan.skippedCount,
+                            )
+                        )
+                    )
                 }
             }
-            SourceHelp.insertBookSource(*sources.toTypedArray())
-            ContentProcessor.upReplaceRules()
-            importState.value = BaseImportUiState.Idle
-            _effects.tryEmit(BookSourceEffect.ImportFinished)
-            _effects.tryEmit(
-                BookSourceEffect.ShowSnackbar(
-                    application.getString(io.legado.app.R.string.book_source_import_success)
-                )
-            )
         }
     }
 
