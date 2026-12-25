@@ -9,13 +9,17 @@ import io.legado.app.data.entities.Cache
 @Dao
 interface CacheDao {
 
-    @Query("SELECT EXISTS(SELECT 1 FROM caches WHERE `key` = :sourceUrl OR `key` = 'sourceVariable_' || :sourceUrl OR `key` LIKE 'v_' || :sourceUrl || '_%' OR `key` = 'userInfo_' || :sourceUrl OR `key` = 'loginHeader_' || :sourceUrl)")
-    fun hasSourceData(sourceUrl: String): Boolean
-
     @Query("SELECT `key` FROM caches")
     fun allKeys(): List<String>
 
-    @Query("SELECT * FROM caches WHERE `key` = :sourceUrl OR `key` = 'sourceVariable_' || :sourceUrl OR `key` LIKE 'v_' || :sourceUrl || '_%' OR `key` = 'userInfo_' || :sourceUrl OR `key` = 'loginHeader_' || :sourceUrl")
+    @Query(
+        "SELECT * FROM caches WHERE `key` = :sourceUrl " +
+            "OR `key` = 'sourceVariable_' || :sourceUrl " +
+            "OR (substr(`key`, 1, length('v_' || :sourceUrl || '_')) = 'v_' || :sourceUrl || '_' " +
+            "AND length(`key`) > length('v_' || :sourceUrl || '_')) " +
+            "OR `key` = 'userInfo_' || :sourceUrl " +
+            "OR `key` = 'loginHeader_' || :sourceUrl"
+    )
     fun getSourceData(sourceUrl: String): List<Cache>
 
     @Query("select * from caches where `key` = :key")
@@ -34,7 +38,8 @@ interface CacheDao {
     fun delete(key: String)
 
     @Query(
-        """delete from caches where `key` like 'v_' || :key || '_%'
+        """delete from caches where (substr(`key`, 1, length('v_' || :key || '_')) = 'v_' || :key || '_'
+        and length(`key`) > length('v_' || :key || '_'))
         or `key` = 'userInfo_' || :key
         or `key` = 'loginHeader_' || :key
         or `key` = 'sourceVariable_' || :key"""

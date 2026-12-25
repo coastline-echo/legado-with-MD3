@@ -33,6 +33,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.res.stringArrayResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.toggleableState
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.legado.app.R
@@ -40,6 +45,7 @@ import io.legado.app.ui.theme.LegadoTheme
 import io.legado.app.ui.widget.components.AppFloatingActionButton
 import io.legado.app.ui.widget.components.AppScaffold
 import io.legado.app.ui.widget.components.AppTextField
+import io.legado.app.ui.widget.components.button.series.SmallPlainButton
 import io.legado.app.ui.widget.components.card.GlassCard
 import io.legado.app.ui.widget.components.card.TextCard
 import io.legado.app.ui.widget.components.card.resolveBaseCardShape
@@ -69,6 +75,7 @@ import kotlinx.collections.immutable.toImmutableList
 fun BookSourceEditScreen(
     state: BookSourceEditUiState,
     onIntent: (BookSourceEditIntent) -> Unit,
+    onRetryLoad: () -> Unit = {},
 ) {
     BackHandler(enabled = state.dirty) {
         onIntent(BookSourceEditIntent.RequestBack)
@@ -89,6 +96,7 @@ fun BookSourceEditScreen(
             tabs.getOrNull(page)?.let { onIntent(BookSourceEditIntent.SelectTab(it)) }
         }
     }
+    val canInteract = !state.loading && state.errorMessage == null
     AppScaffold(
         modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
         topBar = {
@@ -104,31 +112,37 @@ fun BookSourceEditScreen(
                         })
                     },
                     actions = {
-                        TopBarActionButton(
-                            onClick = { onIntent(BookSourceEditIntent.SaveAndDebug) },
-                            imageVector = Icons.Default.BugReport,
-                            contentDescription = stringResource(R.string.debug_source),
-                        )
-                        BookSourceEditMenu(state, onIntent)
+                        if (canInteract) {
+                            TopBarActionButton(
+                                onClick = { onIntent(BookSourceEditIntent.SaveAndDebug) },
+                                imageVector = Icons.Default.BugReport,
+                                contentDescription = stringResource(R.string.debug_source),
+                            )
+                            BookSourceEditMenu(state, onIntent)
+                        }
                     },
                 )
-                AppTabRow(
-                    tabTitles = BookSourceEditTab.entries.map { stringResource(it.titleRes) },
-                    selectedTabIndex = state.selectedTab.ordinal,
-                    onTabSelected = { page ->
-                        onIntent(BookSourceEditIntent.SelectTab(tabs[page]))
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalPadding = 12.dp,
-                )
+                if (canInteract) {
+                    AppTabRow(
+                        tabTitles = BookSourceEditTab.entries.map { stringResource(it.titleRes) },
+                        selectedTabIndex = state.selectedTab.ordinal,
+                        onTabSelected = { page ->
+                            onIntent(BookSourceEditIntent.SelectTab(tabs[page]))
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalPadding = 12.dp,
+                    )
+                }
             }
         },
         floatingActionButton = {
-            AppFloatingActionButton(
-                onClick = { onIntent(BookSourceEditIntent.Save) },
-                tooltipText = stringResource(R.string.action_save),
-                icon = Icons.Default.Save,
-            )
+            if (canInteract && !state.saving) {
+                AppFloatingActionButton(
+                    onClick = { onIntent(BookSourceEditIntent.Save) },
+                    tooltipText = stringResource(R.string.action_save),
+                    icon = Icons.Default.Save,
+                )
+            }
         },
     ) { padding ->
         when {
@@ -151,11 +165,26 @@ fun BookSourceEditScreen(
                         .padding(horizontal = 24.dp),
                     contentAlignment = Alignment.Center,
                 ) {
-                    AppText(
-                        text = state.errorMessage,
-                        style = LegadoTheme.typography.bodyLarge,
-                        color = LegadoTheme.colorScheme.error,
-                    )
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        AppText(
+                            text = state.errorMessage,
+                            style = LegadoTheme.typography.bodyLarge,
+                            color = LegadoTheme.colorScheme.error,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            SmallPlainButton(
+                                text = stringResource(R.string.back),
+                                onClick = { onIntent(BookSourceEditIntent.DiscardChanges) },
+                            )
+                            SmallPlainButton(
+                                text = stringResource(R.string.retry),
+                                onClick = onRetryLoad,
+                            )
+                        }
+                    }
                 }
             }
 
@@ -360,7 +389,14 @@ fun SourceEditOptionCard(
     checked: Boolean? = null,
 ) {
     GlassCard(
-        modifier = modifier,
+        modifier = if (checked != null) {
+            modifier.semantics {
+                role = Role.Switch
+                toggleableState = ToggleableState(checked)
+            }
+        } else {
+            modifier
+        },
         onClick = onClick
     ) {
         Row(

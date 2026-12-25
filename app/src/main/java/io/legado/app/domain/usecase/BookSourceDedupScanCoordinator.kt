@@ -5,17 +5,29 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.util.concurrent.atomic.AtomicLong
+
+enum class BookSourceDedupScanOutcome {
+    Completed,
+    Cancelled,
+    Failed,
+    Discarded,
+}
 
 data class BookSourceDedupScanCoordinatorState(
     val isScanning: Boolean = false,
     val progress: BookSourceScanProgress? = null,
-    val partialGroups: List<BookSourceCandidateGroup> = emptyList(),
-    val lastCompletedGroups: List<BookSourceCandidateGroup>? = null,
-    val lastError: String? = null,
+    val partialGroups: List<PersistedBookSourceDedupGroup> = emptyList(),
+    val lastOutcome: BookSourceDedupScanOutcome? = null,
     val version: Long = 0L,
 )
 
@@ -30,59 +42,77 @@ class BookSourceDedupScanCoordinator(
     private val _state = MutableStateFlow(BookSourceDedupScanCoordinatorState())
     val state = _state.asStateFlow()
 
+    private val _errors = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    val errors = _errors.asSharedFlow()
+
+    private val coordinatorMutex = Mutex()
+    private val runIdCounter = AtomicLong(0L)
     private var scanJob: Job? = null
 
     fun startScan(resumeFromCheckpoint: Boolean = true) {
-        if (scanJob?.isActive == true) return
-        _state.update {
-            it.copy(
-                isScanning = true,
-                progress = BookSourceScanProgress(BookSourceScanPhase.Indexing, 0, 0),
-                partialGroups = emptyList(),
-                lastError = null,
-            )
-        }
-        scanJob = scope.launch {
-            runCatching {
-                runner.run(
-                    resumeFromCheckpoint = resumeFromCheckpoint,
-                    onProgress = { progress ->
-                        _state.update { it.copy(progress = progress) }
-                    },
-                    onPartialGroups = { partial ->
-                        _state.update { it.copy(partialGroups = partial) }
-                    },
-                )
-            }.onSuccess { groups ->
+        scope.launch {
+            coordinatorMutex.withLock {
+                if (scanJob?.isActive == true) return@withLock
+                scanJob?.cancelAndJoin()
+                val runId = runIdCounter.incrementAndGet()
                 _state.update {
                     it.copy(
-                        isScanning = false,
-                        progress = null,
+                        isScanning = true,
+                        progress = BookSourceScanProgress(BookSourceScanPhase.Indexing, 0, 0),
                         partialGroups = emptyList(),
-                        lastCompletedGroups = groups,
-                        lastError = null,
-                        version = it.version + 1,
                     )
                 }
-            }.onFailure { error ->
-                if (error is CancellationException) {
-                    _state.update {
-                        it.copy(
-                            isScanning = false,
-                            progress = null,
-                            partialGroups = emptyList(),
-                            version = it.version + 1,
+                scanJob = scope.launch {
+                    runCatching {
+                        runner.run(
+                            resumeFromCheckpoint = resumeFromCheckpoint,
+                            onProgress = { progress ->
+                                if (runIdCounter.get() == runId) {
+                                    _state.update { it.copy(progress = progress) }
+                                }
+                            },
+                            onPartialGroups = { partial ->
+                                if (runIdCounter.get() == runId) {
+                                    _state.update { it.copy(partialGroups = partial) }
+                                }
+                            },
                         )
-                    }
-                } else {
-                    _state.update {
-                        it.copy(
-                            isScanning = false,
-                            progress = null,
-                            partialGroups = emptyList(),
-                            lastError = error.localizedMessage ?: error.javaClass.simpleName,
-                            version = it.version + 1,
-                        )
+                    }.onSuccess {
+                        if (runIdCounter.get() == runId) {
+                            _state.update {
+                                it.copy(
+                                    isScanning = false,
+                                    progress = null,
+                                    partialGroups = emptyList(),
+                                    lastOutcome = BookSourceDedupScanOutcome.Completed,
+                                    version = it.version + 1,
+                                )
+                            }
+                        }
+                    }.onFailure { error ->
+                        if (runIdCounter.get() != runId) return@onFailure
+                        if (error is CancellationException) {
+                            _state.update {
+                                it.copy(
+                                    isScanning = false,
+                                    progress = null,
+                                    partialGroups = emptyList(),
+                                    lastOutcome = BookSourceDedupScanOutcome.Cancelled,
+                                    version = it.version + 1,
+                                )
+                            }
+                        } else {
+                            _state.update {
+                                it.copy(
+                                    isScanning = false,
+                                    progress = null,
+                                    partialGroups = emptyList(),
+                                    lastOutcome = BookSourceDedupScanOutcome.Failed,
+                                    version = it.version + 1,
+                                )
+                            }
+                            _errors.tryEmit(error.localizedMessage ?: error.javaClass.simpleName)
+                        }
                     }
                 }
             }
@@ -90,12 +120,26 @@ class BookSourceDedupScanCoordinator(
     }
 
     fun cancelScan() {
-        scanJob?.cancel()
+        val currentJob = scanJob
+        currentJob?.cancel()
+        scope.launch {
+            coordinatorMutex.withLock {
+                currentJob?.join()
+            }
+        }
     }
 
     suspend fun discardCheckpoint() {
-        runner.discardCheckpoint()
-        _state.update { it.copy(version = it.version + 1) }
+        coordinatorMutex.withLock {
+            scanJob?.cancelAndJoin()
+            runner.discardCheckpoint()
+            _state.update {
+                it.copy(
+                    lastOutcome = BookSourceDedupScanOutcome.Discarded,
+                    version = it.version + 1,
+                )
+            }
+        }
     }
 
     suspend fun loadPersisted(): PersistedBookSourceDedupScan? = runner.loadPersisted()

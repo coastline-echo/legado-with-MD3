@@ -4222,4 +4222,18 @@
     <string name="book_source_delete_conflict_keys">Conflicting keys: %1$s</string>
     <string name="book_source_delete_missing_target">Missing valid migration target source</string>
     <string name="book_source_delete_book_migration_failed">%1$d books failed to migrate; deletion aborted</string>
+    <string name="book_source_import_preview_summary">Total %1$d · New %2$d · Update %3$d · Conflict %4$d · Selected %5$d</string>
+    <string name="book_source_edit_url_exists">A book source with this address already exists</string>
+    <string name="book_source_variable_comment_hint">Source variables can be read via source.getVariable() in JS</string>
+    <string name="empty_clipboard">Clipboard is empty</string>
+    <string name="book_source_delete_cookie_delete">Delete non-shared cookies</string>
+    <string name="book_source_delete_cookie_strategy_label">Cookie handling</string>
+    <string name="book_source_delete_unknown_cache">Delete unowned cache entries referencing source</string>
+    <string name="book_source_delete_file_cache_summary">Book chapter cache: %1$d folders (%2$s)</string>
+    <string name="book_source_delete_no_target_hint">No other source is available as a migration target; you can only delete directly</string>
+    <string name="book_source_delete_data_conflict_reason">Target has conflicting data keys; enable overwrite to retry</string>
+    <string name="book_source_delete_aborted_reason">Batch migration aborted</string>
+    <string name="book_source_delete_executing">Migrating and deleting…</string>
+    <string name="book_source_dedup_extra_evidence">Extra evidence: %1$s</string>
+    <string name="book_source_dedup_toggle_enable">Toggle %1$s</string>
 </resources>

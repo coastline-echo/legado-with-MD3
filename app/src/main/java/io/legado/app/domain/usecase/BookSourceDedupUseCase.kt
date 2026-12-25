@@ -4,6 +4,14 @@ import io.legado.app.data.dao.BookSourceCheckRecordDao
 import io.legado.app.data.repository.BookSourceLocalReferenceRepository
 import io.legado.app.data.repository.BookSourceRepository
 import io.legado.app.data.repository.toSnapshot
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+/** 单次去重扫描的完整输出与对应书源快照签名，避免签名与数据读取之间发生 TOCTOU 竞态。 */
+data class BookSourceDedupScanResult(
+    val groups: List<BookSourceCandidateGroup>,
+    val sourceSignature: String,
+)
 
 /**
  * 书源去重扫描领域用例：
@@ -14,18 +22,26 @@ class BookSourceDedupUseCase(
     private val checkRecordDao: BookSourceCheckRecordDao,
     private val localReferenceRepository: BookSourceLocalReferenceRepository,
 ) {
-    suspend fun computeSignature(): String =
+    suspend fun computeSignature(): String = withContext(Dispatchers.Default) {
         BookSourceDedupAnalyzer.computeSourceSignature(bookSourceRepository.getAll())
+    }
 
-    suspend fun scan(
+    suspend fun scanWithSignature(
         checkpoint: BookSourceScanCheckpoint? = null,
         onCheckpoint: suspend (BookSourceScanCheckpoint) -> Unit = {},
         onPartialGroups: suspend (List<BookSourceCandidateGroup>) -> Unit = {},
         onProgress: suspend (BookSourceScanProgress) -> Unit = {},
-    ): List<BookSourceCandidateGroup> {
-        val sources = bookSourceRepository.getAll()
-        if (sources.isEmpty()) return emptyList()
-        val recordsByUrl = checkRecordDao.getAll().associateBy { it.sourceUrl }
+    ): BookSourceDedupScanResult {
+        val sources = withContext(Dispatchers.IO) { bookSourceRepository.getAll() }
+        val signature = withContext(Dispatchers.Default) {
+            BookSourceDedupAnalyzer.computeSourceSignature(sources)
+        }
+        if (sources.isEmpty()) {
+            return BookSourceDedupScanResult(groups = emptyList(), sourceSignature = signature)
+        }
+        val recordsByUrl = withContext(Dispatchers.IO) {
+            checkRecordDao.getAll().associateBy { it.sourceUrl }
+        }
         val referencesByUrl = localReferenceRepository.loadReferenceSummaries(
             sources.map { it.bookSourceUrl }
         )
@@ -39,12 +55,27 @@ class BookSourceDedupUseCase(
                 hasVariablesOrCache = ref?.hasVariablesOrCache == true,
             )
         }
-        return BookSourceDedupAnalyzer.analyze(
-            inputs = inputs,
-            checkpoint = checkpoint,
-            onCheckpoint = onCheckpoint,
-            onPartialGroups = onPartialGroups,
-            onProgress = onProgress,
-        )
+        val groups = withContext(Dispatchers.Default) {
+            BookSourceDedupAnalyzer.analyze(
+                inputs = inputs,
+                checkpoint = checkpoint,
+                onCheckpoint = onCheckpoint,
+                onPartialGroups = onPartialGroups,
+                onProgress = onProgress,
+            )
+        }
+        return BookSourceDedupScanResult(groups = groups, sourceSignature = signature)
     }
+
+    suspend fun scan(
+        checkpoint: BookSourceScanCheckpoint? = null,
+        onCheckpoint: suspend (BookSourceScanCheckpoint) -> Unit = {},
+        onPartialGroups: suspend (List<BookSourceCandidateGroup>) -> Unit = {},
+        onProgress: suspend (BookSourceScanProgress) -> Unit = {},
+    ): List<BookSourceCandidateGroup> = scanWithSignature(
+        checkpoint = checkpoint,
+        onCheckpoint = onCheckpoint,
+        onPartialGroups = onPartialGroups,
+        onProgress = onProgress,
+    ).groups
 }

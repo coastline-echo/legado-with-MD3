@@ -32,10 +32,12 @@ private val REQUEST_WITHOUT_UA_REGEX = Regex("#requestWithoutUA$", RegexOption.I
 private val STATUS_SUFFIX_REGEX = Regex("(?:已校验|已验证|已整理)$")
 
 /** 识别不能作为书源地址保存的正则式地址写法。 */
-fun isInvalidBookSourceImportPattern(value: String): Boolean =
-    INVALID_PATTERN_REGEX.containsMatchIn(value) ||
-        value.contains("(?!") ||
-        value.contains(".*")
+fun isInvalidBookSourceImportPattern(value: String): Boolean {
+    val trimmed = value.trimStart()
+    return INVALID_PATTERN_REGEX.containsMatchIn(trimmed) ||
+        trimmed.contains("(?!") ||
+        trimmed.contains(".*")
+}
 
 /** 普通自定义书源主键，不参与 URL 规范化但可作为稳定存储键。 */
 fun isCustomBookSourceKey(value: String): Boolean {
@@ -71,9 +73,8 @@ fun normalizeBookSourceIdentity(value: String): BookSourceUrlIdentity? {
     val scheme = uri.scheme?.lowercase(Locale.ROOT)?.takeIf(String::isNotEmpty) ?: return null
     val host = normalizeUriHost(uri) ?: return null
     val defaultPort = defaultPortForScheme(scheme)
-    val rawPort = uri.port
-    if (rawPort > 65535) return null
-    val effectivePort = rawPort.takeIf { it in 1..65535 } ?: defaultPort
+    val explicitPort = resolveExplicitPort(uri) ?: return null
+    val effectivePort = if (explicitPort == -1) defaultPort else explicitPort
 
     val authorityHost = if (host.contains(':')) "[$host]" else host
     val accessSite = buildString {
@@ -176,4 +177,27 @@ private fun defaultPortForScheme(scheme: String): Int? = when (scheme) {
     "http" -> 80
     "https" -> 443
     else -> null
+}
+
+/**
+ * 解析显式端口号；未指定返回 `-1`，合法范围返回 `1..65535`，非法或 `:0` 返回 `null`。
+ * 兼容 Java `URI` 对 IDN / 下划线主机将 `uri.port` 退化为 `-1` 的情况。
+ */
+private fun resolveExplicitPort(uri: URI): Int? {
+    val uriPort = uri.port
+    if (uriPort > 65535 || uriPort == 0) return null
+    if (uriPort in 1..65535) return uriPort
+    if (uri.host != null) return -1
+    val authority = uri.rawAuthority?.substringAfterLast('@') ?: return -1
+    val portText = if (authority.startsWith('[')) {
+        val close = authority.indexOf(']')
+        if (close < 0) return -1
+        authority.substring(close + 1).takeIf { it.startsWith(':') }?.substring(1)
+    } else {
+        val colon = authority.lastIndexOf(':')
+        if (colon < 0) null else authority.substring(colon + 1)
+    } ?: return -1
+    if (portText.isEmpty()) return -1
+    val parsed = portText.toIntOrNull() ?: return null
+    return parsed.takeIf { it in 1..65535 }
 }

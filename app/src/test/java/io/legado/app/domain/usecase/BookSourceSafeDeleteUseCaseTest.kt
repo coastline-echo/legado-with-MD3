@@ -157,13 +157,19 @@ class BookSourceSafeDeleteUseCaseTest {
             Cache(key = "sourceVariable_$targetUrl", value = "new-secret"),
         )
 
-        // 1. 缺少有效目标时不执行删除
+        val bookSourceUrl = "https://with-book.example.com"
+        db.bookSourceDao.insert(BookSource(bookSourceUrl = bookSourceUrl, bookSourceName = "有书源"))
+        db.bookDao.insert(
+            Book(bookUrl = "book-old-1", origin = bookSourceUrl, name = "在读书", author = "作者")
+        )
+
+        // 1. 有关联书籍但缺少有效目标时不执行删除
         val missingTarget = safeDeleteUseCase.migrateAndDelete(
-            sourceUrls = setOf(oldUrl),
-            targetsBySource = mapOf(oldUrl to null),
+            sourceUrls = setOf(bookSourceUrl),
+            targetsBySource = mapOf(bookSourceUrl to null),
         )
         assertFalse(missingTarget.single().deleted)
-        assertNotNull(db.bookSourceDao.getBookSource(oldUrl))
+        assertNotNull(db.bookSourceDao.getBookSource(bookSourceUrl))
 
         // 2. 存在键冲突且未允许覆写时，保留原源并上报冲突键
         val conflictOutcomes = safeDeleteUseCase.migrateAndDelete(
@@ -186,5 +192,72 @@ class BookSourceSafeDeleteUseCaseTest {
         assertNull(db.bookSourceDao.getBookSource(oldUrl))
         assertNull(db.bookSourceCheckRecordDao.get(oldUrl))
         assertEquals("old-secret", db.cacheDao.get("sourceVariable_$targetUrl")?.value)
+    }
+
+    @Test
+    fun `mixed batch with zero-book source succeeds and permanent deadline stays zero on merge`() = runBlocking {
+        val oldUrl = "https://old-mix.example.com"
+        val zeroBookUrl = "https://zero-mix.example.com"
+        val targetUrl = "https://target-mix.example.com"
+        db.bookSourceDao.insert(
+            BookSource(bookSourceUrl = oldUrl, bookSourceName = "旧源"),
+            BookSource(bookSourceUrl = zeroBookUrl, bookSourceName = "零书源"),
+            BookSource(bookSourceUrl = targetUrl, bookSourceName = "目标源"),
+        )
+        // 目标源存在永久登录缓存 deadline = 0L，待迁移源存在有限过期缓存 deadline > 0 且无重叠键
+        db.cacheDao.insert(
+            Cache(key = "sourceVariable_$targetUrl", value = """{"b":"2"}""", deadline = 0L),
+            Cache(key = "sourceVariable_$oldUrl", value = """{"a":"1"}""", deadline = System.currentTimeMillis() + 60_000L),
+        )
+        // 另一存活源下的未知缓存（包含 oldUrl 字符串但属于存活源）不得被误删
+        val survivorUrl = "$oldUrl/v2"
+        db.bookSourceDao.insert(BookSource(bookSourceUrl = survivorUrl, bookSourceName = "存活源"))
+        db.cacheDao.insert(Cache(key = "sourceVariable_$survivorUrl", value = "keep-me"))
+
+        val outcomes = safeDeleteUseCase.migrateAndDelete(
+            sourceUrls = setOf(oldUrl, zeroBookUrl),
+            targetsBySource = mapOf(oldUrl to targetUrl, zeroBookUrl to null),
+            deleteUnknownCache = true,
+        )
+        assertTrue(outcomes.all { it.deleted })
+        assertNull(db.bookSourceDao.getBookSource(oldUrl))
+        assertNull(db.bookSourceDao.getBookSource(zeroBookUrl))
+        assertEquals(0L, db.cacheDao.get("sourceVariable_$targetUrl")?.deadline)
+        assertEquals("keep-me", db.cacheDao.get("sourceVariable_$survivorUrl")?.value)
+    }
+
+    @Test
+    fun `cookie delete protects shared domain cookie used by target and copy preserves target cookie`() = runBlocking {
+        val oldUrl = "https://a.cookie-share.example.com/s1"
+        val targetUrl = "https://b.cookie-share.example.com/s2"
+        db.bookSourceDao.insert(
+            BookSource(bookSourceUrl = oldUrl, bookSourceName = "旧源"),
+            BookSource(bookSourceUrl = targetUrl, bookSourceName = "目标源"),
+        )
+        db.cookieDao.insert(
+            Cookie(url = "cookie-share.example.com", cookie = "target-session=1"),
+            Cookie(url = oldUrl, cookie = "old-session=2"),
+        )
+
+        // 1. Copy 且 overwriteDataConflicts = false 时不覆盖已存在的目标域名 Cookie
+        val copyOutcomes = safeDeleteUseCase.migrateAndDelete(
+            sourceUrls = setOf(oldUrl),
+            targetsBySource = mapOf(oldUrl to targetUrl),
+            cookieDecision = CookieMigrationDecision.Copy,
+            overwriteDataConflicts = false,
+        )
+        assertTrue(copyOutcomes.single().deleted)
+        assertEquals("target-session=1", db.cookieDao.get("cookie-share.example.com")?.cookie)
+
+        // 2. Delete 时若目标源仍存活且同域，不得删除共享域名 Cookie
+        val old2Url = "https://c.cookie-share.example.com/s3"
+        db.bookSourceDao.insert(BookSource(bookSourceUrl = old2Url, bookSourceName = "旧源2"))
+        val deleteOutcomes = safeDeleteUseCase.migrateAndDelete(
+            sourceUrls = setOf(old2Url),
+            targetsBySource = mapOf(old2Url to targetUrl),
+            cookieDecision = CookieMigrationDecision.Delete,
+        )
+        assertTrue(deleteOutcomes.single().deleted)
+        assertEquals("target-session=1", db.cookieDao.get("cookie-share.example.com")?.cookie)
     }
 }

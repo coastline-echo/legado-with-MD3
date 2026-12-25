@@ -8,6 +8,7 @@ import io.legado.app.data.repository.BookSourceLocalReferenceRepository
 import io.legado.app.data.repository.BookSourceRepository
 import io.legado.app.data.repository.DefaultBookSourceDedupScanRepository
 import io.legado.app.support.InMemoryAppDatabaseFixture
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -116,5 +117,36 @@ class BookSourceDedupScanRunnerTest {
         )
         runner.discardCheckpoint()
         assertNull(scanRepository.get())
+    }
+
+    @Test
+    fun `persisted dto omits full BookSource rules and coordinator handles cancel-restart cleanly`() = runBlocking {
+        val sourceA = BookSource(
+            bookSourceUrl = "https://slim-a.example.com",
+            bookSourceName = "SlimA",
+            jsLib = "function veryLargeJsPayload(){ return 'secret'; }",
+        )
+        val sourceB = BookSource(
+            bookSourceUrl = "https://slim-a.example.com/",
+            bookSourceName = "SlimB",
+        )
+        db.bookSourceDao.insert(sourceA, sourceB)
+
+        val groups = runner.run(resumeFromCheckpoint = false)
+        assertEquals(1, groups.size)
+        val rawRecord = scanRepository.get()!!
+        val decodedJson = io.legado.app.data.repository.decodeBookSourceDedupScanJson(rawRecord.resultJson!!)
+        assertFalse(decodedJson.contains("veryLargeJsPayload"))
+
+        val coordinator = BookSourceDedupScanCoordinator(runner)
+        coordinator.startScan(resumeFromCheckpoint = false)
+        coordinator.cancelScan()
+        coordinator.startScan(resumeFromCheckpoint = false)
+        val completed = kotlinx.coroutines.withTimeout(5_000) {
+            coordinator.state.first {
+                !it.isScanning && it.lastOutcome == BookSourceDedupScanOutcome.Completed
+            }
+        }
+        assertEquals(BookSourceDedupScanOutcome.Completed, completed.lastOutcome)
     }
 }

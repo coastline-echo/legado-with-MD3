@@ -8,6 +8,7 @@ import com.google.gson.JsonParser
 import io.legado.app.R
 import io.legado.app.data.entities.BookSource
 import io.legado.app.data.repository.BookSourceRepository
+import io.legado.app.domain.gateway.BookSourceCheckGateway
 import io.legado.app.exception.NoStackTraceException
 import io.legado.app.help.ConcurrentRateLimiter.Companion.concurrentRecordMap
 import io.legado.app.help.RuleComplete
@@ -27,6 +28,7 @@ import io.legado.app.utils.isAbsUrl
 import io.legado.app.utils.isJsonArray
 import io.legado.app.utils.isJsonObject
 import io.legado.app.utils.jsonPath
+import kotlinx.collections.immutable.persistentMapOf
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.collections.immutable.toImmutableMap
 import kotlinx.coroutines.Dispatchers
@@ -42,6 +44,7 @@ import kotlinx.coroutines.withContext
 class BookSourceEditViewModel(
     private val application: Application,
     private val repository: BookSourceRepository,
+    private val checkGateway: BookSourceCheckGateway? = null,
 ) : ViewModel() {
     private val _uiState = MutableStateFlow(BookSourceEditUiState())
     val uiState = _uiState.asStateFlow()
@@ -52,10 +55,12 @@ class BookSourceEditViewModel(
     private var draftJson = JsonObject()
     private var baselineJson = ""
     private var loadJob: Job? = null
+    private var hasInitializedLoad = false
+    private var loadedRouteKey: String? = null
 
     fun onIntent(intent: BookSourceEditIntent) {
         when (intent) {
-            is BookSourceEditIntent.Load -> load(intent.sourceUrl)
+            is BookSourceEditIntent.Load -> load(intent.sourceUrl, intent.forceReload)
             is BookSourceEditIntent.SelectTab -> selectTab(intent.tab)
             is BookSourceEditIntent.UpdateField -> updateField(intent.path, intent.value)
             is BookSourceEditIntent.SetEnabled -> updateFlags { copy(enabled = intent.value) }
@@ -66,15 +71,11 @@ class BookSourceEditViewModel(
             is BookSourceEditIntent.SetSourceType -> updateFlags { copy(bookSourceType = intent.value) }
             is BookSourceEditIntent.ImportText -> importText(intent.text)
             BookSourceEditIntent.ToggleAutoComplete -> _uiState.update { it.copy(autoComplete = !it.autoComplete) }
-            BookSourceEditIntent.Save -> save(BookSourceEditEffect::Finish)
-            BookSourceEditIntent.SaveAndDebug -> save { BookSourceEditEffect.OpenDebug(it) }
-            BookSourceEditIntent.SaveAndLogin -> save { BookSourceEditEffect.OpenLogin(it) }
+            BookSourceEditIntent.Save -> save { BookSourceEditEffect.Finish(it.bookSourceUrl) }
+            BookSourceEditIntent.SaveAndDebug -> save { BookSourceEditEffect.OpenDebug(it.bookSourceUrl) }
+            BookSourceEditIntent.SaveAndLogin -> save { BookSourceEditEffect.OpenLogin(it.bookSourceUrl) }
             BookSourceEditIntent.SaveAndSearch -> save {
-                BookSourceEditEffect.OpenSearch(
-                    GSON.toJson(
-                        currentSource()
-                    )
-                )
+                BookSourceEditEffect.OpenSearch(GSON.toJson(it))
             }
 
             BookSourceEditIntent.Copy -> _effects.tryEmit(
@@ -98,7 +99,7 @@ class BookSourceEditViewModel(
             BookSourceEditIntent.ShowLog -> _uiState.update { it.copy(activeSheet = BookSourceEditSheet.Log) }
             BookSourceEditIntent.ShowHelp -> showHelp()
             BookSourceEditIntent.DismissSheet -> _uiState.update { it.copy(activeSheet = null) }
-            BookSourceEditIntent.SaveAndSetVariable -> save { BookSourceEditEffect.OpenVariable(it) }
+            BookSourceEditIntent.SaveAndSetVariable -> save { BookSourceEditEffect.OpenVariable(it.bookSourceUrl) }
             is BookSourceEditIntent.UpdateVariable -> updateVariable(intent.value)
             BookSourceEditIntent.SaveVariable -> saveVariable()
             BookSourceEditIntent.RequestBack -> if (_uiState.value.dirty) {
@@ -114,26 +115,38 @@ class BookSourceEditViewModel(
         }
     }
 
-    private fun load(sourceUrl: String?) {
+    private fun load(sourceUrl: String?, forceReload: Boolean = false) {
+        val normalizedKey = sourceUrl?.takeIf { it.isNotBlank() }
+        if (!forceReload && hasInitializedLoad && loadedRouteKey == normalizedKey) {
+            return
+        }
+        loadedRouteKey = normalizedKey
         loadJob?.cancel()
         loadJob = viewModelScope.launch(Dispatchers.IO) {
             _uiState.update { it.copy(loading = true, errorMessage = null) }
             val result = runCatching {
-                if (sourceUrl.isNullOrBlank()) {
+                if (normalizedKey == null) {
                     BookSource()
                 } else {
-                    repository.getBookSource(sourceUrl)
+                    repository.getBookSource(normalizedKey)
                         ?: error(application.getString(R.string.book_source_edit_load_failed))
                 }
             }
             withContext(Dispatchers.Main) {
                 result.onSuccess { source ->
+                    hasInitializedLoad = true
                     applySource(source, asOriginal = true)
-                    if (sourceUrl == null) originalSource = null
+                    if (normalizedKey == null) originalSource = null
                 }.onFailure { error ->
+                    hasInitializedLoad = false
+                    originalSource = null
+                    draftJson = JsonObject()
+                    baselineJson = ""
                     _uiState.update {
                         it.copy(
                             loading = false,
+                            fieldGroups = persistentMapOf(),
+                            dirty = false,
                             errorMessage = error.localizedMessage?.takeIf(String::isNotBlank)
                                 ?: application.getString(R.string.book_source_edit_load_failed),
                         )
@@ -229,40 +242,56 @@ class BookSourceEditViewModel(
         }
     }
 
-    private fun save(effect: (String) -> BookSourceEditEffect) =
+    private fun save(effect: (BookSource) -> BookSourceEditEffect) {
+        val currentState = _uiState.value
+        if (currentState.saving || currentState.loading || currentState.errorMessage != null) return
+        val sourceSnapshot = currentSource(currentState)
+        val oldSnapshot = originalSource
+        _uiState.update { it.copy(saving = true) }
         viewModelScope.launch(Dispatchers.IO) {
-            _uiState.update { it.copy(saving = true) }
             runCatching {
-                val source = currentSource()
-            if (source.bookSourceUrl.isBlank() || source.bookSourceName.isBlank()) {
-                throw NoStackTraceException(application.getString(R.string.non_null_name_url))
-            }
-                val old = originalSource ?: BookSource()
-                if (!source.equal(old)) {
-                    source.lastUpdateTime = System.currentTimeMillis()
-                    if (old.exploreUrl != source.exploreUrl) old.clearExploreKindsCache()
-                    if (old.jsLib != source.jsLib) SharedJsScope.remove(old.jsLib)
+                if (sourceSnapshot.bookSourceUrl.isBlank() || sourceSnapshot.bookSourceName.isBlank()) {
+                    throw NoStackTraceException(application.getString(R.string.non_null_name_url))
                 }
-                val oldSource = originalSource
-                // 修改主键地址时先写入新书源，确认写入成功后再删除旧书源，避免写入失败丢源；
-                // 同一主键直接覆盖写入，不再先删后插。
-                repository.insert(source)
-                if (oldSource != null && oldSource.bookSourceUrl != source.bookSourceUrl) {
-                    SourceHelp.deleteBookSource(oldSource.bookSourceUrl)
+                val isNewOrRenamed = oldSnapshot == null ||
+                    oldSnapshot.bookSourceUrl != sourceSnapshot.bookSourceUrl
+                if (isNewOrRenamed && repository.has(sourceSnapshot.bookSourceUrl)) {
+                    throw NoStackTraceException(
+                        application.getString(R.string.book_source_edit_url_exists)
+                    )
                 }
-                concurrentRecordMap.remove(source.bookSourceUrl)
-                originalSource = source
-                baselineJson = GSON.toJson(source)
-                source.bookSourceUrl
-            }.onSuccess { url ->
-                _uiState.update { it.copy(saving = false, dirty = false) }
-                when (val next = effect(url)) {
+                val old = oldSnapshot ?: BookSource()
+                if (!sourceSnapshot.equal(old)) {
+                    sourceSnapshot.lastUpdateTime = System.currentTimeMillis()
+                    if (old.exploreUrl != sourceSnapshot.exploreUrl) old.clearExploreKindsCache()
+                    if (old.jsLib != sourceSnapshot.jsLib) SharedJsScope.remove(old.jsLib)
+                }
+                // 修改主键地址时先写入新书源，确认写入成功后再删除旧书源并清理旧检测记录，避免写入失败丢源
+                repository.insert(sourceSnapshot)
+                if (oldSnapshot != null && oldSnapshot.bookSourceUrl != sourceSnapshot.bookSourceUrl) {
+                    SourceHelp.deleteBookSource(oldSnapshot.bookSourceUrl)
+                    checkGateway?.clearResults(setOf(oldSnapshot.bookSourceUrl))
+                }
+                concurrentRecordMap.remove(sourceSnapshot.bookSourceUrl)
+                sourceSnapshot
+            }.onSuccess { savedSource ->
+                withContext(Dispatchers.Main) {
+                    applySource(savedSource, asOriginal = true)
+                    _uiState.update { it.copy(saving = false, dirty = false) }
+                }
+                when (val next = effect(savedSource)) {
                     is BookSourceEditEffect.OpenVariable -> showVariable(next.sourceUrl)
                     else -> _effects.emit(next)
                 }
             }.onFailure { error ->
                 _uiState.update { it.copy(saving = false) }
-                _effects.emit(BookSourceEditEffect.ShowMessage(error.localizedMessage ?: "Error"))
+                _effects.emit(
+                    BookSourceEditEffect.ShowMessage(
+                        error.localizedMessage?.takeIf(String::isNotBlank)
+                            ?: application.getString(R.string.error)
+                    )
+                )
+            }
         }
     }
 
@@ -276,7 +305,7 @@ class BookSourceEditViewModel(
                         key = source.getKey(),
                         value = source.getVariable().orEmpty(),
                         comment = source.getDisplayVariableComment(
-                            "源变量可在js中通过source.getVariable()获取"
+                            application.getString(R.string.book_source_variable_comment_hint)
                         ),
                     )
                 )
@@ -305,7 +334,8 @@ class BookSourceEditViewModel(
         }.onFailure {
             _effects.emit(
                 BookSourceEditEffect.ShowMessage(
-                    it.localizedMessage ?: "Error"
+                    it.localizedMessage?.takeIf(String::isNotBlank)
+                        ?: application.getString(R.string.error)
                 )
             )
         }
@@ -322,12 +352,15 @@ class BookSourceEditViewModel(
             ImportOldData.fromOldBookSource(jsonPath.parse(text))
         } else GSON.fromJsonObject<BookSource>(text).getOrThrow()
 
-        else -> throw NoStackTraceException("格式不对")
+        else -> throw NoStackTraceException(application.getString(R.string.invalid_format))
     }
 
-    private fun clearCookie() = viewModelScope.launch(Dispatchers.IO) {
-        CookieStore.removeCookie(currentSource().bookSourceUrl)
-        _effects.emit(BookSourceEditEffect.ShowMessage(application.getString(R.string.success)))
+    private fun clearCookie() {
+        val sourceUrl = currentSource().bookSourceUrl
+        viewModelScope.launch(Dispatchers.IO) {
+            CookieStore.removeCookie(sourceUrl)
+            _effects.emit(BookSourceEditEffect.ShowMessage(application.getString(R.string.success)))
+        }
     }
 
     private fun fieldsFor(tab: BookSourceEditTab) = FIELD_SPECS.getValue(tab).map { spec ->

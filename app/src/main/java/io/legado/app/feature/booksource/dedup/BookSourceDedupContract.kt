@@ -218,8 +218,10 @@ sealed interface BookSourceDedupIntent {
     data class SelectDeleteTargetForAll(val targetUrl: String) : BookSourceDedupIntent
     data class SetDeleteCookieDecision(val decision: CookieMigrationDecision) : BookSourceDedupIntent
     data class SetDeleteOverwriteConflicts(val overwrite: Boolean) : BookSourceDedupIntent
+    data class SetDeleteUnknownCache(val delete: Boolean) : BookSourceDedupIntent
     data object ConfirmDirectDelete : BookSourceDedupIntent
     data object ConfirmMigrateAndDelete : BookSourceDedupIntent
+    data object RetryFailedDeletes : BookSourceDedupIntent
     data object DismissDeleteOutcomes : BookSourceDedupIntent
 }
 

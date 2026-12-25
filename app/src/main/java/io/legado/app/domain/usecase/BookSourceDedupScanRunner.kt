@@ -1,27 +1,72 @@
 package io.legado.app.domain.usecase
 
+import android.database.sqlite.SQLiteBlobTooBigException
 import io.legado.app.data.entities.BookSourceDedupScanRecord
 import io.legado.app.data.repository.BookSourceDedupScanRepository
 import io.legado.app.data.repository.decodeBookSourceDedupScanJson
 import io.legado.app.data.repository.encodeBookSourceDedupScanJson
 import io.legado.app.utils.GSON
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
+
+/** 瘦身持久化候选成员（不序列化完整 BookSource 实体，避免超 CursorWindow 2MB 限制）。 */
+data class PersistedBookSourceDedupMember(
+    val sourceUrl: String,
+    val sourceName: String = "",
+    val score: Int = 0,
+    val checkStatus: BookSourceCheckEffectiveStatus? = null,
+    val referencedBookCount: Int = 0,
+    val hasCookie: Boolean = false,
+    val hasVariablesOrCache: Boolean = false,
+    val evidenceTypes: List<BookSourceMatchType> = emptyList(),
+    val relationshipEvidence: List<BookSourceRelationshipEvidence> = emptyList(),
+    val reasons: List<BookSourceRecommendationReason> = emptyList(),
+)
+
+/** 瘦身持久化候选分组视图。 */
+data class PersistedBookSourceDedupGroup(
+    val matchType: BookSourceMatchType,
+    val level: BookSourceMatchLevel = BookSourceMatchLevel.WeakHint,
+    val recommendedUrl: String,
+    val sources: List<PersistedBookSourceDedupMember> = emptyList(),
+)
 
 /** 已持久化去重扫描结果的读取视图。 */
 data class PersistedBookSourceDedupScan(
     val status: String,
     val sourceSignature: String,
-    val groups: List<BookSourceCandidateGroup>,
+    val groups: List<PersistedBookSourceDedupGroup>,
     val hasCheckpoint: Boolean,
     val isStale: Boolean,
     val updatedAt: Long,
 )
 
+fun BookSourceCandidateGroup.toPersistedDto(): PersistedBookSourceDedupGroup =
+    PersistedBookSourceDedupGroup(
+        matchType = matchType,
+        level = level,
+        recommendedUrl = recommendation.sourceUrl,
+        sources = sources.map { profile ->
+            PersistedBookSourceDedupMember(
+                sourceUrl = profile.source.bookSourceUrl,
+                sourceName = profile.source.bookSourceName,
+                score = profile.score,
+                checkStatus = profile.checkStatus,
+                referencedBookCount = profile.referencedBookCount,
+                hasCookie = profile.hasCookie,
+                hasVariablesOrCache = profile.hasVariablesOrCache,
+                evidenceTypes = profile.evidenceTypes,
+                relationshipEvidence = profile.relationshipEvidence,
+                reasons = profile.reasons,
+            )
+        },
+    )
+
 /**
  * 书源去重扫描执行器：
- * 负责断点持久化、gzip 压缩存储结果以及取消/失败时保留历史完整结果。
+ * 负责断点持久化、瘦身结果 gzip 压缩存储以及取消/失败时保留历史完整结果。
  */
 class BookSourceDedupScanRunner(
     private val dedupUseCase: BookSourceDedupUseCase,
@@ -36,8 +81,8 @@ class BookSourceDedupScanRunner(
     }
 
     suspend fun loadPersisted(): PersistedBookSourceDedupScan? {
-        val record = scanRepository.get() ?: return null
-        val groups = decodeGroups(record.resultJson)
+        val record = safeGetRecord() ?: return null
+        val groups = withContext(Dispatchers.Default) { decodeGroups(record.resultJson) }
         val currentSignature = dedupUseCase.computeSignature()
         return PersistedBookSourceDedupScan(
             status = record.status,
@@ -50,74 +95,82 @@ class BookSourceDedupScanRunner(
     }
 
     suspend fun discardCheckpoint() {
-        val existing = scanRepository.get() ?: return
-        if (existing.resultJson.isNullOrBlank()) {
-            scanRepository.clear()
-        } else {
-            scanRepository.save(
-                existing.copy(
-                    status = STATUS_COMPLETED,
-                    phase = null,
-                    checkpointJson = null,
-                    updatedAt = System.currentTimeMillis(),
+        val existing = safeGetRecord() ?: return
+        withContext(Dispatchers.IO) {
+            if (existing.resultJson.isNullOrBlank()) {
+                scanRepository.clear()
+            } else {
+                scanRepository.save(
+                    existing.copy(
+                        status = STATUS_COMPLETED,
+                        phase = null,
+                        checkpointJson = null,
+                        updatedAt = System.currentTimeMillis(),
+                    )
                 )
-            )
+            }
         }
     }
 
     suspend fun run(
         resumeFromCheckpoint: Boolean,
         onProgress: (BookSourceScanProgress) -> Unit = {},
-        onPartialGroups: (List<BookSourceCandidateGroup>) -> Unit = {},
-    ): List<BookSourceCandidateGroup> {
-        val existing = scanRepository.get()
+        onPartialGroups: (List<PersistedBookSourceDedupGroup>) -> Unit = {},
+    ): List<PersistedBookSourceDedupGroup> {
+        val existing = safeGetRecord()
         val preservedResultJson = existing?.resultJson
         var latestCheckpointJson = if (resumeFromCheckpoint) existing?.checkpointJson else null
-        val initialCheckpoint = if (resumeFromCheckpoint) {
-            decodeCheckpoint(latestCheckpointJson)
-        } else {
-            null
+        val initialCheckpoint = withContext(Dispatchers.Default) {
+            if (resumeFromCheckpoint) decodeCheckpoint(latestCheckpointJson) else null
         }
-        val signature = dedupUseCase.computeSignature()
+        var activeSignature = existing?.sourceSignature.orEmpty()
         var lastPhase: String? = BookSourceScanPhase.Indexing.name
         var lastCompleted = 0
         var lastTotal = 0
 
-        scanRepository.save(
-            BookSourceDedupScanRecord(
-                status = STATUS_RUNNING,
-                phase = lastPhase,
-                completed = 0,
-                total = 0,
-                sourceSignature = signature,
-                algorithmVersion = ALGORITHM_VERSION,
-                resultJson = preservedResultJson,
-                checkpointJson = latestCheckpointJson,
-                updatedAt = System.currentTimeMillis(),
+        withContext(Dispatchers.IO) {
+            scanRepository.save(
+                BookSourceDedupScanRecord(
+                    status = STATUS_RUNNING,
+                    phase = lastPhase,
+                    completed = 0,
+                    total = 0,
+                    sourceSignature = activeSignature,
+                    algorithmVersion = ALGORITHM_VERSION,
+                    resultJson = preservedResultJson,
+                    checkpointJson = latestCheckpointJson,
+                    updatedAt = System.currentTimeMillis(),
+                )
             )
-        )
+        }
 
         return try {
-            val groups = dedupUseCase.scan(
+            val scanResult = dedupUseCase.scanWithSignature(
                 checkpoint = initialCheckpoint,
                 onCheckpoint = { checkpoint ->
-                    latestCheckpointJson = encodeBookSourceDedupScanJson(GSON.toJson(checkpoint))
-                    scanRepository.save(
-                        BookSourceDedupScanRecord(
-                            status = STATUS_RUNNING,
-                            phase = lastPhase,
-                            completed = lastCompleted,
-                            total = lastTotal,
-                            sourceSignature = signature,
-                            algorithmVersion = ALGORITHM_VERSION,
-                            resultJson = preservedResultJson,
-                            checkpointJson = latestCheckpointJson,
-                            updatedAt = System.currentTimeMillis(),
+                    activeSignature = checkpoint.sourceSignature
+                    val encodedCp = withContext(Dispatchers.Default) {
+                        encodeBookSourceDedupScanJson(GSON.toJson(checkpoint))
+                    }
+                    latestCheckpointJson = encodedCp
+                    withContext(Dispatchers.IO) {
+                        scanRepository.save(
+                            BookSourceDedupScanRecord(
+                                status = STATUS_RUNNING,
+                                phase = lastPhase,
+                                completed = lastCompleted,
+                                total = lastTotal,
+                                sourceSignature = activeSignature,
+                                algorithmVersion = ALGORITHM_VERSION,
+                                resultJson = preservedResultJson,
+                                checkpointJson = encodedCp,
+                                updatedAt = System.currentTimeMillis(),
+                            )
                         )
-                    )
+                    }
                 },
                 onPartialGroups = { partial ->
-                    onPartialGroups(partial)
+                    onPartialGroups(partial.map { it.toPersistedDto() })
                 },
                 onProgress = { progress ->
                     lastPhase = progress.phase.name
@@ -126,30 +179,36 @@ class BookSourceDedupScanRunner(
                     onProgress(progress)
                 },
             )
-            val encodedResult = encodeBookSourceDedupScanJson(GSON.toJson(groups))
-            scanRepository.save(
-                BookSourceDedupScanRecord(
-                    status = STATUS_COMPLETED,
-                    phase = BookSourceScanPhase.Finalizing.name,
-                    completed = lastTotal,
-                    total = lastTotal,
-                    sourceSignature = signature,
-                    algorithmVersion = ALGORITHM_VERSION,
-                    resultJson = encodedResult,
-                    checkpointJson = null,
-                    updatedAt = System.currentTimeMillis(),
+            activeSignature = scanResult.sourceSignature
+            val slimGroups = scanResult.groups.map { it.toPersistedDto() }
+            val encodedResult = withContext(Dispatchers.Default) {
+                encodeBookSourceDedupScanJson(GSON.toJson(slimGroups))
+            }
+            withContext(Dispatchers.IO) {
+                scanRepository.save(
+                    BookSourceDedupScanRecord(
+                        status = STATUS_COMPLETED,
+                        phase = BookSourceScanPhase.Finalizing.name,
+                        completed = lastTotal,
+                        total = lastTotal,
+                        sourceSignature = activeSignature,
+                        algorithmVersion = ALGORITHM_VERSION,
+                        resultJson = encodedResult,
+                        checkpointJson = null,
+                        updatedAt = System.currentTimeMillis(),
+                    )
                 )
-            )
-            groups
+            }
+            slimGroups
         } catch (cancelled: CancellationException) {
-            withContext(NonCancellable) {
+            withContext(NonCancellable + Dispatchers.IO) {
                 scanRepository.save(
                     BookSourceDedupScanRecord(
                         status = STATUS_CANCELLED,
                         phase = lastPhase,
                         completed = lastCompleted,
                         total = lastTotal,
-                        sourceSignature = signature,
+                        sourceSignature = activeSignature,
                         algorithmVersion = ALGORITHM_VERSION,
                         resultJson = preservedResultJson,
                         checkpointJson = latestCheckpointJson,
@@ -159,14 +218,14 @@ class BookSourceDedupScanRunner(
             }
             throw cancelled
         } catch (error: Throwable) {
-            withContext(NonCancellable) {
+            withContext(NonCancellable + Dispatchers.IO) {
                 scanRepository.save(
                     BookSourceDedupScanRecord(
                         status = STATUS_FAILED,
                         phase = lastPhase,
                         completed = lastCompleted,
                         total = lastTotal,
-                        sourceSignature = signature,
+                        sourceSignature = activeSignature,
                         algorithmVersion = ALGORITHM_VERSION,
                         resultJson = preservedResultJson,
                         checkpointJson = latestCheckpointJson,
@@ -178,11 +237,31 @@ class BookSourceDedupScanRunner(
         }
     }
 
-    private fun decodeGroups(raw: String?): List<BookSourceCandidateGroup> {
+    private suspend fun safeGetRecord(): BookSourceDedupScanRecord? = withContext(Dispatchers.IO) {
+        runCatching { scanRepository.get() }.getOrElse { error ->
+            if (error is SQLiteBlobTooBigException) {
+                runCatching { scanRepository.clear() }
+                null
+            } else {
+                throw error
+            }
+        }
+    }
+
+    private fun decodeGroups(raw: String?): List<PersistedBookSourceDedupGroup> {
         if (raw.isNullOrBlank()) return emptyList()
         val json = decodeBookSourceDedupScanJson(raw)
+        val slim = runCatching {
+            GSON.fromJson(json, Array<PersistedBookSourceDedupGroup>::class.java)?.toList()
+        }.getOrNull()
+        if (slim != null && slim.all { !it.recommendedUrl.isNullOrBlank() && it.sources.isNotEmpty() }) {
+            return slim
+        }
+        // 兼容旧版完整 BookSourceCandidateGroup 快照
         return runCatching {
-            GSON.fromJson(json, Array<BookSourceCandidateGroup>::class.java)?.toList().orEmpty()
+            GSON.fromJson(json, Array<BookSourceCandidateGroup>::class.java)
+                ?.map { it.toPersistedDto() }
+                .orEmpty()
         }.getOrDefault(emptyList())
     }
 

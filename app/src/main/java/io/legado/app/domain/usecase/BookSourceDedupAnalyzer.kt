@@ -15,6 +15,10 @@ import java.security.MessageDigest
 import java.util.Locale
 import kotlin.coroutines.coroutineContext
 
+private val SOURCE_NAME_NOISE_REGEX = Regex("[书源源站站点网站\\-_.()（）【】\\[\\]]")
+private val RULE_TOKEN_REGEX = Regex("[A-Za-z_][A-Za-z0-9_]{2,}")
+private val JSON_FIELD_KEY_REGEX = Regex("\"[A-Za-z0-9_]+\"\\s*:")
+
 /** 候选关系本身；可信程度由 [BookSourceMatchLevel] 单独表达。 */
 enum class BookSourceMatchType {
     SameBaseAddress,
@@ -167,9 +171,9 @@ private const val SCAN_ALGORITHM_VERSION = 2
  */
 object BookSourceDedupAnalyzer {
 
-    /** 计算当前书源集合的行为签名，用于判定持久化扫描结果或检查点是否可复用。 */
+    /** 计算当前书源集合的去重签名（含名称与行为指纹），用于判定持久化结果或检查点是否可复用。 */
     fun computeSourceSignature(sources: List<BookSource>): String {
-        val fingerprints = sources.associate { it.bookSourceUrl to it.behaviorFingerprint() }
+        val fingerprints = sources.associate { it.bookSourceUrl to it.dedupSignatureFingerprint() }
         val payload = sources.sortedBy { it.bookSourceUrl }.joinToString("\u0000") {
             it.bookSourceUrl + ":" + fingerprints.getValue(it.bookSourceUrl)
         }
@@ -187,17 +191,16 @@ object BookSourceDedupAnalyzer {
     ): List<BookSourceCandidateGroup> {
         onProgress(BookSourceScanProgress(BookSourceScanPhase.Indexing, 0, inputs.size))
         val profiles = ArrayList<BookSourceValueProfile>(inputs.size)
-        val fingerprints = HashMap<String, String>(inputs.size)
+        val dedupFingerprints = HashMap<String, String>(inputs.size)
 
         inputs.forEachIndexed { index, input ->
             coroutineContext.ensureActive()
             val source = input.source
-            val fingerprint = source.behaviorFingerprint().also {
-                fingerprints[source.bookSourceUrl] = it
-            }
+            val behaviorFp = source.behaviorFingerprint()
+            dedupFingerprints[source.bookSourceUrl] = source.bookSourceName + "\u0001" + behaviorFp
             val effectiveCheckStatus = resolveEffectiveCheckStatus(
                 snapshot = input.checkSnapshot,
-                currentSourceFingerprint = fingerprint,
+                currentSourceFingerprint = behaviorFp,
             )
             val validCheck = input.checkSnapshot?.takeIf {
                 effectiveCheckStatus != null &&
@@ -250,7 +253,7 @@ object BookSourceDedupAnalyzer {
                 (it.sourceSignature == sourceSignature ||
                     (it.sourceFingerprints.isNotEmpty() &&
                         it.sourceFingerprints.keys == currentUrls &&
-                        it.sourceFingerprints.all { (url, fp) -> fingerprints[url] == fp }))
+                        it.sourceFingerprints.all { (url, fp) -> dedupFingerprints[url] == fp }))
         }
 
         val scanContext = coroutineContext
@@ -270,7 +273,7 @@ object BookSourceDedupAnalyzer {
                 onCheckpoint = { processed, edges ->
                     val partial = BookSourceScanCheckpoint(
                         sourceSignature = sourceSignature,
-                        sourceFingerprints = fingerprints,
+                        sourceFingerprints = dedupFingerprints,
                         structureProcessedUrls = processed,
                         structureEdges = edges.mapValues { it.value.toList() },
                         algorithmVersion = SCAN_ALGORITHM_VERSION,
@@ -284,7 +287,7 @@ object BookSourceDedupAnalyzer {
             ).also { groups ->
                 val completedCp = BookSourceScanCheckpoint(
                     sourceSignature = sourceSignature,
-                    sourceFingerprints = fingerprints,
+                    sourceFingerprints = dedupFingerprints,
                     similarStructureGroups = groups.map { g -> g.map { it.source.bookSourceUrl } },
                     structureComplete = true,
                     algorithmVersion = SCAN_ALGORITHM_VERSION,
@@ -310,7 +313,7 @@ object BookSourceDedupAnalyzer {
                 onCheckpoint = { processed, edges ->
                     val partial = BookSourceScanCheckpoint(
                         sourceSignature = sourceSignature,
-                        sourceFingerprints = fingerprints,
+                        sourceFingerprints = dedupFingerprints,
                         similarStructureGroups = similarStructureGroups.map { g -> g.map { it.source.bookSourceUrl } },
                         structureComplete = true,
                         nameProcessedUrls = processed,
@@ -327,7 +330,7 @@ object BookSourceDedupAnalyzer {
             ).also { groups ->
                 val completedCp = BookSourceScanCheckpoint(
                     sourceSignature = sourceSignature,
-                    sourceFingerprints = fingerprints,
+                    sourceFingerprints = dedupFingerprints,
                     similarStructureGroups = similarStructureGroups.map { g -> g.map { it.source.bookSourceUrl } },
                     structureComplete = true,
                     similarNameGroups = groups.map { g -> g.map { it.source.bookSourceUrl } },
@@ -356,6 +359,7 @@ object BookSourceDedupAnalyzer {
                 relationshipEvidence = ev,
             )
         }
+        val profilesWithEvidenceByUrl = profilesWithEvidence.associateBy { it.source.bookSourceUrl }
 
         onProgress(BookSourceScanProgress(BookSourceScanPhase.Finalizing, 0, profilesWithEvidence.size))
 
@@ -420,15 +424,19 @@ object BookSourceDedupAnalyzer {
                         assigned += available.map { it.source.bookSourceUrl }
                     }
                 }
-            similarNameGroups.forEach { items ->
-                val available = items.filter { it.source.bookSourceUrl !in assigned }
+            similarNameGroups.forEach { rawItems ->
+                val available = rawItems
+                    .mapNotNull { profilesWithEvidenceByUrl[it.source.bookSourceUrl] }
+                    .filter { it.source.bookSourceUrl !in assigned }
                 if (available.size > 1) {
                     add(Triple(BookSourceMatchType.SimilarName, BookSourceMatchLevel.WeakHint, available))
                     assigned += available.map { it.source.bookSourceUrl }
                 }
             }
-            similarStructureGroups.forEach { items ->
-                val available = items.filter { it.source.bookSourceUrl !in assigned }
+            similarStructureGroups.forEach { rawItems ->
+                val available = rawItems
+                    .mapNotNull { profilesWithEvidenceByUrl[it.source.bookSourceUrl] }
+                    .filter { it.source.bookSourceUrl !in assigned }
                 if (available.size > 1) {
                     add(Triple(BookSourceMatchType.SimilarStructure, BookSourceMatchLevel.WeakHint, available))
                     assigned += available.map { it.source.bookSourceUrl }
@@ -493,7 +501,23 @@ object BookSourceDedupAnalyzer {
         profilesByUrl: Map<String, BookSourceValueProfile>,
         checkpoint: BookSourceScanCheckpoint,
     ): List<BookSourceCandidateGroup> = buildList {
-        fun append(type: BookSourceMatchType, edges: Map<String, List<String>>) {
+        fun appendFromGroups(type: BookSourceMatchType, groups: List<List<String>>) {
+            groups.forEach { urls ->
+                val sorted = urls.mapNotNull(profilesByUrl::get)
+                    .sortedByDescending(BookSourceValueProfile::score)
+                if (sorted.size > 1) {
+                    val top = sorted.first()
+                    add(
+                        BookSourceCandidateGroup(
+                            matchType = type,
+                            sources = sorted,
+                            recommendation = BookSourceRecommendation(top.source.bookSourceUrl, top.score, top.reasons),
+                        )
+                    )
+                }
+            }
+        }
+        fun appendFromEdges(type: BookSourceMatchType, edges: Map<String, List<String>>) {
             val profiles = edges.keys.mapNotNull(profilesByUrl::get)
             val adjacency = profiles.associateWith { linkedSetOf<BookSourceValueProfile>() }
             edges.forEach { (url, relatedUrls) ->
@@ -515,8 +539,16 @@ object BookSourceDedupAnalyzer {
                 )
             }
         }
-        append(BookSourceMatchType.SimilarStructure, checkpoint.structureEdges)
-        append(BookSourceMatchType.SimilarName, checkpoint.nameEdges)
+        if (checkpoint.structureComplete && checkpoint.similarStructureGroups.isNotEmpty()) {
+            appendFromGroups(BookSourceMatchType.SimilarStructure, checkpoint.similarStructureGroups)
+        } else {
+            appendFromEdges(BookSourceMatchType.SimilarStructure, checkpoint.structureEdges)
+        }
+        if (checkpoint.nameComplete && checkpoint.similarNameGroups.isNotEmpty()) {
+            appendFromGroups(BookSourceMatchType.SimilarName, checkpoint.similarNameGroups)
+        } else {
+            appendFromEdges(BookSourceMatchType.SimilarName, checkpoint.nameEdges)
+        }
     }
 
     private fun availabilityScore(profile: BookSourceValueProfile): Int = buildList {
@@ -599,7 +631,7 @@ private fun buildRelationshipEvidence(
     )
     similarStructureGroups.forEach { group ->
         if (group.size > 1) {
-            val relationKey = group.map { ruleShape(it.source).toString() }.distinct().single()
+            val relationKey = group.map { ruleShape(it.source).toString() }.distinct().sorted().joinToString(",")
             group.forEach { profile ->
                 evidence.getOrPut(profile.source.bookSourceUrl) { mutableListOf() }
                     .add(BookSourceRelationshipEvidence(BookSourceMatchType.SimilarStructure, relationKey))
@@ -663,10 +695,13 @@ private fun ruleShape(source: BookSource): Int {
     return shape
 }
 
+private fun BookSource.dedupSignatureFingerprint(): String =
+    bookSourceName + "\u0001" + behaviorFingerprint()
+
 private fun normalizeSourceName(value: String): String = value
     .filterNot { it.isWhitespace() || it.isISOControl() }
     .lowercase(Locale.ROOT)
-    .replace(Regex("[书源源站站点网站\\-_.()（）【】\\[\\]]"), "")
+    .replace(SOURCE_NAME_NOISE_REGEX, "")
 
 private suspend fun similarNameCandidateGroups(
     profiles: List<BookSourceValueProfile>,
@@ -732,8 +767,12 @@ private suspend fun similarNameCandidateGroups(
 
         val candidates = buildSet {
             val lengthBucket = name.length / 4
-            addAll(index["prefix:${name.take(2)}:$lengthBucket"].orEmpty())
-            entry.ngrams.forEach { addAll(index["gram:$it:$lengthBucket"].orEmpty()) }
+            for (delta in -1..1) {
+                val b = lengthBucket + delta
+                if (b < 0) continue
+                addAll(index["prefix:${name.take(2)}:$b"].orEmpty())
+                entry.ngrams.forEach { addAll(index["gram:$it:$b"].orEmpty()) }
+            }
         }
         candidates.forEach { candidate ->
             workBudget.checkpoint()
@@ -745,7 +784,7 @@ private suspend fun similarNameCandidateGroups(
             if (maxLength > 0 &&
                 kotlin.math.abs(name.length - candidateName.length) <= maxLength * 0.2 &&
                 ngramSimilarity(entry.ngrams, candidateEntry.ngrams) >= 0.45 &&
-                levenshteinDistanceWithin(name, candidateName, (maxLength * 0.2).toInt())
+                levenshteinDistanceWithin(name, candidateName, (maxLength * 0.2).toInt(), isActive)
             ) {
                 adjacency.getValue(profile) += candidate
                 adjacency.getValue(candidate) += profile
@@ -783,6 +822,7 @@ private suspend fun similarStructureCandidateGroups(
 
     val fuzzyFingerprints = fuzzyCandidates.associateWith(fingerprints::getValue)
     val tokensByProfile = fuzzyFingerprints.mapValues { (_, fp) -> ruleBlockingTokens(fp) }
+    val windowTokensByProfile = fuzzyFingerprints.mapValues { (_, fp) -> ruleWindowTokens(fp) }
     val tokenFrequency = tokensByProfile.values.flatten().groupingBy { it }.eachCount()
     val index = hashMapOf<String, MutableList<BookSourceValueProfile>>()
     fuzzyFingerprints.forEach { (profile, fp) ->
@@ -812,23 +852,31 @@ private suspend fun similarStructureCandidateGroups(
         val sourceUrl = profile.source.bookSourceUrl
         if (sourceUrl in completed) return@forEach
         val fp = fuzzyFingerprints.getValue(profile)
-        val bucket = "${profile.source.bookSourceType}:${ruleShape(profile.source)}:${fp.length / 512}"
+        val lengthBucket = fp.length / 512
+        val typeAndShape = "${profile.source.bookSourceType}:${ruleShape(profile.source)}"
+        val topTokens = tokensByProfile.getValue(profile)
+            .sortedBy { tokenFrequency.getValue(it) }
+            .take(4)
         val possible = buildSet {
-            tokensByProfile.getValue(profile)
-                .sortedBy { tokenFrequency.getValue(it) }
-                .take(4)
-                .forEach { addAll(index["token:$bucket:$it"].orEmpty()) }
-            if (isEmpty()) addAll(index["bucket:$bucket"].orEmpty())
+            for (delta in -1..1) {
+                val lb = lengthBucket + delta
+                if (lb < 0) continue
+                val bucket = "$typeAndShape:$lb"
+                topTokens.forEach { addAll(index["token:$bucket:$it"].orEmpty()) }
+                if (topTokens.isEmpty()) addAll(index["bucket:$bucket"].orEmpty())
+            }
         }
+        val profileWindowTokens = windowTokensByProfile.getValue(profile)
         possible.forEach { candidate ->
             workBudget.checkpoint()
             if (candidate === profile) return@forEach
             if (candidate.source.bookSourceUrl <= sourceUrl) return@forEach
             val candidateFp = fuzzyFingerprints.getValue(candidate)
+            val candidateWindowTokens = windowTokensByProfile.getValue(candidate)
             val maxDistance = ruleDistanceBudget(fp, candidateFp)
             if (hasCompatibleRuleLength(fp, candidateFp) &&
-                hasSharedRuleWindowToken(fp, candidateFp) &&
-                levenshteinDistanceWithin(fp, candidateFp, maxDistance)
+                profileWindowTokens.any(candidateWindowTokens::contains) &&
+                levenshteinDistanceWithin(fp, candidateFp, maxDistance, isActive)
             ) {
                 adjacency.getValue(profile) += candidate
                 adjacency.getValue(candidate) += profile
@@ -883,12 +931,14 @@ private fun ngramSimilarity(a: Set<String>, b: Set<String>): Double {
     return a.intersect(b).size.toDouble() / a.union(b).size
 }
 
-private fun ruleBlockingTokens(value: String): Set<String> =
-    Regex("[A-Za-z_][A-Za-z0-9_]{2,}")
-        .findAll(value)
+private fun ruleBlockingTokens(value: String): Set<String> {
+    val valuesOnly = value.replace(JSON_FIELD_KEY_REGEX, " ")
+    return RULE_TOKEN_REGEX
+        .findAll(valuesOnly)
         .map { it.value.lowercase(Locale.ROOT) }
         .take(64)
         .toSet()
+}
 
 private fun ruleDistanceBudget(first: String, second: String): Int = when (maxOf(first.length, second.length)) {
     in 0..511 -> (maxOf(first.length, second.length) * 0.15).toInt().coerceAtLeast(1)
@@ -902,12 +952,6 @@ private fun hasCompatibleRuleLength(first: String, second: String): Boolean {
     return kotlin.math.abs(first.length - second.length) <= limit
 }
 
-private fun hasSharedRuleWindowToken(first: String, second: String): Boolean {
-    val firstTokens = ruleWindowTokens(first)
-    val secondTokens = ruleWindowTokens(second)
-    return firstTokens.any(secondTokens::contains)
-}
-
 private fun ruleWindowTokens(value: String): Set<String> {
     if (value.isEmpty()) return emptySet()
     val windowSize = minOf(128, value.length)
@@ -919,16 +963,24 @@ private fun ruleFingerprint(source: BookSource): String = GSON.toJson(
     listOf(source.ruleSearch, source.ruleExplore, source.ruleBookInfo, source.ruleToc, source.ruleContent)
 )
 
-/** 纯带宽 Levenshtein 距离判定，无全局可变状态且超预算立即早退。 */
-private fun levenshteinDistanceWithin(first: String, second: String, maxDistance: Int): Boolean {
+/** 纯带宽 Levenshtein 距离判定，复用双行缓冲避免大批量扫描触发 GC 抖动。 */
+private fun levenshteinDistanceWithin(
+    first: String,
+    second: String,
+    maxDistance: Int,
+    isActive: () -> Boolean = { true },
+): Boolean {
     if (kotlin.math.abs(first.length - second.length) > maxDistance) return false
     if (first.isEmpty() || second.isEmpty()) return maxOf(first.length, second.length) <= maxDistance
+    val inf = maxDistance + 1
     var previous = IntArray(second.length + 1) { it }
+    var current = IntArray(second.length + 1) { inf }
     for (i in first.indices) {
-        val current = IntArray(second.length + 1) { maxDistance + 1 }
+        if ((i and 31) == 0 && !isActive()) throw CancellationException()
         val start = maxOf(1, i + 1 - maxDistance)
         val end = minOf(second.length, i + 1 + maxDistance)
-        if (start == 1) current[0] = i + 1
+        if (start > 1) current[start - 1] = inf
+        current[0] = if (start == 1) i + 1 else inf
         var rowMin = current[0]
         for (j in start..end) {
             current[j] = minOf(
@@ -938,8 +990,11 @@ private fun levenshteinDistanceWithin(first: String, second: String, maxDistance
             )
             rowMin = minOf(rowMin, current[j])
         }
+        if (end < second.length) current[end + 1] = inf
         if (rowMin > maxDistance) return false
+        val swap = previous
         previous = current
+        current = swap
     }
     return previous[second.length] <= maxDistance
 }
@@ -947,24 +1002,13 @@ private fun levenshteinDistanceWithin(first: String, second: String, maxDistance
 private class ScanWorkBudget(
     private val isActive: () -> Boolean,
 ) {
-    private var batchSize = 32
     private var processed = 0
-    private var lastYieldNanos = System.nanoTime()
 
     fun checkpoint() {
-        if (!isActive()) throw CancellationException()
         processed++
-        if (processed < batchSize) return
-        val now = System.nanoTime()
-        val elapsedMillis = (now - lastYieldNanos) / 1_000_000
-        Thread.yield()
-        batchSize = when {
-            elapsedMillis > 24 -> maxOf(4, batchSize / 2)
-            elapsedMillis < 4 -> minOf(256, batchSize * 2)
-            else -> batchSize
+        if ((processed and 63) == 0) {
+            if (!isActive()) throw CancellationException()
         }
-        processed = 0
-        lastYieldNanos = System.nanoTime()
     }
 }
 
@@ -980,14 +1024,28 @@ private fun BookSource.toRuleProfile(check: BookSourceCheckSnapshot?): BookSourc
 
 private fun Map<BookSourceCheckStage, BookSourceCheckEffectiveStatus>.bestStage(
     generic: BookSourceCheckStage,
-): BookSourceCheckEffectiveStatus? = when (generic) {
-    BookSourceCheckStage.Info -> this[BookSourceCheckStage.SearchInfo]
-        ?: this[BookSourceCheckStage.ExploreInfo] ?: this[generic]
-    BookSourceCheckStage.Toc -> this[BookSourceCheckStage.SearchToc]
-        ?: this[BookSourceCheckStage.ExploreToc] ?: this[generic]
-    BookSourceCheckStage.Content -> this[BookSourceCheckStage.SearchContent]
-        ?: this[BookSourceCheckStage.ExploreContent] ?: this[generic]
-    else -> this[generic]
+): BookSourceCheckEffectiveStatus? {
+    val candidates = when (generic) {
+        BookSourceCheckStage.Info -> listOfNotNull(
+            this[BookSourceCheckStage.SearchInfo],
+            this[BookSourceCheckStage.ExploreInfo],
+            this[generic],
+        )
+        BookSourceCheckStage.Toc -> listOfNotNull(
+            this[BookSourceCheckStage.SearchToc],
+            this[BookSourceCheckStage.ExploreToc],
+            this[generic],
+        )
+        BookSourceCheckStage.Content -> listOfNotNull(
+            this[BookSourceCheckStage.SearchContent],
+            this[BookSourceCheckStage.ExploreContent],
+            this[generic],
+        )
+        else -> listOfNotNull(this[generic])
+    }
+    return candidates.firstOrNull { it == BookSourceCheckEffectiveStatus.Succeeded }
+        ?: candidates.firstOrNull { it == BookSourceCheckEffectiveStatus.Failed }
+        ?: candidates.firstOrNull()
 }
 
 private fun ruleStatus(configured: Boolean, stageStatus: BookSourceCheckEffectiveStatus?): BookSourceRuleStatus =

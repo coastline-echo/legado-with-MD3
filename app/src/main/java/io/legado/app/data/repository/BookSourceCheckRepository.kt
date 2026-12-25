@@ -45,6 +45,7 @@ import java.net.URI
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.coroutineContext
 
@@ -68,6 +69,7 @@ class BookSourceCheckRepository(
     private val _state = MutableStateFlow(BookSourceCheckState())
     override val state = _state.asStateFlow()
     private val isChecking = AtomicBoolean(false)
+    private val stateGeneration = AtomicLong(0L)
 
     private val restoreJob = restoreScope.launch {
         val records = withContext(ioDispatcher) { recordDao.getAll() }
@@ -104,8 +106,11 @@ class BookSourceCheckRepository(
     override suspend fun clearResults(sourceIds: Set<String>) {
         if (sourceIds.isEmpty()) return
         restoreJob.join()
+        stateGeneration.incrementAndGet()
         withContext(ioDispatcher) {
-            sourceIds.forEach { recordDao.delete(it) }
+            sourceIds.chunked(500).forEach { batch ->
+                recordDao.deleteByUrls(batch)
+            }
         }
         _state.update { state ->
             state.copy(
@@ -117,6 +122,8 @@ class BookSourceCheckRepository(
 
     override suspend fun refreshExpiration(sourceIds: Set<String>) {
         restoreJob.join()
+        if (isChecking.get()) return
+        val observedGen = stateGeneration.get()
         val records = withContext(ioDispatcher) {
             if (sourceIds.isEmpty()) {
                 recordDao.getAll()
@@ -137,6 +144,9 @@ class BookSourceCheckRepository(
             }
         }
         _state.update { state ->
+            if (isChecking.get() || stateGeneration.get() != observedGen) {
+                return@update state
+            }
             val updated = if (sourceIds.isEmpty()) {
                 buildMap {
                     resolvedByUrl.forEach { (url, resolved) ->
@@ -178,6 +188,7 @@ class BookSourceCheckRepository(
             val settings = (settingsOverride ?: settingsGateway.currentSettings).normalized()
             val effectiveKeyword = keyword.ifBlank { DEFAULT_CHECK_KEYWORD }
             val settingsFingerprint = settings.toSettingsFingerprint()
+            stateGeneration.incrementAndGet()
             _state.update { state ->
                 state.copy(
                     isRunning = true,
@@ -206,6 +217,7 @@ class BookSourceCheckRepository(
                                 )
                             }.onFailure { error ->
                                 coroutineContext.ensureActive()
+                                val checkedAt = System.currentTimeMillis()
                                 updateResult(
                                     id = id,
                                     name = "",
@@ -214,8 +226,19 @@ class BookSourceCheckRepository(
                                     detail = error.displayMessage(),
                                     keyword = effectiveKeyword,
                                     settingsFingerprint = settingsFingerprint,
-                                    checkedAt = System.currentTimeMillis(),
+                                    checkedAt = checkedAt,
                                 )
+                                withContext(NonCancellable + ioDispatcher) {
+                                    val source = bookSourceRepository.getBookSource(id) ?: return@withContext
+                                    val persisted = _state.value.results[id] ?: return@withContext
+                                    recordDao.upsert(
+                                        persisted.toRecord(
+                                            source = source,
+                                            keyword = effectiveKeyword,
+                                            settingsJson = settingsFingerprint,
+                                        )
+                                    )
+                                }
                             }
                         }
                     }.awaitAll()
@@ -230,7 +253,9 @@ class BookSourceCheckRepository(
                 }
                 val finishedAt = System.currentTimeMillis()
                 val newlyFinalizedIds = mutableSetOf<String>()
+                stateGeneration.incrementAndGet()
                 _state.update { state ->
+                    newlyFinalizedIds.clear()
                     val results = state.results.mapValues { (id, result) ->
                         if (id !in sourceIds || result.status.isTerminal) {
                             result
@@ -255,18 +280,19 @@ class BookSourceCheckRepository(
                 }
                 if (newlyFinalizedIds.isNotEmpty()) {
                     withContext(NonCancellable + ioDispatcher) {
-                        newlyFinalizedIds.forEach { id ->
-                            val source = bookSourceRepository.getBookSource(id) ?: return@forEach
-                            val result = _state.value.results[id] ?: return@forEach
-                            if (result.status.isTerminal) {
-                                recordDao.upsert(
-                                    result.toRecord(
-                                        source = source,
-                                        keyword = effectiveKeyword,
-                                        settingsJson = settingsFingerprint,
-                                    )
-                                )
-                            }
+                        val sourcesByUrl = loadSourcesByUrl(newlyFinalizedIds.toList())
+                        val recordsToUpsert = newlyFinalizedIds.mapNotNull { id ->
+                            val source = sourcesByUrl[id] ?: return@mapNotNull null
+                            val result = _state.value.results[id] ?: return@mapNotNull null
+                            if (!result.status.isTerminal) return@mapNotNull null
+                            result.toRecord(
+                                source = source,
+                                keyword = effectiveKeyword,
+                                settingsJson = settingsFingerprint,
+                            )
+                        }
+                        if (recordsToUpsert.isNotEmpty()) {
+                            recordDao.upsertAll(recordsToUpsert)
                         }
                     }
                 }
@@ -322,11 +348,11 @@ class BookSourceCheckRepository(
                 val executor = sourceChecker
                 if (executor != null) {
                     executor(source, keyword, settings, stageStatuses) { url ->
-                        if (url.isNotBlank()) resolvedUrlRef.set(url)
+                        if (url.isNotBlank()) resolvedUrlRef.compareAndSet(null, url)
                     }
                 } else {
                     checkSource(source, keyword, settings, stageStatuses) { url ->
-                        if (url.isNotBlank()) resolvedUrlRef.set(url)
+                        if (url.isNotBlank()) resolvedUrlRef.compareAndSet(null, url)
                     }
                 }
             }
@@ -413,6 +439,7 @@ class BookSourceCheckRepository(
         settingsFingerprint: String? = null,
         checkedAt: Long? = null,
     ) {
+        stateGeneration.incrementAndGet()
         _state.update { state ->
             val previous = state.results[id]
             val completed = when {
@@ -557,7 +584,7 @@ class BookSourceCheckRepository(
         }
         stageStatuses[BookSourceCheckStage.Search] = BookSourceCheckStatus.Succeeded
         source.removeGroupSafe(GROUP_SEARCH_INVALID)
-        checkBook(books.first().toBook(), source, true, settings, stageStatuses, onResolvedUrl)
+        checkBook(books.first().toBook(), source, true, settings, stageStatuses)
     }
 
     private suspend fun checkDiscoveryBranch(
@@ -594,7 +621,7 @@ class BookSourceCheckRepository(
         }
         stageStatuses[BookSourceCheckStage.Explore] = BookSourceCheckStatus.Succeeded
         source.removeGroupSafe(GROUP_DISCOVERY_INVALID)
-        checkBook(books.first().toBook(), source, false, settings, stageStatuses, onResolvedUrl)
+        checkBook(books.first().toBook(), source, false, settings, stageStatuses)
     }
 
     private suspend fun checkBook(
@@ -603,7 +630,6 @@ class BookSourceCheckRepository(
         searchBook: Boolean,
         settings: CheckSourceSettings,
         stageStatuses: MutableMap<BookSourceCheckStage, BookSourceCheckStatus>,
-        onResolvedUrl: (String) -> Unit,
     ) {
         fun operationStage(stage: BookSourceCheckStage): BookSourceCheckStage = when (stage) {
             BookSourceCheckStage.Info -> if (searchBook) BookSourceCheckStage.SearchInfo else BookSourceCheckStage.ExploreInfo
@@ -617,7 +643,7 @@ class BookSourceCheckRepository(
             if (!settings.checkInfo) return
             try {
                 if (book.tocUrl.isBlank()) {
-                    WebBook.getBookInfoAwait(source, book, onResponseUrl = onResolvedUrl)
+                    WebBook.getBookInfoAwait(source, book)
                 }
                 stageStatuses[operationStage(BookSourceCheckStage.Info)] =
                     BookSourceCheckStatus.Succeeded
@@ -628,7 +654,7 @@ class BookSourceCheckRepository(
             }
             if (!settings.checkCategory || source.bookSourceType == BookSourceType.file) return
             val toc = try {
-                WebBook.getChapterListAwait(source, book, onResponseUrl = onResolvedUrl)
+                WebBook.getChapterListAwait(source, book)
                     .getOrThrow()
                     .asSequence()
                     .filter { !(it.isVolume && it.url.startsWith(it.title)) }
@@ -656,7 +682,6 @@ class BookSourceCheckRepository(
                         bookChapter = toc.first(),
                         nextChapterUrl = nextUrl,
                         needSave = false,
-                        onResponseUrl = onResolvedUrl,
                     )
                     stageStatuses[operationStage(BookSourceCheckStage.Content)] =
                         BookSourceCheckStatus.Succeeded

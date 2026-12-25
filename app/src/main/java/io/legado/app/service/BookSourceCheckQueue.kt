@@ -50,22 +50,37 @@ fun encodeBookSourceCheckQueue(snapshot: BookSourceCheckQueueSnapshot): String? 
 /** 从 JSON 解码校验队列快照；损坏或版本不匹配的旧数据安全回退为空快照。 */
 fun decodeBookSourceCheckQueue(raw: String?): BookSourceCheckQueueSnapshot {
     if (raw.isNullOrBlank()) return BookSourceCheckQueueSnapshot()
-    val decoded = runCatching {
-        GSON.fromJson(raw, BookSourceCheckQueueSnapshot::class.java)
-    }.getOrNull() ?: return BookSourceCheckQueueSnapshot()
-    if (decoded.version != BOOK_SOURCE_CHECK_QUEUE_VERSION) {
-        return BookSourceCheckQueueSnapshot()
-    }
-    @Suppress("USELESS_ELVIS")
-    val safeQueued = (decoded.queued ?: emptyList()).filter { it.ids.isNotEmpty() }
-    @Suppress("USELESS_ELVIS")
-    val safeHistory = (decoded.history ?: emptyList()).takeLast(MAX_BOOK_SOURCE_CHECK_HISTORY)
-    val safeActive = decoded.active?.takeIf { it.ids.isNotEmpty() }
-    return BookSourceCheckQueueSnapshot(
-        version = BOOK_SOURCE_CHECK_QUEUE_VERSION,
-        active = safeActive,
-        queued = safeQueued,
-        history = safeHistory,
+    return runCatching {
+        val decoded = GSON.fromJson(raw, BookSourceCheckQueueSnapshot::class.java)
+            ?: return@runCatching BookSourceCheckQueueSnapshot()
+        if (decoded.version != BOOK_SOURCE_CHECK_QUEUE_VERSION) {
+            return@runCatching BookSourceCheckQueueSnapshot()
+        }
+        val safeQueued = sanitizeEntries(decoded.queued)
+        val safeHistory = sanitizeEntries(decoded.history).takeLast(MAX_BOOK_SOURCE_CHECK_HISTORY)
+        val safeActive = decoded.active?.let(::sanitizeEntry)
+        BookSourceCheckQueueSnapshot(
+            version = BOOK_SOURCE_CHECK_QUEUE_VERSION,
+            active = safeActive,
+            queued = safeQueued,
+            history = safeHistory,
+        )
+    }.getOrDefault(BookSourceCheckQueueSnapshot())
+}
+
+@Suppress("USELESS_ELVIS")
+private fun sanitizeEntries(entries: List<BookSourceCheckQueueEntry>?): List<BookSourceCheckQueueEntry> =
+    entries.orEmpty().mapNotNull(::sanitizeEntry)
+
+@Suppress("USELESS_ELVIS")
+private fun sanitizeEntry(entry: BookSourceCheckQueueEntry): BookSourceCheckQueueEntry? {
+    val safeIds = entry.ids?.filterTo(linkedSetOf()) { it.isNotBlank() }.orEmpty()
+    if (safeIds.isEmpty()) return null
+    return entry.copy(
+        ids = safeIds,
+        keyword = entry.keyword ?: "",
+        taskId = entry.taskId?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString(),
+        status = entry.status ?: BookSourceCheckTaskStatus.Queued,
     )
 }
 
@@ -112,13 +127,16 @@ fun enqueueBookSourceCheckEntry(
 ): BookSourceCheckQueueSnapshot {
     if (incoming.ids.isEmpty()) return snapshot
     val active = snapshot.active
-    val activeIds = if (
-        isGatewayRunning &&
-        (active == null || (active.keyword == incoming.keyword && active.settingsJson == incoming.settingsJson))
-    ) {
-        activeGatewayIds
-    } else {
-        emptySet()
+    val sameActiveConfig = active != null &&
+        active.keyword == incoming.keyword &&
+        active.settingsJson == incoming.settingsJson
+    val activeIds = buildSet {
+        if (isGatewayRunning && (active == null || sameActiveConfig)) {
+            addAll(activeGatewayIds)
+        }
+        if (sameActiveConfig) {
+            addAll(active.ids)
+        }
     }
     val queuedIds = snapshot.queued.asSequence()
         .filter { it.keyword == incoming.keyword && it.settingsJson == incoming.settingsJson }

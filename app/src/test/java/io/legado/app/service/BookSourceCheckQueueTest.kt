@@ -148,4 +148,24 @@ class BookSourceCheckQueueTest {
         assertEquals("h-9", restored.history.first().taskId)
         assertEquals("h-40", restored.history.last().taskId)
     }
+
+    @Test
+    fun `decode handles partial malformed json without npe and enqueue deduplicates active ids`() {
+        val decoded = decodeBookSourceCheckQueue("""{"version":1,"active":{},"queued":[{}]}""")
+        assertNull(decoded.active)
+        assertTrue(decoded.queued.isEmpty())
+
+        val activeSnapshot = BookSourceCheckQueueSnapshot(
+            active = BookSourceCheckQueueEntry(ids = setOf("A"), keyword = "我的", settingsJson = "{}"),
+        )
+        // 即使 gateway 尚未切为 running，同配置 active 内的源也应去重
+        val enqueued = enqueueBookSourceCheckEntry(
+            snapshot = activeSnapshot,
+            incoming = BookSourceCheckQueueEntry(ids = setOf("A", "B"), keyword = "我的", settingsJson = "{}"),
+            isGatewayRunning = false,
+            activeGatewayIds = emptySet(),
+        )
+        assertEquals(1, enqueued.queued.size)
+        assertEquals(setOf("B"), enqueued.queued.single().ids)
+    }
 }

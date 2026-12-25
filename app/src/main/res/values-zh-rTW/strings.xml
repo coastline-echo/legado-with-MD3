@@ -3314,4 +3314,18 @@
     <string name="book_source_delete_conflict_keys">衝突鍵：%1$s</string>
     <string name="book_source_delete_missing_target">缺少有效的遷移目標書源</string>
     <string name="book_source_delete_book_migration_failed">%1$d 本書換源失敗，已中止刪除</string>
+    <string name="book_source_import_preview_summary">共 %1$d 項 · 新增 %2$d · 更新 %3$d · 衝突 %4$d · 已選 %5$d</string>
+    <string name="book_source_edit_url_exists">已存在相同位址的書源，請先修改位址或編輯原書源</string>
+    <string name="book_source_variable_comment_hint">源變數可在 js 中透過 source.getVariable() 取得</string>
+    <string name="empty_clipboard">剪貼簿為空</string>
+    <string name="book_source_delete_cookie_delete">刪除未共用 Cookie</string>
+    <string name="book_source_delete_cookie_strategy_label">Cookie 處理</string>
+    <string name="book_source_delete_unknown_cache">清理包含舊源位址的未知快取鍵</string>
+    <string name="book_source_delete_file_cache_summary">關聯書籍本機章節快取：%1$d 處（%2$s）</string>
+    <string name="book_source_delete_no_target_hint">目前沒有可遷移的目標書源，僅可執行直接刪除</string>
+    <string name="book_source_delete_data_conflict_reason">目標書源存在同名衝突資料，請勾選覆寫衝突後重試</string>
+    <string name="book_source_delete_aborted_reason">批次遷移已中止</string>
+    <string name="book_source_delete_executing">正在遷移並刪除…</string>
+    <string name="book_source_dedup_extra_evidence">附加證據：%1$s</string>
+    <string name="book_source_dedup_toggle_enable">啟用或停用 %1$s</string>
 </resources>

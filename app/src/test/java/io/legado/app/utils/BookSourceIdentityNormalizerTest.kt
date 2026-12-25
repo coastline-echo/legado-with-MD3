@@ -132,4 +132,18 @@ class BookSourceIdentityNormalizerTest {
             classifyBookSourceUrlConflict("https://www.example.com/v1", existing),
         )
     }
+
+    @Test
+    fun `preserves explicit port on underscore or idn hosts and rejects invalid ports or leading space patterns`() {
+        val underscorePort = normalizeBookSourceIdentity("http://my_site.com:8080/api/")
+        assertEquals("http://my_site.com:8080/api", underscorePort?.canonicalUrl)
+
+        val idnPort = normalizeBookSourceIdentity("https://中文.example.com:8443/v1/")
+        assertNotNull(idnPort)
+        assertTrue(idnPort!!.canonicalUrl.contains(":8443/v1"))
+
+        assertNull(normalizeBookSourceIdentity("http://example.com:9999999999/a"))
+        assertNull(normalizeBookSourceIdentity("http://example.com:0/a"))
+        assertTrue(isInvalidBookSourceImportPattern(" https?://example.com/.*"))
+    }
 }

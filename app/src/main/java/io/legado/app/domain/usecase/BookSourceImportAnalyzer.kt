@@ -66,6 +66,7 @@ data class BookSourceImportCandidate(
     val duplicatePeers: List<BookSourceImportDuplicateRef>,
     val displayGroupIndex: Int,
     val localReference: BookSourceLocalReferenceSummary?,
+    val underlyingLocalStatus: BookSourceImportItemStatus? = null,
 )
 
 data class BookSourceImportAnalysis(
@@ -287,28 +288,6 @@ fun analyzeBookSourceImport(
             )
         }
 
-        val dupKey = bookSourceImportDuplicateKey(rawUrl)
-        val peers = peersByGroupKey[dupKey].orEmpty()
-        val isPrimary = primaryIndexByGroupKey[dupKey] == index
-        if (!isPrimary) {
-            return@mapIndexed BookSourceImportCandidate(
-                originalIndex = index,
-                source = source,
-                matchedLocal = exactLocal,
-                identity = identity,
-                searchUrlHint = searchHint,
-                status = BookSourceImportItemStatus.InternalDuplicate,
-                defaultDecision = BookSourceImportDecision.Skip,
-                selectable = true,
-                canKeepBoth = false,
-                valueScore = valueScore,
-                duplicateGroupKey = dupKey,
-                duplicatePeers = peers,
-                displayGroupIndex = displayGroupIdx,
-                localReference = exactLocal?.bookSourceUrl?.let(localReferences::get),
-            )
-        }
-
         val normalizedLocal = if (exactLocal == null && identity != null) {
             existingByCanonicalUrl[identity.canonicalUrl]?.firstOrNull()
         } else {
@@ -322,7 +301,7 @@ fun analyzeBookSourceImport(
         val matchedLocal = exactLocal ?: normalizedLocal ?: hostLocal
         val localRef = matchedLocal?.bookSourceUrl?.let(localReferences::get)
 
-        val (status, defaultDecision, canKeepBoth) = when {
+        val (localStatus, defaultDecision, canKeepBoth) = when {
             exactLocal != null -> when {
                 !source.hasCoreRules() && exactLocal.hasCoreRules() ->
                     Triple(BookSourceImportItemStatus.IncompleteImport, BookSourceImportDecision.KeepLocal, false)
@@ -341,13 +320,36 @@ fun analyzeBookSourceImport(
                 Triple(BookSourceImportItemStatus.New, BookSourceImportDecision.UseImport, true)
         }
 
+        val dupKey = bookSourceImportDuplicateKey(rawUrl)
+        val peers = peersByGroupKey[dupKey].orEmpty()
+        val isPrimary = primaryIndexByGroupKey[dupKey] == index
+        if (!isPrimary) {
+            return@mapIndexed BookSourceImportCandidate(
+                originalIndex = index,
+                source = source,
+                matchedLocal = matchedLocal,
+                identity = identity,
+                searchUrlHint = searchHint,
+                status = BookSourceImportItemStatus.InternalDuplicate,
+                defaultDecision = BookSourceImportDecision.Skip,
+                selectable = true,
+                canKeepBoth = canKeepBoth,
+                valueScore = valueScore,
+                duplicateGroupKey = dupKey,
+                duplicatePeers = peers,
+                displayGroupIndex = displayGroupIdx,
+                localReference = localRef,
+                underlyingLocalStatus = localStatus,
+            )
+        }
+
         BookSourceImportCandidate(
             originalIndex = index,
             source = source,
             matchedLocal = matchedLocal,
             identity = identity,
             searchUrlHint = searchHint,
-            status = status,
+            status = localStatus,
             defaultDecision = defaultDecision,
             selectable = true,
             canKeepBoth = canKeepBoth,
@@ -356,6 +358,7 @@ fun analyzeBookSourceImport(
             duplicatePeers = peers,
             displayGroupIndex = displayGroupIdx,
             localReference = localRef,
+            underlyingLocalStatus = localStatus,
         )
     }
 

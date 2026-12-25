@@ -26,6 +26,8 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.SnackbarHostState
@@ -52,10 +54,14 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import io.legado.app.R
 import io.legado.app.data.entities.BookSource
 import io.legado.app.domain.usecase.BookSourceImportDecision
+import io.legado.app.domain.usecase.BookSourceImportItemStatus
 import io.legado.app.feature.booksource.delete.BookSourceDeleteImpactDialog
 import io.legado.app.service.BookSourceCheckService
 import io.legado.app.ui.qrcode.QrCodeResult
@@ -69,6 +75,7 @@ import io.legado.app.ui.widget.components.SearchBar
 import io.legado.app.ui.widget.components.alert.AppAlertDialog
 import io.legado.app.ui.widget.components.button.ActionChip
 import io.legado.app.ui.widget.components.button.series.SmallPlainButton
+import io.legado.app.ui.widget.components.card.GlassCard
 import io.legado.app.ui.widget.components.card.ReorderableSelectionItem
 import io.legado.app.ui.widget.components.dialog.TextListInputDialog
 import io.legado.app.ui.widget.components.menu.AppAction
@@ -77,12 +84,7 @@ import io.legado.app.ui.widget.components.menu.AppActionMenu
 import io.legado.app.ui.widget.components.menu.AppMenuAnchor
 import io.legado.app.ui.widget.components.filePicker.FilePickerSheet
 import io.legado.app.ui.widget.components.icon.AppIcons
-import io.legado.app.ui.widget.components.importComponents.BaseImportUiState
-import io.legado.app.ui.widget.components.importComponents.BatchImportDialog
-import io.legado.app.ui.widget.components.importComponents.ImportItemWrapper
-import io.legado.app.ui.widget.components.importComponents.ImportStatus
 import io.legado.app.ui.widget.components.importComponents.SourceInputDialog
-import io.legado.app.ui.widget.components.importComponents.labelText
 import io.legado.app.utils.toastOnUi
 import io.legado.app.ui.widget.components.lazylist.FastScrollLazyColumn
 
@@ -96,7 +98,7 @@ import io.legado.app.ui.widget.components.topbar.TopBarActionButton
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
-import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
 import org.koin.androidx.compose.koinViewModel
 import sh.calvin.reorderable.rememberReorderableLazyListState
 import androidx.compose.foundation.lazy.grid.items as gridItems
@@ -120,31 +122,42 @@ fun BookSourceRouteScreen(
     }
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val snackbarHostState = remember { SnackbarHostState() }
     val clipboardManager = LocalClipboard.current
-    LaunchedEffect(viewModel) {
-        viewModel.effects.collectLatest { effect ->
-            when (effect) {
-                is BookSourceEffect.StartCheck -> {
-                    BookSourceCheckService.start(context, effect.ids, effect.keyword)
-                }
-
-                BookSourceEffect.CancelCheck -> BookSourceCheckService.stop(context)
-
-                BookSourceEffect.ImportFinished -> {
-                    if (closeAfterImport) onImportClosed()
-                }
-
-                is BookSourceEffect.ShowSnackbar -> {
-                    val result = snackbarHostState.showSnackbar(
-                        message = effect.message,
-                        actionLabel = effect.actionLabel,
-                        withDismissAction = true,
-                    )
-                    if (result == SnackbarResult.ActionPerformed && effect.url != null) {
-                        clipboardManager.setClipEntry(
-                            ClipEntry(ClipData.newPlainText("url", effect.url))
+    LaunchedEffect(viewModel, lifecycleOwner) {
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            viewModel.effects.collect { effect ->
+                when (effect) {
+                    is BookSourceEffect.StartCheck -> {
+                        BookSourceCheckService.start(
+                            context = context,
+                            ids = effect.ids,
+                            keyword = effect.keyword,
+                            settings = effect.settings,
                         )
+                    }
+
+                    BookSourceEffect.CancelCheck -> BookSourceCheckService.stop(context)
+                    BookSourceEffect.ResumeCheckQueue -> BookSourceCheckService.resume(context)
+
+                    BookSourceEffect.ImportFinished -> {
+                        if (closeAfterImport) onImportClosed()
+                    }
+
+                    is BookSourceEffect.ShowSnackbar -> {
+                        launch {
+                            val result = snackbarHostState.showSnackbar(
+                                message = effect.message,
+                                actionLabel = effect.actionLabel,
+                                withDismissAction = true,
+                            )
+                            if (result == SnackbarResult.ActionPerformed && effect.url != null) {
+                                clipboardManager.setClipEntry(
+                                    ClipEntry(ClipData.newPlainText("url", effect.url))
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -197,7 +210,7 @@ fun BookSourceScreen(
     var pendingExportIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var showExportSheet by remember { mutableStateOf(false) }
     var showCustomGroup by remember { mutableStateOf(false) }
-    val importSuccess = state.importState as? BaseImportUiState.Success
+    val importSuccess = state.importState as? BookSourceImportUiState.Success
     // 拖动回调先更新本地顺序，让布局与后续命中计算使用同一顺序。
     // 松手后提交一次，等数据源追上再撤掉副本，避免列表闪回旧顺序。
     var dragOrder by remember { mutableStateOf<List<BookSourceItemUi>?>(null) }
@@ -271,7 +284,11 @@ fun BookSourceScreen(
         onDismissRequest = { showOnlineImport = false },
         onConfirm = { text -> showOnlineImport = false; onIntent(BookSourceIntent.Import(text)) })
 
-    BatchImportDialog(
+    val invalidPatternMsg = stringResource(R.string.import_status_invalid_pattern)
+    val missingSourceKeyMsg = stringResource(R.string.import_status_missing_source_key)
+    val invalidUrlMsg = stringResource(R.string.import_status_invalid_url)
+
+    BookSourceImportSheet(
         title = stringResource(R.string.import_book_source),
         importState = state.importState,
         onDismissRequest = {
@@ -288,6 +305,17 @@ fun BookSourceScreen(
                     source
                 )
             )
+        },
+        onSetDecision = { index, decision ->
+            onIntent(BookSourceIntent.SetImportDecision(index, decision))
+        },
+        onBlockedClick = { item ->
+            val reason = when (item.status) {
+                BookSourceImportItemStatus.InvalidPattern -> invalidPatternMsg
+                BookSourceImportItemStatus.MissingSourceKey -> missingSourceKeyMsg
+                else -> invalidUrlMsg
+            }
+            context.toastOnUi(reason)
         },
         configContent = {
             SwitchSettingItem(
@@ -312,11 +340,11 @@ fun BookSourceScreen(
             )
             SettingItem(
                 title = stringResource(R.string.select_new_source),
-                onClick = { onIntent(BookSourceIntent.SelectImportStatus(ImportStatus.New)) },
+                onClick = { onIntent(BookSourceIntent.SelectImportStatus(BookSourceImportItemStatus.New)) },
             )
             SettingItem(
                 title = stringResource(R.string.select_update_source),
-                onClick = { onIntent(BookSourceIntent.SelectImportStatus(ImportStatus.Update)) },
+                onClick = { onIntent(BookSourceIntent.SelectImportStatus(BookSourceImportItemStatus.Update)) },
             )
             SettingItem(
                 title = stringResource(R.string.import_decision_use_import_all),
@@ -339,36 +367,8 @@ fun BookSourceScreen(
         },
         itemTitle = { it.bookSourceName },
         itemSubtitle = { it.bookSourceUrl },
-        groupInternalDuplicates = true,
         itemConflictSubtitle = { item -> formatBookSourceImportSubtitle(item) },
         itemDetailText = { item -> formatBookSourceImportDetail(item) },
-        itemDecisionLabel = { item, decision ->
-            if (!item.isSelectable || item.status == ImportStatus.InternalDuplicate) {
-                null
-            } else {
-                when (decision) {
-                    BookSourceImportDecision.KeepLocal -> stringResource(R.string.import_decision_keep_local)
-                    BookSourceImportDecision.UseImport -> stringResource(R.string.import_decision_use_import)
-                    BookSourceImportDecision.KeepBoth -> stringResource(R.string.import_decision_keep_both)
-                    BookSourceImportDecision.Skip, null -> stringResource(R.string.import_decision_skip)
-                }
-            }
-        },
-        itemDecisionEnabled = { item ->
-            item.isSelectable && item.status != ImportStatus.InternalDuplicate
-        },
-        onNextItemDecision = ::nextBookSourceImportDecision,
-        onSetItemDecision = { index, decision ->
-            onIntent(BookSourceIntent.SetImportDecision(index, decision))
-        },
-        onItemBlockedClick = { item ->
-            val reason = when (item.status) {
-                ImportStatus.InvalidPattern -> context.getString(R.string.import_status_invalid_pattern)
-                ImportStatus.MissingSourceKey -> context.getString(R.string.import_status_missing_source_key)
-                else -> context.getString(R.string.import_status_invalid_url)
-            }
-            context.toastOnUi(reason)
-        },
     )
 
     BookSourceImportGroupDialog(
@@ -443,7 +443,10 @@ fun BookSourceScreen(
             onIntent(BookSourceIntent.UpdateCheckOptions(checkOptionsDraft))
             checkSheet = CheckSheet.Run
         },
-        onDismiss = { checkSheet = CheckSheet.Run },
+        onDismiss = {
+            checkOptionsDraft = state.checkOptions
+            checkSheet = CheckSheet.Run
+        },
     )
 
     BookSourceGroupFilterSheet(
@@ -495,8 +498,12 @@ fun BookSourceScreen(
         onOverwriteConflictsChange = { overwrite ->
             onIntent(BookSourceIntent.SetDeleteOverwriteConflicts(overwrite))
         },
+        onDeleteUnknownCacheChange = { delete ->
+            onIntent(BookSourceIntent.SetDeleteUnknownCache(delete))
+        },
         onConfirmDirectDelete = { onIntent(BookSourceIntent.ConfirmDirectDelete) },
         onConfirmMigrateAndDelete = { onIntent(BookSourceIntent.ConfirmMigrateAndDelete) },
+        onRetryFailedDeletes = { onIntent(BookSourceIntent.RetryFailedDeletes) },
         onDismissOutcomes = { onIntent(BookSourceIntent.DismissDeleteOutcomes) },
     )
 
@@ -688,6 +695,40 @@ fun BookSourceScreen(
                 ),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                if (state.pendingCheckQueue) {
+                    item(key = "pending-check-queue", contentType = "banner") {
+                        GlassCard(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(12.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                AppText(
+                                    text = stringResource(R.string.book_source_dedup_pending_check_banner),
+                                    style = LegadoTheme.typography.bodyMedium,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    SmallPlainButton(
+                                        text = stringResource(R.string.book_source_dedup_discard_check),
+                                        onClick = { onIntent(BookSourceIntent.DiscardCheckQueue) },
+                                    )
+                                    SmallPlainButton(
+                                        text = stringResource(R.string.book_source_dedup_resume_check),
+                                        icon = Icons.Default.PlayArrow,
+                                        onClick = { onIntent(BookSourceIntent.ResumeCheckQueue) },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
                 displayedRules.forEachIndexed { index, item ->
                     if (state.groupByDomain && (index == 0 || displayedRules[index - 1].domain != item.domain)) {
                         item(key = "domain:${item.domain}", contentType = "domain-header") {
@@ -839,7 +880,7 @@ fun BookSourceScreen(
 }
 
 @Composable
-private fun formatBookSourceImportSubtitle(item: ImportItemWrapper<BookSource>): String {
+private fun formatBookSourceImportSubtitle(item: BookSourceImportItemUi): String {
     val parts = buildList {
         item.data.bookSourceUrl.takeIf { it.isNotBlank() }?.let(::add)
         item.oldData?.let { local ->
@@ -859,7 +900,7 @@ private fun formatBookSourceImportSubtitle(item: ImportItemWrapper<BookSource>):
                 )
             }
         }
-        if (item.duplicatePeers.size > 1 && item.status != ImportStatus.InternalDuplicate) {
+        if (item.duplicatePeers.size > 1 && item.status != BookSourceImportItemStatus.InternalDuplicate) {
             add(stringResource(R.string.import_detail_duplicate_peers, item.duplicatePeers.size))
         }
     }
@@ -867,13 +908,27 @@ private fun formatBookSourceImportSubtitle(item: ImportItemWrapper<BookSource>):
 }
 
 @Composable
-private fun formatBookSourceImportDetail(item: ImportItemWrapper<BookSource>): String {
+private fun formatBookSourceImportDetail(item: BookSourceImportItemUi): String {
     val source = item.data
     val sourceType = when (source.bookSourceType) {
         1 -> stringResource(R.string.import_source_type_audio)
         2 -> stringResource(R.string.import_source_type_image)
         3 -> stringResource(R.string.import_source_type_file)
         else -> stringResource(R.string.import_source_type_text)
+    }
+    val statusText = when (item.status) {
+        BookSourceImportItemStatus.New -> stringResource(R.string.import_status_new)
+        BookSourceImportItemStatus.Update -> stringResource(R.string.import_status_update)
+        BookSourceImportItemStatus.Existing -> stringResource(R.string.import_status_existing)
+        BookSourceImportItemStatus.RawSourceKeyConflict -> stringResource(R.string.import_status_raw_source_key_conflict)
+        BookSourceImportItemStatus.NormalizedConflict -> stringResource(R.string.import_status_normalized_conflict)
+        BookSourceImportItemStatus.HostConflict -> stringResource(R.string.import_status_host_conflict)
+        BookSourceImportItemStatus.InternalDuplicate -> stringResource(R.string.import_status_internal_duplicate)
+        BookSourceImportItemStatus.InvalidUrl -> stringResource(R.string.import_status_invalid_url)
+        BookSourceImportItemStatus.InvalidPattern -> stringResource(R.string.import_status_invalid_pattern)
+        BookSourceImportItemStatus.MissingSourceKey -> stringResource(R.string.import_status_missing_source_key)
+        BookSourceImportItemStatus.IncompleteImport -> stringResource(R.string.import_status_incomplete_import)
+        BookSourceImportItemStatus.IncompleteLocal -> stringResource(R.string.import_status_incomplete_local)
     }
     val detailText = StringBuilder()
     detailText.appendLine(stringResource(R.string.import_detail_import_section))
@@ -882,7 +937,7 @@ private fun formatBookSourceImportDetail(item: ImportItemWrapper<BookSource>): S
     detailText.appendLine(stringResource(R.string.import_detail_type_group, sourceType, source.bookSourceGroup ?: "-"))
     detailText.appendLine()
     detailText.appendLine(stringResource(R.string.import_detail_result_section))
-    detailText.appendLine(item.status.labelText())
+    detailText.appendLine(statusText)
     item.oldData?.let { local ->
         detailText.appendLine(stringResource(R.string.import_detail_local_source_name, local.bookSourceName))
         detailText.appendLine(stringResource(R.string.import_detail_local_address, local.bookSourceUrl))

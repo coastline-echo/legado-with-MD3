@@ -95,5 +95,12 @@ class BookSourceDeleteMigrationPolicyTest {
         assertEquals(SourceCacheOwnership.Explicit, classifySourceCacheKey("loginHeader_$url", url))
         assertEquals(SourceCacheOwnership.Unknown, classifySourceCacheKey("custom_cache_${url}_data", url))
         assertEquals(null, classifySourceCacheKey("unrelated_key", url))
+        assertEquals(null, classifySourceCacheKey("sourceVariable_a", ""))
+    }
+
+    @Test
+    fun `cookieDomainOf preserves full ipv4 hosts instead of truncating`() {
+        assertEquals("192.168.1.1", cookieDomainOf("http://192.168.1.1:8080"))
+        assertEquals("10.0.1.1", cookieDomainOf("http://10.0.1.1"))
     }
 }

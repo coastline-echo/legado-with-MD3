@@ -111,4 +111,23 @@ class BookSourceDedupAnalyzerTest {
         assertEquals(freshSource.bookSourceUrl, group.recommendation.sourceUrl)
         assertFalse(BookSourceRecommendationReason.SearchValidated in staleProfile.reasons)
     }
+
+    @Test
+    fun `similar name preserves evidence types detects rename in signature and crosses bucket boundaries`() = runBlocking {
+        // 长度 7 与 8 跨过 length/4 分桶边界，应仍能命中 SimilarName 且保留 evidenceTypes
+        val s1 = makeSource("https://n1.example.com", "超级小说网一二")
+        val s2 = makeSource("https://n2.example.com", "超级小说网一二三")
+        val sigBefore = BookSourceDedupAnalyzer.computeSourceSignature(listOf(s1, s2))
+        val sigRenamed = BookSourceDedupAnalyzer.computeSourceSignature(
+            listOf(s1.copy(bookSourceName = "完全改名"), s2)
+        )
+        assertNotEquals(sigBefore, sigRenamed)
+
+        val groups = BookSourceDedupAnalyzer.analyze(
+            inputs = listOf(BookSourceDedupSourceInput(s1), BookSourceDedupSourceInput(s2))
+        )
+        val group = groups.single()
+        assertEquals(BookSourceMatchType.SimilarName, group.matchType)
+        assertTrue(group.sources.all { BookSourceMatchType.SimilarName in it.evidenceTypes })
+    }
 }

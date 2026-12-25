@@ -649,8 +649,8 @@ val appModule = module {
     singleOf(::BookSourceDedupUseCase)
     singleOf(::BookSourceDedupScanRunner)
     single { BookSourceDedupScanCoordinator(get()) }
-    singleOf(::BookSourceDeleteImpactUseCase)
-    singleOf(::BookSourceSafeDeleteUseCase)
+    single { BookSourceDeleteImpactUseCase(get(), get(), get(), get()) }
+    single { BookSourceSafeDeleteUseCase(get(), get(), get(), get(), get(), get(), get()) }
     viewModelOf(::BookSourceViewModel)
     viewModelOf(::BookSourceDedupViewModel)
     viewModelOf(::BookSourceEditViewModel)

@@ -55,7 +55,10 @@ sealed interface BookSourceEditSheet {
 }
 
 sealed interface BookSourceEditIntent {
-    data class Load(val sourceUrl: String?) : BookSourceEditIntent
+    data class Load(
+        val sourceUrl: String?,
+        val forceReload: Boolean = false,
+    ) : BookSourceEditIntent
     data class SelectTab(val tab: BookSourceEditTab) : BookSourceEditIntent
     data class UpdateField(val path: String, val value: String) : BookSourceEditIntent
     data class SetEnabled(val value: Boolean) : BookSourceEditIntent

@@ -345,4 +345,29 @@ class BookSourceCheckRepositoryTest {
             observerScope.cancel()
         }
     }
+
+    @Test
+    fun `resolvedUrl only keeps entry stage url and does not get overwritten by content stage`() = runBlocking {
+        val source = sampleSource("https://entry.example.com")
+        db.bookSourceDao.insert(source)
+
+        val repo = BookSourceCheckRepository(
+            bookSourceRepository = bookSourceRepository,
+            settingsGateway = FakeCheckSettingsGateway(),
+            recordDao = db.bookSourceCheckRecordDao,
+            ioDispatcher = Dispatchers.IO,
+            observeSourceChanges = false,
+            sourceChecker = { _, _, _, stages, onResolvedUrl ->
+                onResolvedUrl("https://redirect-host.example.com/search")
+                onResolvedUrl("https://redirect-host.example.com/chapter/1")
+                stages[BookSourceCheckStage.Search] = BookSourceCheckStatus.Succeeded
+            },
+        )
+
+        repo.check(setOf(source.bookSourceUrl), "我的")
+        assertEquals(
+            "https://redirect-host.example.com/search",
+            repo.state.value.results[source.bookSourceUrl]?.resolvedUrl,
+        )
+    }
 }

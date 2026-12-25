@@ -82,4 +82,36 @@ class BookSourceEditViewModelTest {
         assertNull(db.bookSourceDao.getBookSource(oldUrl))
         assertFalse(viewModel.uiState.value.dirty)
     }
+
+    @Test
+    fun `re-entering same session preserves draft and colliding url save refuses silent overwrite`() = runBlocking {
+        val urlA = "https://edit-a.example.com"
+        val urlB = "https://edit-b.example.com"
+        db.bookSourceDao.insert(
+            BookSource(bookSourceUrl = urlA, bookSourceName = "书源A"),
+            BookSource(bookSourceUrl = urlB, bookSourceName = "书源B"),
+        )
+
+        val viewModel = BookSourceEditViewModel(app, BookSourceRepository(db.bookSourceDao))
+        viewModel.onIntent(BookSourceEditIntent.Load(urlA))
+        withTimeout(3_000) {
+            viewModel.uiState.first { !it.loading && it.errorMessage == null }
+        }
+
+        viewModel.onIntent(BookSourceEditIntent.UpdateField("bookSourceName", "修改后A"))
+        // 同一编辑会话内再次收到同路由 Load（如旋转屏幕或调试返回），不得丢弃未保存草稿
+        viewModel.onIntent(BookSourceEditIntent.Load(urlA))
+        val nameValue = viewModel.uiState.value.fieldGroups[BookSourceEditTab.Base]
+            ?.firstOrNull { it.path == "bookSourceName" }?.value
+        assertEquals("修改后A", nameValue)
+
+        // 将地址改为已存在的 urlB 并保存，不得静默覆写 书源B，且 书源A 与 书源B 均完整保留
+        viewModel.onIntent(BookSourceEditIntent.UpdateField("bookSourceUrl", urlB))
+        viewModel.onIntent(BookSourceEditIntent.Save)
+        withTimeout(3_000) {
+            viewModel.uiState.first { !it.saving }
+        }
+        assertEquals("书源B", db.bookSourceDao.getBookSource(urlB)?.bookSourceName)
+        assertNotNull(db.bookSourceDao.getBookSource(urlA))
+    }
 }

@@ -6,10 +6,11 @@ import androidx.compose.runtime.Stable
 import io.legado.app.data.entities.BookSource
 import io.legado.app.domain.gateway.CheckSourceSettings
 import io.legado.app.domain.usecase.BookSourceImportDecision
+import io.legado.app.domain.usecase.BookSourceImportDuplicateRef
+import io.legado.app.domain.usecase.BookSourceImportItemStatus
+import io.legado.app.domain.usecase.BookSourceLocalReferenceSummary
 import io.legado.app.domain.usecase.CookieMigrationDecision
 import io.legado.app.feature.booksource.delete.BookSourceDeletePreviewState
-import io.legado.app.ui.widget.components.importComponents.BaseImportUiState
-import io.legado.app.ui.widget.components.importComponents.ImportStatus
 import io.legado.app.ui.widget.components.list.InteractionState
 import io.legado.app.ui.widget.components.list.ListUiState
 import io.legado.app.ui.widget.components.list.SelectableItem
@@ -17,6 +18,7 @@ import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.ImmutableSet
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.persistentSetOf
+import java.util.UUID
 
 @Immutable
 data class BookSourceItemUi(
@@ -30,8 +32,7 @@ data class BookSourceItemUi(
     val hasExploreUrl: Boolean,
     val checkMessage: String? = null,
     val customOrder: Int,
-) : SelectableItem<String> {
-}
+) : SelectableItem<String>
 
 @Immutable
 data class BookSourceCheckOptionsUi(
@@ -47,6 +48,51 @@ data class BookSourceCheckOptionsUi(
     val checkContent: Boolean = true,
 )
 
+/** 书源专属批量导入条目 UI 状态（从通用 ImportState 彻底剥离）。 */
+@Stable
+data class BookSourceImportItemUi(
+    val data: BookSource,
+    val oldData: BookSource? = null,
+    val isSelected: Boolean = true,
+    val status: BookSourceImportItemStatus = BookSourceImportItemStatus.New,
+    val underlyingLocalStatus: BookSourceImportItemStatus? = null,
+    val entryId: String = UUID.randomUUID().toString(),
+    val isSelectable: Boolean = true,
+    val canKeepBoth: Boolean = false,
+    val decision: BookSourceImportDecision = BookSourceImportDecision.UseImport,
+    val normalizedUrl: String? = null,
+    val host: String? = null,
+    val searchUrlHint: String? = null,
+    val localReference: BookSourceLocalReferenceSummary? = null,
+    val duplicateGroupKey: String? = null,
+    val displayGroupIndex: Int = 0,
+    val duplicatePeers: ImmutableList<BookSourceImportDuplicateRef> = persistentListOf(),
+    val valueScore: Int = 0,
+    val originalIndex: Int = 0,
+) {
+    val effectiveLocalStatus: BookSourceImportItemStatus
+        get() = underlyingLocalStatus ?: status
+}
+
+/** 书源专属批量导入流转状态。 */
+@Stable
+sealed interface BookSourceImportUiState {
+    data object Idle : BookSourceImportUiState
+    data object Loading : BookSourceImportUiState
+    data class Error(val msg: String) : BookSourceImportUiState
+    data class Success(
+        val source: String,
+        val items: ImmutableList<BookSourceImportItemUi>,
+        val version: Int = 0,
+        val keepOriginalName: Boolean = false,
+        val keepOriginalGroup: Boolean = false,
+        val keepOriginalEnable: Boolean = false,
+        val customGroup: String? = null,
+        val isAddGroup: Boolean = false,
+        val inlineError: String? = null,
+    ) : BookSourceImportUiState
+}
+
 @Stable
 data class BookSourceUiState(
     override val items: ImmutableList<BookSourceItemUi> = persistentListOf(),
@@ -58,9 +104,10 @@ data class BookSourceUiState(
     val sort: BookSourceSort = BookSourceSort.Default,
     val sortAscending: Boolean = true,
     val groupByDomain: Boolean = false,
-    val importState: BaseImportUiState<BookSource> = BaseImportUiState.Idle,
+    val importState: BookSourceImportUiState = BookSourceImportUiState.Idle,
     val checkProgress: String? = null,
     val checkOptions: BookSourceCheckOptionsUi = BookSourceCheckOptionsUi(),
+    val pendingCheckQueue: Boolean = false,
     val interaction: InteractionState = InteractionState(isLoading = true),
     val deletePreview: BookSourceDeletePreviewState? = null,
 ) : ListUiState<BookSourceItemUi> {
@@ -80,15 +127,16 @@ sealed interface BookSourceIntent {
     data class SetEnabled(val id: String, val enabled: Boolean) : BookSourceIntent
     data class SetEnabledForSelection(val ids: Set<String>, val enabled: Boolean) : BookSourceIntent
     data class SetExploreEnabled(val ids: Set<String>, val enabled: Boolean) : BookSourceIntent
-    data class Delete(val ids: Set<String>) : BookSourceIntent
     data class PrepareDelete(val ids: Set<String>) : BookSourceIntent
     data object CancelDelete : BookSourceIntent
     data class SelectDeleteTarget(val sourceUrl: String, val targetUrl: String) : BookSourceIntent
     data class SelectDeleteTargetForAll(val targetUrl: String) : BookSourceIntent
     data class SetDeleteCookieDecision(val decision: CookieMigrationDecision) : BookSourceIntent
     data class SetDeleteOverwriteConflicts(val overwrite: Boolean) : BookSourceIntent
+    data class SetDeleteUnknownCache(val delete: Boolean) : BookSourceIntent
     data object ConfirmDirectDelete : BookSourceIntent
     data object ConfirmMigrateAndDelete : BookSourceIntent
+    data object RetryFailedDeletes : BookSourceIntent
     data object DismissDeleteOutcomes : BookSourceIntent
     data class MoveToEdge(val ids: Set<String>, val toTop: Boolean) : BookSourceIntent
     data class MoveItem(val from: Int, val to: Int) : BookSourceIntent
@@ -112,6 +160,8 @@ sealed interface BookSourceIntent {
 
     data class UpdateCheckOptions(val options: BookSourceCheckOptionsUi) : BookSourceIntent
     data object CancelCheck : BookSourceIntent
+    data object ResumeCheckQueue : BookSourceIntent
+    data object DiscardCheckQueue : BookSourceIntent
     /**
      * 导入书源。[input] 支持三种形态：书源 JSON 文本、在线地址（http/https）、
      * 本地文件 URI（content://、file://）。
@@ -124,7 +174,7 @@ sealed interface BookSourceIntent {
     data class SetImportDecision(val index: Int, val decision: BookSourceImportDecision) : BookSourceIntent
     data class SetImportDecisionForAll(val decision: BookSourceImportDecision) : BookSourceIntent
     data class UpdateImportItem(val index: Int, val source: BookSource) : BookSourceIntent
-    data class SelectImportStatus(val status: ImportStatus) : BookSourceIntent
+    data class SelectImportStatus(val status: BookSourceImportItemStatus) : BookSourceIntent
     data class SetImportKeepName(val enabled: Boolean) : BookSourceIntent
     data class SetImportKeepGroup(val enabled: Boolean) : BookSourceIntent
     data class SetImportKeepEnable(val enabled: Boolean) : BookSourceIntent
@@ -137,10 +187,11 @@ sealed interface BookSourceEffect {
     data class StartCheck(
         val ids: Set<String>,
         val keyword: String,
+        val settings: CheckSourceSettings,
     ) : BookSourceEffect
 
     data object CancelCheck : BookSourceEffect
-
+    data object ResumeCheckQueue : BookSourceEffect
     data object ImportFinished : BookSourceEffect
 
     data class ShowSnackbar(

@@ -1,14 +1,12 @@
 package io.legado.app.feature.booksource.delete
 
+import android.annotation.SuppressLint
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.Stable
@@ -47,6 +45,8 @@ data class BookSourceDeleteImpactItemUi(
     val sharedCookieSourceCount: Int,
     val explicitCacheCount: Int,
     val unknownCacheCount: Int,
+    val fileCacheCount: Int = 0,
+    val fileCacheBytes: Long = 0L,
 ) {
     val hasImpact: Boolean
         get() = referencedBookCount > 0 || cookieCount > 0 || explicitCacheCount > 0 || unknownCacheCount > 0
@@ -58,6 +58,16 @@ data class BookSourceDeleteTargetOptionUi(
     val sourceName: String,
 )
 
+@Immutable
+data class BookSourceDeleteOutcomeUi(
+    val sourceUrl: String,
+    val targetUrl: String?,
+    val migratedSucceeded: Boolean,
+    val deleted: Boolean,
+    val failureReason: String? = null,
+    val conflictKeys: ImmutableList<String> = persistentListOf(),
+)
+
 @Stable
 data class BookSourceDeletePreviewState(
     val sourceUrls: ImmutableSet<String>,
@@ -66,15 +76,17 @@ data class BookSourceDeletePreviewState(
     val targetsBySource: ImmutableMap<String, String?> = persistentMapOf(),
     val cookieDecision: CookieMigrationDecision = CookieMigrationDecision.Keep,
     val overwriteDataConflicts: Boolean = false,
+    val deleteUnknownCache: Boolean = false,
     val loading: Boolean = true,
     val executing: Boolean = false,
-    val outcomes: ImmutableList<BookSourceDeleteExecutionOutcome> = persistentListOf(),
+    val outcomes: ImmutableList<BookSourceDeleteOutcomeUi> = persistentListOf(),
 ) {
     val requiresMigration: Boolean
         get() = items.any { it.hasImpact }
 
     val canConfirmMigrate: Boolean
         get() = !loading && !executing && items.isNotEmpty() &&
+            targetOptions.isNotEmpty() &&
             items.all { !targetsBySource[it.sourceUrl].isNullOrBlank() }
 }
 
@@ -89,6 +101,18 @@ fun BookSourceDeleteImpactSummary.toDeleteImpactItemUi(
     sharedCookieSourceCount = sharedCookieSourceUrls.size,
     explicitCacheCount = sourceDataItems.size,
     unknownCacheCount = unknownSourceDataItems.size,
+    fileCacheCount = fileCacheItems.size,
+    fileCacheBytes = fileCacheItems.sumOf { it.sizeBytes },
+)
+
+/** 将领域删除执行结果转为不可变 UI 模型。 */
+fun BookSourceDeleteExecutionOutcome.toUi(): BookSourceDeleteOutcomeUi = BookSourceDeleteOutcomeUi(
+    sourceUrl = sourceUrl,
+    targetUrl = targetUrl,
+    migratedSucceeded = migratedSucceeded,
+    deleted = deleted,
+    failureReason = failureReason,
+    conflictKeys = conflictKeys.toImmutableList(),
 )
 
 /**
@@ -96,6 +120,7 @@ fun BookSourceDeleteImpactSummary.toDeleteImpactItemUi(
  * - 无关联数据时提供轻量直接确认；
  * - 有关联书籍/Cookie/变量缓存时强制展示影响与分源迁移目标选择，并保留直接删除入口。
  */
+@SuppressLint("ConfigurationScreenWidthHeight")
 @Composable
 fun BookSourceDeleteImpactDialog(
     state: BookSourceDeletePreviewState?,
@@ -104,24 +129,26 @@ fun BookSourceDeleteImpactDialog(
     onSelectTargetForAll: (targetUrl: String) -> Unit,
     onCookieDecisionChange: (CookieMigrationDecision) -> Unit,
     onOverwriteConflictsChange: (Boolean) -> Unit,
+    onDeleteUnknownCacheChange: (Boolean) -> Unit = {},
     onConfirmDirectDelete: () -> Unit,
     onConfirmMigrateAndDelete: () -> Unit,
+    onRetryFailedDeletes: (() -> Unit)? = null,
     onDismissOutcomes: () -> Unit,
 ) {
     if (state == null) return
+    val maxDialogHeight = LocalConfiguration.current.screenHeightDp.dp * 0.48f
 
     if (state.outcomes.isNotEmpty()) {
+        val hasFailed = state.outcomes.any { !it.deleted }
         AppAlertDialog(
             show = true,
             onDismissRequest = onDismissOutcomes,
             title = stringResource(R.string.book_source_delete_outcomes_title),
+            contentMaxHeight = maxDialogHeight,
             content = {
                 val namesByUrl = state.items.associate { it.sourceUrl to it.sourceName }
                 Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = LocalConfiguration.current.screenHeightDp.dp * 0.45f)
-                        .verticalScroll(rememberScrollState()),
+                    modifier = Modifier.fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     state.outcomes.forEach { outcome ->
@@ -175,6 +202,8 @@ fun BookSourceDeleteImpactDialog(
             },
             confirmText = stringResource(R.string.ok),
             onConfirm = onDismissOutcomes,
+            dismissText = stringResource(R.string.retry),
+            onDismiss = if (hasFailed && onRetryFailedDeletes != null) onRetryFailedDeletes else null,
         )
         return
     }
@@ -208,13 +237,14 @@ fun BookSourceDeleteImpactDialog(
             show = true,
             onDismissRequest = onDismissRequest,
             title = stringResource(R.string.delete),
-            text = stringResource(R.string.sure_del),
+            text = if (state.executing) stringResource(R.string.book_source_delete_executing)
+            else stringResource(R.string.sure_del),
             dismissible = !state.executing,
             confirmText = stringResource(R.string.ok),
             confirmEnabled = !state.executing,
             onConfirm = onConfirmDirectDelete,
             dismissText = stringResource(R.string.cancel),
-            onDismiss = onDismissRequest,
+            onDismiss = if (state.executing) null else onDismissRequest,
         )
         return
     }
@@ -232,14 +262,34 @@ fun BookSourceDeleteImpactDialog(
         onDismissRequest = onDismissRequest,
         title = stringResource(R.string.book_source_delete_preview_title),
         dismissible = !state.executing,
+        contentMaxHeight = maxDialogHeight,
         content = {
             Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = LocalConfiguration.current.screenHeightDp.dp * 0.52f)
-                    .verticalScroll(rememberScrollState()),
+                modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
+                if (state.executing) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        AppCircularProgressIndicator()
+                        AppText(
+                            text = stringResource(R.string.book_source_delete_executing),
+                            style = LegadoTheme.typography.bodyMedium,
+                        )
+                    }
+                }
+
+                if (choiceOptions.isEmpty()) {
+                    AppText(
+                        text = stringResource(R.string.book_source_delete_no_target_hint),
+                        style = LegadoTheme.typography.bodySmall,
+                        color = LegadoTheme.colorScheme.secondary,
+                    )
+                }
+
                 if (state.items.size > 1 && choiceOptions.isNotEmpty()) {
                     val commonTarget = state.items
                         .map { state.targetsBySource[it.sourceUrl] }
@@ -270,6 +320,9 @@ fun BookSourceDeleteImpactDialog(
                                 color = LegadoTheme.colorScheme.primary,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .padding(horizontal = 8.dp, vertical = 6.dp),
                             )
                         }
                     }
@@ -303,6 +356,17 @@ fun BookSourceDeleteImpactDialog(
                                 style = LegadoTheme.typography.bodySmall,
                                 color = LegadoTheme.colorScheme.onSurfaceVariant,
                             )
+                            if (item.fileCacheCount > 0) {
+                                AppText(
+                                    text = stringResource(
+                                        R.string.book_source_delete_file_cache_summary,
+                                        item.fileCacheCount,
+                                        formatByteSize(item.fileCacheBytes),
+                                    ),
+                                    style = LegadoTheme.typography.bodySmall,
+                                    color = LegadoTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
                             if (item.sharedCookieSourceCount > 0) {
                                 AppText(
                                     text = stringResource(
@@ -337,6 +401,9 @@ fun BookSourceDeleteImpactDialog(
                                             color = LegadoTheme.colorScheme.primary,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier
+                                                .minimumInteractiveComponentSize()
+                                                .padding(horizontal = 8.dp, vertical = 6.dp),
                                         )
                                     }
                                 }
@@ -346,17 +413,59 @@ fun BookSourceDeleteImpactDialog(
                 }
 
                 if (state.items.any { it.cookieCount > 0 }) {
-                    CheckboxItem(
-                        title = stringResource(R.string.book_source_delete_cookie_copy),
-                        checked = state.cookieDecision == CookieMigrationDecision.Copy,
-                        enabled = !state.executing,
-                        onCheckedChange = { checked ->
-                            onCookieDecisionChange(
-                                if (checked) CookieMigrationDecision.Copy
-                                else CookieMigrationDecision.Keep
-                            )
-                        },
+                    val cookieOptions = persistentListOf(
+                        AppChoiceOption(
+                            id = CookieMigrationDecision.Keep.name,
+                            label = stringResource(R.string.book_source_delete_cookie_keep),
+                        ),
+                        AppChoiceOption(
+                            id = CookieMigrationDecision.Copy.name,
+                            label = stringResource(R.string.book_source_delete_cookie_copy),
+                        ),
+                        AppChoiceOption(
+                            id = CookieMigrationDecision.Delete.name,
+                            label = stringResource(R.string.book_source_delete_cookie_delete),
+                        ),
                     )
+                    val selectedCookieLabel = when (state.cookieDecision) {
+                        CookieMigrationDecision.Copy -> stringResource(R.string.book_source_delete_cookie_copy)
+                        CookieMigrationDecision.Delete -> stringResource(R.string.book_source_delete_cookie_delete)
+                        CookieMigrationDecision.Keep,
+                        CookieMigrationDecision.Confirm -> stringResource(R.string.book_source_delete_cookie_keep)
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        AppText(
+                            text = stringResource(R.string.book_source_delete_cookie_strategy_label),
+                            style = LegadoTheme.typography.labelLarge,
+                        )
+                        AppChoiceDropdown(
+                            options = cookieOptions,
+                            selectedId = state.cookieDecision.name,
+                            onSelect = { id ->
+                                val next = CookieMigrationDecision.entries.firstOrNull { it.name == id }
+                                    ?: CookieMigrationDecision.Keep
+                                onCookieDecisionChange(next)
+                            },
+                            title = stringResource(R.string.book_source_delete_cookie_strategy_label),
+                            compact = true,
+                            enabled = !state.executing,
+                        ) {
+                            AppText(
+                                text = selectedCookieLabel,
+                                style = LegadoTheme.typography.labelMedium,
+                                color = LegadoTheme.colorScheme.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                            )
+                        }
+                    }
                 }
 
                 if (state.items.any { it.explicitCacheCount > 0 }) {
@@ -365,6 +474,15 @@ fun BookSourceDeleteImpactDialog(
                         checked = state.overwriteDataConflicts,
                         enabled = !state.executing,
                         onCheckedChange = onOverwriteConflictsChange,
+                    )
+                }
+
+                if (state.items.any { it.unknownCacheCount > 0 }) {
+                    CheckboxItem(
+                        title = stringResource(R.string.book_source_delete_unknown_cache),
+                        checked = state.deleteUnknownCache,
+                        enabled = !state.executing,
+                        onCheckedChange = onDeleteUnknownCacheChange,
                     )
                 }
 
@@ -384,7 +502,7 @@ fun BookSourceDeleteImpactDialog(
         confirmEnabled = state.canConfirmMigrate,
         onConfirm = onConfirmMigrateAndDelete,
         dismissText = stringResource(R.string.cancel),
-        onDismiss = onDismissRequest,
+        onDismiss = if (state.executing) null else onDismissRequest,
     )
 }
 
@@ -398,6 +516,14 @@ private fun formatDeleteFailureReason(reason: String?): String = when {
         stringResource(R.string.book_source_delete_book_migration_failed, count)
     }
     reason == "data_conflict" ->
-        stringResource(R.string.book_source_delete_overwrite_conflicts)
+        stringResource(R.string.book_source_delete_data_conflict_reason)
+    reason == "aborted" ->
+        stringResource(R.string.book_source_delete_aborted_reason)
     else -> reason
+}
+
+private fun formatByteSize(bytes: Long): String = when {
+    bytes >= 1024L * 1024L -> String.format(java.util.Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
+    bytes >= 1024L -> String.format(java.util.Locale.US, "%.1f KB", bytes / 1024.0)
+    else -> "$bytes B"
 }

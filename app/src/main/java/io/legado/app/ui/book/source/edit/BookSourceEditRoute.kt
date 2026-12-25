@@ -5,7 +5,10 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import io.legado.app.R
 import io.legado.app.data.entities.BookSource
 import io.legado.app.ui.book.search.SearchScope
@@ -16,7 +19,6 @@ import io.legado.app.utils.getClipText
 import io.legado.app.utils.sendToClip
 import io.legado.app.utils.share
 import io.legado.app.utils.toastOnUi
-import kotlinx.coroutines.flow.collectLatest
 
 @Composable
 fun BookSourceEditRoute(
@@ -28,32 +30,38 @@ fun BookSourceEditRoute(
     onSearch: (SearchScope) -> Unit,
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val state by viewModel.uiState.collectAsStateWithLifecycle()
 
     LaunchedEffect(sourceUrl, viewModel) {
         viewModel.onIntent(BookSourceEditIntent.Load(sourceUrl))
-        viewModel.effects.collectLatest { effect ->
-            when (effect) {
-                is BookSourceEditEffect.Finish ->
-                    onBack(effect.sourceUrl.takeIf { it.isNotEmpty() })
+    }
 
-                is BookSourceEditEffect.OpenDebug -> onDebug(effect.sourceUrl)
-                is BookSourceEditEffect.OpenLogin -> onLogin(effect.sourceUrl)
-                is BookSourceEditEffect.OpenSearch ->
-                    GSON.fromJsonObject<BookSource>(effect.sourceJson).getOrNull()?.let { source ->
-                        onSearch(SearchScope(source))
+    LaunchedEffect(viewModel, lifecycleOwner) {
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            viewModel.effects.collect { effect ->
+                when (effect) {
+                    is BookSourceEditEffect.Finish ->
+                        onBack(effect.sourceUrl.takeIf { it.isNotEmpty() })
+
+                    is BookSourceEditEffect.OpenDebug -> onDebug(effect.sourceUrl)
+                    is BookSourceEditEffect.OpenLogin -> onLogin(effect.sourceUrl)
+                    is BookSourceEditEffect.OpenSearch ->
+                        GSON.fromJsonObject<BookSource>(effect.sourceJson).getOrNull()?.let { source ->
+                            onSearch(SearchScope(source))
+                        }
+
+                    is BookSourceEditEffect.CopyText -> context.sendToClip(effect.text)
+                    is BookSourceEditEffect.ShareText -> context.share(effect.text)
+                    BookSourceEditEffect.ReadClipboard -> {
+                        val text = context.getClipText()
+                        if (text.isNullOrBlank()) context.toastOnUi(R.string.empty_clipboard)
+                        else viewModel.onIntent(BookSourceEditIntent.ImportText(text))
                     }
 
-                is BookSourceEditEffect.CopyText -> context.sendToClip(effect.text)
-                is BookSourceEditEffect.ShareText -> context.share(effect.text)
-                BookSourceEditEffect.ReadClipboard -> {
-                    val text = context.getClipText()
-                    if (text.isNullOrBlank()) context.toastOnUi("剪贴板为空")
-                    else viewModel.onIntent(BookSourceEditIntent.ImportText(text))
+                    is BookSourceEditEffect.OpenVariable -> Unit
+                    is BookSourceEditEffect.ShowMessage -> context.toastOnUi(effect.message)
                 }
-
-                is BookSourceEditEffect.OpenVariable -> Unit
-                is BookSourceEditEffect.ShowMessage -> context.toastOnUi(effect.message)
             }
         }
     }
@@ -61,6 +69,7 @@ fun BookSourceEditRoute(
     BookSourceEditScreen(
         state = state,
         onIntent = viewModel::onIntent,
+        onRetryLoad = { viewModel.onIntent(BookSourceEditIntent.Load(sourceUrl, forceReload = true)) },
     )
     AppAlertDialog(
         show = state.activeDialog == BookSourceEditDialog.ConfirmDiscard,

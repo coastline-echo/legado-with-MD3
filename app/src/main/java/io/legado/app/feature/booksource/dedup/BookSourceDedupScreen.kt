@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -52,9 +53,11 @@ import io.legado.app.ui.widget.components.AppTextField
 import io.legado.app.ui.widget.components.SearchBar
 import io.legado.app.ui.widget.components.alert.AppAlertDialog
 import io.legado.app.ui.widget.components.button.ActionChip
+import io.legado.app.ui.widget.components.button.ToggleChip
 import io.legado.app.ui.widget.components.button.series.SmallPlainButton
 import io.legado.app.ui.widget.components.card.GlassCard
 import io.legado.app.ui.widget.components.card.SelectionItemCard
+import io.legado.app.ui.widget.components.icon.AppIcon
 import io.legado.app.ui.widget.components.icon.AppIcons
 import io.legado.app.ui.widget.components.lazylist.FastScrollLazyColumn
 import io.legado.app.ui.widget.components.menu.AppAction
@@ -93,13 +96,23 @@ fun BookSourceDedupScreen(
 
     val scrollBehavior = GlassTopAppBarDefaults.defaultScrollBehavior()
     val listState = rememberLazyListState()
-    val visibleGroups = state.visibleGroups
+    val visibleGroups = remember(
+        state.groups,
+        state.searchQuery,
+        state.filter,
+        state.enabledFilter,
+        state.sort,
+        state.showIgnored,
+    ) {
+        state.visibleGroups
+    }
     var checkSheet by remember(state.checkSourceUrls) {
         mutableStateOf(if (state.checkSourceUrls != null) DedupCheckSheet.Run else null)
     }
     var checkOptionsDraft by remember(state.checkOptions) { mutableStateOf(state.checkOptions) }
 
     DedupCheckSheets(
+        sourceUrlsKey = state.checkSourceUrls,
         sourceUrls = state.checkSourceUrls.takeIf { checkSheet == DedupCheckSheet.Run },
         showSettings = checkSheet == DedupCheckSheet.Settings,
         options = checkOptionsDraft,
@@ -107,7 +120,12 @@ fun BookSourceDedupScreen(
         onOpenSettings = { checkSheet = DedupCheckSheet.Settings },
         onDismiss = {
             checkSheet = null
+            checkOptionsDraft = state.checkOptions
             onIntent(BookSourceDedupIntent.CloseCheck)
+        },
+        onDismissSettings = {
+            checkOptionsDraft = state.checkOptions
+            checkSheet = DedupCheckSheet.Run
         },
         onSaveSettings = {
             onIntent(BookSourceDedupIntent.SetCheckOptions(checkOptionsDraft))
@@ -143,8 +161,12 @@ fun BookSourceDedupScreen(
         onOverwriteConflictsChange = {
             onIntent(BookSourceDedupIntent.SetDeleteOverwriteConflicts(it))
         },
+        onDeleteUnknownCacheChange = {
+            onIntent(BookSourceDedupIntent.SetDeleteUnknownCache(it))
+        },
         onConfirmDirectDelete = { onIntent(BookSourceDedupIntent.ConfirmDirectDelete) },
         onConfirmMigrateAndDelete = { onIntent(BookSourceDedupIntent.ConfirmMigrateAndDelete) },
+        onRetryFailedDeletes = { onIntent(BookSourceDedupIntent.RetryFailedDeletes) },
         onDismissOutcomes = { onIntent(BookSourceDedupIntent.DismissDeleteOutcomes) },
     )
 
@@ -152,59 +174,73 @@ fun BookSourceDedupScreen(
         modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
-            Column {
-                GlassMediumFlexibleTopAppBar(
-                    title = if (state.selectionMode) {
-                        stringResource(
-                            R.string.book_source_dedup_selected_count,
-                            state.selectedSourceUrls.size,
+            GlassMediumFlexibleTopAppBar(
+                title = if (state.selectionMode) {
+                    stringResource(
+                        R.string.book_source_dedup_selected_count,
+                        state.selectedSourceUrls.size,
+                    )
+                } else {
+                    stringResource(R.string.book_source_dedup)
+                },
+                scrollBehavior = scrollBehavior,
+                navigationIcon = {
+                    if (state.selectionMode) {
+                        TopBarActionButton(
+                            onClick = { onIntent(BookSourceDedupIntent.ExitSelectionMode) },
+                            imageVector = Icons.Default.Close,
+                            contentDescription = stringResource(R.string.cancel),
                         )
                     } else {
-                        stringResource(R.string.book_source_dedup)
-                    },
-                    scrollBehavior = scrollBehavior,
-                    navigationIcon = {
-                        if (state.selectionMode) {
-                            TopBarActionButton(
-                                onClick = { onIntent(BookSourceDedupIntent.ExitSelectionMode) },
-                                imageVector = Icons.Default.Close,
-                                contentDescription = stringResource(R.string.cancel),
-                            )
-                        } else {
-                            TopBarNavigationButton(onClick = onBackClick)
-                        }
-                    },
-                    actions = {
-                        if (state.selectionMode) {
-                            SelectionTopBarActions(state = state, onIntent = onIntent)
-                        } else {
-                            NormalTopBarActions(state = state, onIntent = onIntent)
-                        }
-                    },
-                )
-                if (state.searchVisible) {
-                    SearchBar(
-                        query = state.searchQuery,
-                        onQueryChange = { onIntent(BookSourceDedupIntent.SetSearchQuery(it)) },
-                        placeholder = stringResource(R.string.search_book_source),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 6.dp),
-                    )
-                }
-            }
+                        TopBarNavigationButton(onClick = onBackClick)
+                    }
+                },
+                actions = {
+                    if (state.selectionMode) {
+                        SelectionTopBarActions(state = state, onIntent = onIntent)
+                    } else {
+                        NormalTopBarActions(state = state, onIntent = onIntent)
+                    }
+                },
+                bottomContent = if (state.searchVisible) {
+                    {
+                        SearchBar(
+                            query = state.searchQuery,
+                            onQueryChange = { onIntent(BookSourceDedupIntent.SetSearchQuery(it)) },
+                            onClear = { onIntent(BookSourceDedupIntent.SetSearchQuery("")) },
+                            placeholder = stringResource(R.string.search_book_source),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 6.dp),
+                        )
+                    }
+                } else {
+                    null
+                },
+            )
         },
     ) { padding ->
         FastScrollLazyColumn(
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .imePadding(),
             state = listState,
             contentPadding = adaptiveContentPadding(
-                top = padding.calculateTopPadding() + 8.dp,
+                top = padding.calculateTopPadding(),
                 bottom = padding.calculateBottomPadding() + 32.dp,
                 horizontal = 16.dp,
             ),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+            state.checkProgress?.let { progressText ->
+                item(key = "banner-check-progress") {
+                    CheckProgressBanner(
+                        text = progressText,
+                        onCancel = { onIntent(BookSourceDedupIntent.CancelCheck) },
+                    )
+                }
+            }
+
             if (state.pendingCheckQueue) {
                 item(key = "banner-pending-check") {
                     PendingCheckQueueBanner(
@@ -341,10 +377,10 @@ private fun NormalTopBarActions(
         anchor = AppMenuAnchor.Icon,
         title = stringResource(R.string.menu),
     ) {
-        TopBarActionButton(
-            onClick = {},
+        AppIcon(
             imageVector = Icons.Default.MoreVert,
             contentDescription = stringResource(R.string.menu),
+            modifier = this.modifier,
         )
     }
 }
@@ -400,10 +436,10 @@ private fun SelectionTopBarActions(
         anchor = AppMenuAnchor.Icon,
         title = stringResource(R.string.menu),
     ) {
-        TopBarActionButton(
-            onClick = {},
+        AppIcon(
             imageVector = Icons.Default.MoreVert,
             contentDescription = stringResource(R.string.menu),
+            modifier = this.modifier,
         )
     }
 }
@@ -416,28 +452,31 @@ private fun DedupFilterBar(
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             item(key = "enabled:all") {
-                ActionChip(
+                ToggleChip(
                     label = stringResource(R.string.all),
-                    onClick = { onIntent(BookSourceDedupIntent.SetEnabledFilter(BookSourceEnabledFilter.All)) },
+                    selected = state.enabledFilter == BookSourceEnabledFilter.All,
+                    onToggle = { onIntent(BookSourceDedupIntent.SetEnabledFilter(BookSourceEnabledFilter.All)) },
                 )
             }
             item(key = "enabled:on") {
-                ActionChip(
+                ToggleChip(
                     label = stringResource(R.string.enabled),
-                    onClick = { onIntent(BookSourceDedupIntent.SetEnabledFilter(BookSourceEnabledFilter.Enabled)) },
+                    selected = state.enabledFilter == BookSourceEnabledFilter.Enabled,
+                    onToggle = { onIntent(BookSourceDedupIntent.SetEnabledFilter(BookSourceEnabledFilter.Enabled)) },
                 )
             }
             item(key = "enabled:off") {
-                ActionChip(
+                ToggleChip(
                     label = stringResource(R.string.disabled),
-                    onClick = { onIntent(BookSourceDedupIntent.SetEnabledFilter(BookSourceEnabledFilter.Disabled)) },
+                    selected = state.enabledFilter == BookSourceEnabledFilter.Disabled,
+                    onToggle = { onIntent(BookSourceDedupIntent.SetEnabledFilter(BookSourceEnabledFilter.Disabled)) },
                 )
             }
             items(BookSourceMatchType.entries, key = { it.name }) { type ->
-                val label = matchTypeLabel(type)
-                ActionChip(
-                    label = if (state.filter == type) "✓ $label" else label,
-                    onClick = {
+                ToggleChip(
+                    label = matchTypeLabel(type),
+                    selected = state.filter == type,
+                    onToggle = {
                         onIntent(
                             BookSourceDedupIntent.SetFilter(
                                 if (state.filter == type) null else type
@@ -557,20 +596,64 @@ private fun DedupGroupCard(
                     if (source.hasVariablesOrCache) add(stringResource(R.string.book_source_dedup_cache_tag))
                     source.checkStatus?.let { add(checkStatusLabel(it)) }
                 }
-                val subtitleText = buildString {
-                    append(source.sourceUrl)
-                    if (tags.isNotEmpty()) {
-                        append('\n')
-                        append(tags.joinToString(" · "))
-                    }
+                val tagsLine = tags.joinToString(" · ")
+                val extraEvidences = source.evidenceTypes
+                    .filterNot { it == group.matchType }
+                    .distinct()
+                    .map { matchTypeLabel(it) }
+                val extraEvidenceText = if (extraEvidences.isNotEmpty()) {
+                    stringResource(
+                        R.string.book_source_dedup_extra_evidence,
+                        extraEvidences.joinToString(" · "),
+                    )
+                } else {
+                    null
+                }
+                val fullA11yDesc = buildString {
+                    append(source.name).append(", ").append(source.sourceUrl)
+                    if (tagsLine.isNotEmpty()) append(", ").append(tagsLine)
+                    if (extraEvidenceText != null) append(", ").append(extraEvidenceText)
                 }
                 SelectionItemCard(
                     title = source.name,
-                    subtitle = subtitleText,
+                    supportingContent = {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            AppText(
+                                text = source.sourceUrl,
+                                style = LegadoTheme.typography.bodySmall,
+                                color = LegadoTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (tagsLine.isNotEmpty()) {
+                                AppText(
+                                    text = tagsLine,
+                                    style = LegadoTheme.typography.labelSmall,
+                                    color = LegadoTheme.colorScheme.primary,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            if (extraEvidenceText != null) {
+                                AppText(
+                                    text = extraEvidenceText,
+                                    style = LegadoTheme.typography.labelSmall,
+                                    color = LegadoTheme.colorScheme.secondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    },
                     isEnabled = source.enabled,
                     isSelected = source.sourceUrl in selectedSourceUrls,
                     inSelectionMode = selectionMode,
                     containerColor = LegadoTheme.colorScheme.onSheetContent,
+                    contentDescription = fullA11yDesc,
+                    enableSwitchContentDescription = stringResource(
+                        R.string.book_source_dedup_toggle_enable,
+                        source.name,
+                    ),
                     onToggleSelection = {
                         onIntent(BookSourceDedupIntent.ToggleSelection(source.sourceUrl))
                     },
@@ -615,7 +698,7 @@ private fun DedupGroupCard(
                                 }
                             },
                             anchor = AppMenuAnchor.Row,
-                            title = stringResource(R.string.menu),
+                            title = "${source.name} ${stringResource(R.string.menu)}",
                         ) {
                             SmallPlainButton(
                                 onClick = null,
@@ -626,6 +709,32 @@ private fun DedupGroupCard(
                     },
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun CheckProgressBanner(
+    text: String,
+    onCancel: () -> Unit,
+) {
+    GlassCard {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            AppText(
+                text = text,
+                style = LegadoTheme.typography.bodyMedium,
+                modifier = Modifier.weight(1f),
+            )
+            SmallPlainButton(
+                text = stringResource(R.string.cancel),
+                onClick = onCancel,
+            )
         }
     }
 }
@@ -804,17 +913,19 @@ private fun EmptyDedupState(
 
 @Composable
 private fun DedupCheckSheets(
+    sourceUrlsKey: Set<String>?,
     sourceUrls: Set<String>?,
     showSettings: Boolean,
     options: BookSourceCheckOptionsUi,
     onOptionsChange: (BookSourceCheckOptionsUi) -> Unit,
     onOpenSettings: () -> Unit,
     onDismiss: () -> Unit,
+    onDismissSettings: () -> Unit,
     onSaveSettings: () -> Unit,
     onConfirmCheck: (Set<String>, String, BookSourceCheckOptionsUi) -> Unit,
 ) {
     val defaultKeyword = stringResource(R.string.book_source_check_default_keyword)
-    var keyword by remember(sourceUrls, defaultKeyword) { mutableStateOf(defaultKeyword) }
+    var keyword by remember(sourceUrlsKey, defaultKeyword) { mutableStateOf(defaultKeyword) }
 
     AppModalBottomSheet(
         data = sourceUrls,
@@ -894,7 +1005,7 @@ private fun DedupCheckSheets(
         },
         onCheckContentChange = { onOptionsChange(options.copy(checkContent = it)) },
         onConfirm = onSaveSettings,
-        onDismiss = onSaveSettings,
+        onDismiss = onDismissSettings,
     )
 }
 

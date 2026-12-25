@@ -118,13 +118,15 @@ data class BookSourceDeleteExecutionOutcome(
     val conflictKeys: List<String> = emptyList(),
 )
 
+private val IPV4_HOST_REGEX = Regex("^\\d{1,3}(?:\\.\\d{1,3}){3}$")
+
 /** 提取 Cookie 对应的规范化域名（用于识别同域共享 Cookie，避免误删影响其他书源）。 */
 fun cookieDomainOf(value: String): String? = runCatching {
     val raw = value.substringBefore('|').trim()
     if (raw.isBlank()) return@runCatching null
     val candidate = if (raw.contains("://")) raw else "https://$raw"
     val host = URI(candidate).host?.lowercase(Locale.ROOT)?.trimStart('.') ?: return@runCatching null
-    if (host.contains(':')) {
+    if (host.contains(':') || IPV4_HOST_REGEX.matches(host)) {
         host
     } else {
         val effective = runCatching { PublicSuffixDatabase.get().getEffectiveTldPlusOne(host) }
@@ -179,6 +181,7 @@ fun findCookieImpact(
 
 /** 识别缓存键对特定书源的归属程度（显式键 vs 仅包含 URL 的未知键）。 */
 fun classifySourceCacheKey(key: String, sourceUrl: String): SourceCacheOwnership? = when {
+    sourceUrl.isBlank() -> null
     key == sourceUrl ||
         key == "sourceVariable_$sourceUrl" ||
         key.startsWith("v_${sourceUrl}_") ||

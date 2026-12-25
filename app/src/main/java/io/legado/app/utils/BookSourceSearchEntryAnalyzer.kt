@@ -1,5 +1,8 @@
 package io.legado.app.utils
 
+import com.google.gson.JsonElement
+import com.google.gson.JsonObject
+import com.google.gson.JsonParser
 import java.net.URI
 import java.security.MessageDigest
 import java.util.Locale
@@ -34,6 +37,10 @@ private val RUNTIME_EXPR_REGEX = Regex("(?:source\\.|cookie\\.|cache\\.|java\\.)
 private val BASE_URL_TOKEN_REGEX = Regex("\\bbaseUrl\\b", RegexOption.IGNORE_CASE)
 private val QUOTED_LITERAL_REGEX = Regex("^(['\"]).*\\1$")
 private val EXPLICIT_SCHEME_START_REGEX = Regex("^[a-z][a-z0-9+.-]*://", RegexOption.IGNORE_CASE)
+private val JS_OPEN_TAG_REGEX = Regex("^<js>", RegexOption.IGNORE_CASE)
+private val JS_CLOSE_TAG_REGEX = Regex("</js>$", RegexOption.IGNORE_CASE)
+private val JS_PREFIX_REGEX = Regex("^@js:", RegexOption.IGNORE_CASE)
+private val REQUEST_WITHOUT_UA_SUFFIX_REGEX = Regex("#requestWithoutUA$", RegexOption.IGNORE_CASE)
 
 /**
  * 规范化搜索入口地址（仅用于导入展示分组与去重比对，不修改书源原始 `searchUrl`）。
@@ -42,12 +49,15 @@ fun normalizeBookSourceSearchUrl(value: String?, baseUrl: String? = null): Strin
     val raw = value?.trim()?.takeIf(String::isNotEmpty) ?: return null
     val cleaned = raw.filterNot { it.isISOControl() }
     val (urlExpression, _) = splitSearchUrlAndOptions(cleaned)
-    val isDynamicScript = urlExpression.startsWith("<js>") || urlExpression.startsWith("@js:")
-    val dynamicBody = urlExpression.removePrefix("<js>").removeSuffix("</js>").removePrefix("@js:")
+    val isDynamicScript = JS_OPEN_TAG_REGEX.containsMatchIn(urlExpression) ||
+        JS_PREFIX_REGEX.containsMatchIn(urlExpression)
+    val dynamicBody = stripJsWrapper(urlExpression)
 
     val containsEmbeddedScript = dynamicBody.contains("{{") && RUNTIME_EXPR_REGEX.containsMatchIn(dynamicBody)
     if (containsEmbeddedScript) return null
-    if (urlExpression.startsWith('{') || urlExpression.startsWith('[')) return urlExpression
+    if ((urlExpression.startsWith('{') && !urlExpression.startsWith("{{")) || urlExpression.startsWith('[')) {
+        return urlExpression
+    }
 
     val variablesNormalized = dynamicBody
         .replace(SEARCH_KEY_REGEX, "{key}")
@@ -58,7 +68,7 @@ fun normalizeBookSourceSearchUrl(value: String?, baseUrl: String? = null): Strin
     val explicitBaseForResolve = baseUrl?.trim()
         ?.substringBefore("##")
         ?.substringBefore('＃')
-        ?.replace(Regex("#requestWithoutUA$", RegexOption.IGNORE_CASE), "")
+        ?.replace(REQUEST_WITHOUT_UA_SUFFIX_REGEX, "")
         ?.takeIf(String::isNotEmpty)
         ?.let { rawBase ->
             if (EXPLICIT_SCHEME_START_REGEX.containsMatchIn(rawBase)) rawBase
@@ -121,9 +131,19 @@ fun analyzeBookSourceSearchEntry(
         ?: return BookSourceSearchEntryAnalysis(BookSourceSearchResolution.NotConfigured)
 
     val (urlPart, optionsJson) = splitSearchUrlAndOptions(raw)
-    val dynamicBody = urlPart.removePrefix("<js>").removeSuffix("</js>").removePrefix("@js:")
-    val isRuntime = urlPart.startsWith("<js>") || urlPart.startsWith("@js:") ||
-        (dynamicBody.contains("{{") && RUNTIME_EXPR_REGEX.containsMatchIn(dynamicBody))
+    val isJsScript = JS_OPEN_TAG_REGEX.containsMatchIn(urlPart) || JS_PREFIX_REGEX.containsMatchIn(urlPart)
+    val dynamicBody = stripJsWrapper(urlPart)
+    val optionsHasRuntime = optionsJson != null &&
+        optionsJson.contains("{{") &&
+        RUNTIME_EXPR_REGEX.containsMatchIn(optionsJson)
+    val hasRuntimeExpr = (dynamicBody.contains("{{") && RUNTIME_EXPR_REGEX.containsMatchIn(dynamicBody)) ||
+        optionsHasRuntime
+    val staticExpanded = if (isJsScript && !hasRuntimeExpr) {
+        normalizeBookSourceSearchUrl(raw, baseUrl)
+    } else {
+        null
+    }
+    val isRuntime = hasRuntimeExpr || (isJsScript && staticExpanded == null)
     if (isRuntime) {
         return BookSourceSearchEntryAnalysis(
             resolution = BookSourceSearchResolution.Runtime,
@@ -131,15 +151,19 @@ fun analyzeBookSourceSearchEntry(
         )
     }
 
-    val identity = normalizeBookSourceSearchUrl(raw, baseUrl)
+    val identity = staticExpanded ?: normalizeBookSourceSearchUrl(raw, baseUrl)
         ?: return BookSourceSearchEntryAnalysis(
             resolution = BookSourceSearchResolution.Invalid,
             rawExpression = raw,
         )
 
+    val optionsObj = optionsJson?.let { json ->
+        runCatching { JsonParser.parseString(json) as? JsonObject }.getOrNull()
+    }
     val options = optionsJson?.let { json ->
         runCatching { GSON.fromJson(json, Map::class.java) }.getOrNull()
     }
+    val normalizedOptionsJson = optionsObj?.let(::canonicalizeJson)
 
     return BookSourceSearchEntryAnalysis(
         resolution = BookSourceSearchResolution.Static,
@@ -148,7 +172,7 @@ fun analyzeBookSourceSearchEntry(
         bodyFingerprint = options?.get("body")?.toString()?.let(::sha256Hex),
         headersFingerprint = options?.get("headers")?.let(GSON::toJson)?.let(::sha256Hex),
         charset = options?.get("charset")?.toString()?.uppercase(Locale.ROOT),
-        optionsFingerprint = optionsJson?.let(::sha256Hex),
+        optionsFingerprint = (normalizedOptionsJson ?: optionsJson)?.let(::sha256Hex),
         rawExpression = raw,
     )
 }
@@ -182,10 +206,51 @@ private fun expandSimpleBaseUrlConcatenation(
     }
 }
 
+private fun stripJsWrapper(expression: String): String = expression
+    .replace(JS_OPEN_TAG_REGEX, "")
+    .replace(JS_CLOSE_TAG_REGEX, "")
+    .replace(JS_PREFIX_REGEX, "")
+
 private fun splitSearchUrlAndOptions(raw: String): Pair<String, String?> {
-    val marker = raw.indexOf(",{")
-    if (marker < 0 || !raw.endsWith("}")) return raw to null
-    return raw.substring(0, marker).trim() to raw.substring(marker + 1).trim()
+    if (!raw.endsWith("}")) return raw to null
+    var searchStart = 0
+    while (searchStart < raw.length) {
+        val commaIndex = raw.indexOf(',', searchStart)
+        if (commaIndex < 0) break
+        var nextNonSpace = commaIndex + 1
+        while (nextNonSpace < raw.length && raw[nextNonSpace].isWhitespace()) {
+            nextNonSpace++
+        }
+        if (nextNonSpace < raw.length &&
+            raw[nextNonSpace] == '{' &&
+            !raw.startsWith("{{", nextNonSpace)
+        ) {
+            val candidateJson = raw.substring(nextNonSpace).trim()
+            val parsed = runCatching { JsonParser.parseString(candidateJson) }.getOrNull()
+            if (parsed is JsonObject) {
+                return raw.substring(0, commaIndex).trim() to candidateJson
+            }
+        }
+        searchStart = commaIndex + 1
+    }
+    return raw to null
+}
+
+private fun canonicalizeJson(element: JsonElement): String = when {
+    element.isJsonObject -> {
+        val obj = element.asJsonObject
+        obj.keySet().sorted().joinToString(prefix = "{", postfix = "}", separator = ",") { key ->
+            "${GSON.toJson(key)}:${canonicalizeJson(obj.get(key))}"
+        }
+    }
+
+    element.isJsonArray -> {
+        element.asJsonArray.joinToString(prefix = "[", postfix = "]", separator = ",") {
+            canonicalizeJson(it)
+        }
+    }
+
+    else -> GSON.toJson(element)
 }
 
 private fun sha256Hex(value: String): String = MessageDigest.getInstance("SHA-256")

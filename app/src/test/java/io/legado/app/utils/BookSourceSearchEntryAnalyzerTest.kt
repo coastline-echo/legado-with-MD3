@@ -66,4 +66,37 @@ class BookSourceSearchEntryAnalyzerTest {
         assertEquals(BookSourceSearchResolution.Static, analysis.resolution)
         assertEquals("https://api.example.com/search?kw={key}", analysis.identity)
     }
+
+    @Test
+    fun `handles comma template parameters baseUrl placeholder case-insensitive js and canonical options hash`() {
+        val commaTemplate = analyzeBookSourceSearchEntry(
+            value = "https://api.example.com/search?a=1,{{key}}",
+            baseUrl = "https://api.example.com",
+        )
+        assertEquals(BookSourceSearchResolution.Static, commaTemplate.resolution)
+        assertEquals("https://api.example.com/search?a=1,{key}", commaTemplate.identity)
+
+        val basePlaceholder = analyzeBookSourceSearchEntry(
+            value = "{{baseUrl}}/search?q={{key}}",
+            baseUrl = "https://api.example.com",
+        )
+        assertEquals(BookSourceSearchResolution.Static, basePlaceholder.resolution)
+        assertEquals("{{baseUrl}}/search?q={key}", basePlaceholder.identity)
+
+        val uppercaseJs = analyzeBookSourceSearchEntry(
+            value = "@JS:source.getKey() + '/s'",
+            baseUrl = "https://api.example.com",
+        )
+        assertEquals(BookSourceSearchResolution.Runtime, uppercaseJs.resolution)
+
+        val optA = analyzeBookSourceSearchEntry(
+            value = """https://api.example.com/s,{"method":"POST","body":"k={{key}}"}""",
+            baseUrl = "https://api.example.com",
+        )
+        val optB = analyzeBookSourceSearchEntry(
+            value = """https://api.example.com/s, {"body": "k={{key}}", "method": "POST"}""",
+            baseUrl = "https://api.example.com",
+        )
+        assertEquals(optA.optionsFingerprint, optB.optionsFingerprint)
+    }
 }

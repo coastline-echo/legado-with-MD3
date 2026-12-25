@@ -6,9 +6,9 @@ import io.legado.app.data.entities.rule.ContentRule
 import io.legado.app.data.entities.rule.SearchRule
 import io.legado.app.data.entities.rule.TocRule
 import io.legado.app.domain.usecase.BookSourceImportDecision
+import io.legado.app.domain.usecase.BookSourceImportItemStatus
 import io.legado.app.domain.usecase.analyzeBookSourceImport
-import io.legado.app.ui.widget.components.importComponents.BaseImportUiState
-import io.legado.app.ui.widget.components.importComponents.ImportStatus
+import kotlinx.collections.immutable.toImmutableList
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -85,7 +85,7 @@ class BookSourceImportFlowTest {
         val secondaryIdx = initial.indexOfFirst { it.data.bookSourceName == "弱版本" }
         assertTrue(initial[primaryIdx].isSelected)
         assertFalse(initial[secondaryIdx].isSelected)
-        assertEquals(ImportStatus.InternalDuplicate, initial[secondaryIdx].status)
+        assertEquals(BookSourceImportItemStatus.InternalDuplicate, initial[secondaryIdx].status)
 
         // 切换到次要候选时，原主项自动取消勾选
         val switched = toggleBookSourceImportItem(initial, secondaryIdx)
@@ -118,12 +118,12 @@ class BookSourceImportFlowTest {
         )
 
         val initial = buildBookSourceImportWrappers(analyzeBookSourceImport(listOf(imported), listOf(local)))
-        assertEquals(ImportStatus.NormalizedConflict, initial.single().status)
+        assertEquals(BookSourceImportItemStatus.NormalizedConflict, initial.single().status)
 
         // 选「使用导入」时沿用本地主键并套用保留配置
         val useImportItems = setBookSourceImportDecision(initial, 0, BookSourceImportDecision.UseImport)
         val useImportPlan = prepareBookSourcesForSave(
-            BaseImportUiState.Success(
+            BookSourceImportUiState.Success(
                 source = "mem",
                 items = useImportItems,
                 keepOriginalName = true,
@@ -142,7 +142,7 @@ class BookSourceImportFlowTest {
         // 选「两者保留」时保留导入原始地址且不套用本地覆盖选项
         val keepBothItems = setBookSourceImportDecision(initial, 0, BookSourceImportDecision.KeepBoth)
         val keepBothPlan = prepareBookSourcesForSave(
-            BaseImportUiState.Success(
+            BookSourceImportUiState.Success(
                 source = "mem",
                 items = keepBothItems,
                 keepOriginalName = true,
@@ -158,7 +158,7 @@ class BookSourceImportFlowTest {
     }
 
     @Test
-    fun `prepareBookSourcesForSave blocks duplicate target urls and batch decision respects constraints`() {
+    fun `prepareBookSourcesForSave blocks duplicate target urls and host conflict does not copy unrelated metadata`() {
         val local = fullSource("https://dup.example.com/")
         val itemA = fullSource("https://dup.example.com", name = "A")
         val itemB = fullSource("https://dup.example.com/", name = "B")
@@ -166,27 +166,103 @@ class BookSourceImportFlowTest {
         val wrappers = buildBookSourceImportWrappers(
             analyzeBookSourceImport(listOf(itemA, itemB), listOf(local))
         )
-        // 手动强制把两条都设为使用导入（绕过同组互斥）以验证写库前的最终防重守卫
         val forced = wrappers.map {
             it.copy(isSelected = true, decision = BookSourceImportDecision.UseImport)
-        }
-        val plan = prepareBookSourcesForSave(BaseImportUiState.Success("mem", forced))
+        }.toImmutableList()
+        val plan = prepareBookSourcesForSave(BookSourceImportUiState.Success("mem", forced))
         assertTrue(plan is BookSourceSavePlan.DuplicateTargetUrls)
         assertEquals(
             setOf("https://dup.example.com/"),
             (plan as BookSourceSavePlan.DuplicateTargetUrls).urls,
         )
 
-        // 批量设为「保留本地」时，无本地匹配的源回退为 Skip
-        val newOnly = buildBookSourceImportWrappers(
-            analyzeBookSourceImport(listOf(fullSource("https://fresh.example.com")), emptyList())
+        // KeepLocal 批量操作应保留无冲突的新增源，仅取消本地冲突源
+        val newItem = fullSource("https://fresh.example.com", name = "纯新增")
+        val hostLocal = fullSource("https://host.example.com/a", name = "宿主本地", group = "原组", enabled = false)
+        val hostImport = fullSource("https://host.example.com/b", name = "宿主导入", group = "新组", enabled = true)
+        val mixed = buildBookSourceImportWrappers(
+            analyzeBookSourceImport(listOf(newItem, hostImport), listOf(hostLocal))
         )
-        val keepLocalForAll = setBookSourceImportDecisionForAll(newOnly, BookSourceImportDecision.KeepLocal)
-        assertFalse(keepLocalForAll.single().isSelected)
-        assertEquals(BookSourceImportDecision.Skip, keepLocalForAll.single().decision)
-        assertEquals(
-            BookSourceImportDecision.UseImport,
-            nextBookSourceImportDecision(keepLocalForAll.single(), keepLocalForAll.single().decision),
+        val keepLocalMixed = setBookSourceImportDecisionForAll(mixed, BookSourceImportDecision.KeepLocal)
+        assertTrue(keepLocalMixed.first { it.data.bookSourceUrl == "https://fresh.example.com" }.isSelected)
+        assertFalse(keepLocalMixed.first { it.data.bookSourceUrl == "https://host.example.com/b" }.isSelected)
+
+        // HostConflict 切到 UseImport 时不得把 /a 的名称/启用态串写到 /b
+        val hostUseImport = setBookSourceImportDecision(mixed, 1, BookSourceImportDecision.UseImport)
+        val hostPlan = prepareBookSourcesForSave(
+            BookSourceImportUiState.Success(
+                source = "mem",
+                items = hostUseImport,
+                keepOriginalName = true,
+                keepOriginalGroup = true,
+                keepOriginalEnable = true,
+            )
+        ) as BookSourceSavePlan.Ready
+        val importedHost = hostPlan.sources.first { it.bookSourceUrl == "https://host.example.com/b" }
+        assertEquals("宿主导入", importedHost.bookSourceName)
+        assertTrue(importedHost.enabled)
+    }
+
+    @Test
+    fun `setBookSourceImportDecisionForAll keepBoth excludes internal duplicate secondary peers`() {
+        val local = BookSource(
+            bookSourceUrl = "https://dup.example.com/a",
+            bookSourceName = "本地同站源",
+            bookSourceGroup = "小说",
+            searchUrl = "https://dup.example.com/search?q={{key}}",
+            ruleSearch = io.legado.app.data.entities.rule.SearchRule(bookList = "div.item"),
         )
+        val primary = BookSource(
+            bookSourceUrl = "https://dup.example.com/b",
+            bookSourceName = "主导入",
+            searchUrl = "https://dup.example.com/s?q={{key}}",
+            ruleSearch = io.legado.app.data.entities.rule.SearchRule(bookList = "div.item"),
+            ruleBookInfo = io.legado.app.data.entities.rule.BookInfoRule(name = "h1"),
+        )
+        val secondary = primary.copy().apply {
+            bookSourceName = "次重复"
+            ruleBookInfo = null
+        }
+
+        val analysis = analyzeBookSourceImport(
+            incoming = listOf(primary, secondary),
+            existingSources = listOf(local),
+        )
+        val wrappers = buildBookSourceImportWrappers(analysis)
+        val updated = setBookSourceImportDecisionForAll(wrappers, BookSourceImportDecision.KeepBoth)
+        assertEquals(1, updated.count { it.isSelected })
+        assertFalse(updated.first { it.status == BookSourceImportItemStatus.InternalDuplicate }.isSelected)
+
+        val plan = prepareBookSourcesForSave(
+            BookSourceImportUiState.Success(
+                source = "keep-both-dup",
+                items = updated,
+            )
+        )
+        assertTrue(plan is BookSourceSavePlan.Ready)
+    }
+
+    @Test
+    fun `selectBookSourceImportStatus internalDuplicate selects at most one item per duplicate group`() {
+        val first = BookSource(
+            bookSourceUrl = "https://same-group.example.com",
+            bookSourceName = "组主项",
+            searchUrl = "https://same-group.example.com/s?q={{key}}",
+            ruleSearch = io.legado.app.data.entities.rule.SearchRule(bookList = "div.a"),
+            ruleBookInfo = io.legado.app.data.entities.rule.BookInfoRule(name = "h1"),
+        )
+        val second = first.copy().apply { bookSourceName = "次项1"; ruleBookInfo = null }
+        val third = first.copy().apply { bookSourceName = "次项2"; ruleBookInfo = null }
+
+        val analysis = analyzeBookSourceImport(
+            incoming = listOf(first, second, third),
+            existingSources = emptyList(),
+        )
+        val wrappers = buildBookSourceImportWrappers(analysis)
+        val selected = selectBookSourceImportStatus(
+            wrappers,
+            BookSourceImportItemStatus.InternalDuplicate,
+        )
+        assertEquals(1, selected.count { it.isSelected })
     }
 }

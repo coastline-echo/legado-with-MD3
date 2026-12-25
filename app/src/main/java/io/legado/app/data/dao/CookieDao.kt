@@ -15,9 +15,6 @@ interface CookieDao {
     @Query("SELECT * FROM cookies Where url = :url")
     fun get(url: String): Cookie?
 
-    @Query("SELECT * FROM cookies WHERE url IN (:urls)")
-    fun getByUrls(urls: List<String>): List<Cookie>
-
     @Query("select * from cookies where url like '%|%'")
     fun getOkHttpCookies(): List<Cookie>
 
