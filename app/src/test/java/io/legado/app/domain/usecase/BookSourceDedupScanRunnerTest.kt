@@ -111,6 +111,7 @@ class BookSourceDedupScanRunnerTest {
         scanRepository.save(
             BookSourceDedupScanRecord(
                 status = BookSourceDedupScanRunner.STATUS_CANCELLED,
+                algorithmVersion = SCAN_ALGORITHM_VERSION,
                 resultJson = null,
                 checkpointJson = """{"sourceSignature":"sig"}""",
             )
@@ -148,5 +149,51 @@ class BookSourceDedupScanRunnerTest {
             }
         }
         assertEquals(BookSourceDedupScanOutcome.Completed, completed.lastOutcome)
+        assertEquals(1, completed.completedGroups?.size)
+    }
+
+    @Test
+    fun `loadPersistedSnapshot returns groups quickly without stale check and isSignatureStale detects changes`() = runBlocking {
+        val sourceA = BookSource(
+            bookSourceUrl = "https://snap.example.com",
+            bookSourceName = "SnapA",
+            ruleSearch = SearchRule(bookList = "//div"),
+        )
+        val sourceB = BookSource(
+            bookSourceUrl = "https://snap.example.com/",
+            bookSourceName = "SnapB",
+            ruleSearch = SearchRule(bookList = "//div"),
+        )
+        db.bookSourceDao.insert(sourceA, sourceB)
+        runner.run(resumeFromCheckpoint = false)
+
+        db.bookSourceDao.update(sourceB.copy(searchUrl = "/changed?q={{key}}"))
+        val snapshot = runner.loadPersistedSnapshot()!!
+        assertEquals(1, snapshot.groups.size)
+        assertFalse(snapshot.isStale)
+        assertTrue(runner.isSignatureStale(snapshot.sourceSignature))
+    }
+
+    @Test
+    fun `loadPersistedSnapshot discards results persisted by an older algorithm version`() = runBlocking {
+        val sourceA = BookSource(
+            bookSourceUrl = "https://legacy.example.com",
+            bookSourceName = "LegacyA",
+            ruleSearch = SearchRule(bookList = "//div"),
+        )
+        val sourceB = BookSource(
+            bookSourceUrl = "https://legacy.example.com/",
+            bookSourceName = "LegacyB",
+            ruleSearch = SearchRule(bookList = "//div"),
+        )
+        db.bookSourceDao.insert(sourceA, sourceB)
+        runner.run(resumeFromCheckpoint = false)
+        assertEquals(1, runner.loadPersistedSnapshot()!!.groups.size)
+
+        val record = scanRepository.get()!!
+        scanRepository.save(record.copy(algorithmVersion = record.algorithmVersion - 1))
+
+        assertNull(runner.loadPersistedSnapshot())
+        assertNull(runner.loadPersisted())
     }
 }

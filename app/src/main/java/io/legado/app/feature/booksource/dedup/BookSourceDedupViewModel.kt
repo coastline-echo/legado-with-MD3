@@ -15,6 +15,7 @@ import io.legado.app.domain.gateway.CheckSourceSettings
 import io.legado.app.domain.gateway.CheckSourceSettingsGateway
 import io.legado.app.domain.usecase.BookSourceDedupScanCoordinator
 import io.legado.app.domain.usecase.BookSourceDedupScanCoordinatorState
+import io.legado.app.domain.usecase.BookSourceDedupScanOutcome
 import io.legado.app.domain.usecase.BookSourceDedupScanRunner
 import io.legado.app.domain.usecase.BookSourceDeleteImpactUseCase
 import io.legado.app.domain.usecase.BookSourceSafeDeleteUseCase
@@ -30,6 +31,7 @@ import kotlinx.collections.immutable.toImmutableList
 import kotlinx.collections.immutable.toImmutableMap
 import kotlinx.collections.immutable.toImmutableSet
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -37,6 +39,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -66,7 +69,9 @@ class BookSourceDedupViewModel(
 
     private val persistedGroups = MutableStateFlow<List<PersistedBookSourceDedupGroup>>(emptyList())
     private val persistedMeta = MutableStateFlow(PersistedScanMeta())
+    private val initialLoaded = MutableStateFlow(false)
     private var prepareDeleteJob: Job? = null
+    private var refreshPersistedJob: Job? = null
 
     private data class PersistedScanMeta(
         val checkpointAvailable: Boolean = false,
@@ -80,22 +85,32 @@ class BookSourceDedupViewModel(
     }
 
     private fun refreshPersistedScan() {
-        viewModelScope.launch(Dispatchers.IO) {
-            val persisted = scanCoordinator.loadPersisted()
-            if (persisted != null) {
+        refreshPersistedJob?.cancel()
+        refreshPersistedJob = viewModelScope.launch(Dispatchers.IO) {
+            val snapshot = scanCoordinator.loadPersistedSnapshot()
+            if (snapshot != null) {
                 val runningInCoordinator = scanCoordinator.state.value.isScanning
-                persistedGroups.value = persisted.groups
-                persistedMeta.value = PersistedScanMeta(
-                    checkpointAvailable = persisted.hasCheckpoint,
-                    incomplete = persisted.status == BookSourceDedupScanRunner.STATUS_CANCELLED ||
-                        persisted.status == BookSourceDedupScanRunner.STATUS_FAILED ||
-                        (persisted.status == BookSourceDedupScanRunner.STATUS_RUNNING && !runningInCoordinator),
-                    stale = persisted.isStale,
+                persistedGroups.value = snapshot.groups
+                persistedMeta.value = persistedMeta.value.copy(
+                    checkpointAvailable = if (runningInCoordinator) false else snapshot.hasCheckpoint,
+                    incomplete = !runningInCoordinator && (
+                        snapshot.status == BookSourceDedupScanRunner.STATUS_CANCELLED ||
+                            snapshot.status == BookSourceDedupScanRunner.STATUS_FAILED ||
+                            snapshot.status == BookSourceDedupScanRunner.STATUS_RUNNING
+                        ),
                 )
+            }
+            initialLoaded.value = true
+            if (snapshot != null && snapshot.sourceSignature.isNotBlank() && !scanCoordinator.state.value.isScanning) {
+                val stale = scanCoordinator.isSignatureStale(snapshot.sourceSignature)
+                persistedMeta.update { it.copy(stale = stale) }
+            } else if (snapshot == null) {
+                persistedMeta.value = PersistedScanMeta()
             }
         }
     }
 
+    @OptIn(FlowPreview::class)
     private fun observeReactiveSources() {
         viewModelScope.launch {
             scanCoordinator.errors.collect { error ->
@@ -105,20 +120,38 @@ class BookSourceDedupViewModel(
         viewModelScope.launch {
             var lastVersion = -1L
             scanCoordinator.state.collectLatest { coord ->
+                if (coord.isScanning) {
+                    persistedMeta.update { it.copy(checkpointAvailable = false, incomplete = false) }
+                    initialLoaded.value = true
+                }
                 if (coord.version != lastVersion) {
                     lastVersion = coord.version
                     if (!coord.isScanning) {
-                        refreshPersistedScan()
+                        if (coord.lastOutcome == BookSourceDedupScanOutcome.Completed && coord.completedGroups != null) {
+                            // 扫描完成后立即同步内存结果与清空断点提示，消除异步读库导致的几秒闪现空窗。
+                            refreshPersistedJob?.cancel()
+                            persistedGroups.value = coord.completedGroups
+                            persistedMeta.value = PersistedScanMeta(
+                                checkpointAvailable = false,
+                                incomplete = false,
+                                stale = false,
+                            )
+                            initialLoaded.value = true
+                        } else if (coord.lastOutcome != null) {
+                            refreshPersistedScan()
+                        }
                     }
                 }
             }
         }
-        // 编辑页保存或导入/恢复备份导致书源变动时，实时刷新过期横幅提示由用户决定是否重扫
+        // 编辑页保存或导入/恢复备份导致书源变动时，防抖后刷新过期横幅；批量删除执行期间跳过，完成后统一刷新一次。
         viewModelScope.launch {
             bookSourceRepository.flowAll()
                 .drop(1)
+                .debounce(400L)
                 .collectLatest {
-                    if (!scanCoordinator.state.value.isScanning) {
+                    val deleting = _uiState.value.deletePreview?.executing == true
+                    if (!deleting && !scanCoordinator.state.value.isScanning) {
                         refreshPersistedScan()
                     }
                 }
@@ -129,10 +162,11 @@ class BookSourceDedupViewModel(
                 combine(
                     persistedGroups,
                     persistedMeta,
+                    initialLoaded,
                     scanCoordinator.state,
                     bookSourceRepository.flowAll(),
-                ) { groups, meta, coord, liveParts ->
-                    LiveScanSnapshot(groups, meta, coord, liveParts)
+                ) { groups, meta, loaded, coord, liveParts ->
+                    LiveScanSnapshot(groups, meta, loaded, coord, liveParts)
                 },
                 governancePreferences.state,
                 checkGateway.state,
@@ -156,6 +190,7 @@ class BookSourceDedupViewModel(
                         .toImmutableSet()
                     current.copy(
                         groups = rendered.groups,
+                        initialLoading = rendered.initialLoading,
                         scanning = rendered.scanning,
                         scanProgress = rendered.scanProgress,
                         scanCheckpointAvailable = rendered.checkpointAvailable,
@@ -175,12 +210,14 @@ class BookSourceDedupViewModel(
     private data class LiveScanSnapshot(
         val persistedGroups: List<PersistedBookSourceDedupGroup>,
         val meta: PersistedScanMeta,
+        val initialLoaded: Boolean,
         val coordinator: BookSourceDedupScanCoordinatorState,
         val liveParts: List<BookSourcePart>,
     )
 
     private data class RenderedDedupSnapshot(
         val groups: kotlinx.collections.immutable.ImmutableList<BookSourceDedupGroupUi>,
+        val initialLoading: Boolean,
         val scanning: Boolean,
         val scanProgress: BookSourceDedupScanProgressUi?,
         val checkpointAvailable: Boolean,
@@ -242,6 +279,7 @@ class BookSourceDedupViewModel(
 
         return RenderedDedupSnapshot(
             groups = uiGroups,
+            initialLoading = !scan.initialLoaded && !scan.coordinator.isScanning && uiGroups.isEmpty(),
             scanning = scan.coordinator.isScanning,
             scanProgress = scan.coordinator.progress?.let {
                 BookSourceDedupScanProgressUi(
@@ -251,8 +289,8 @@ class BookSourceDedupViewModel(
                     candidateCount = it.candidateCount,
                 )
             },
-            checkpointAvailable = scan.meta.checkpointAvailable,
-            incomplete = scan.meta.incomplete,
+            checkpointAvailable = scan.meta.checkpointAvailable && !scan.coordinator.isScanning,
+            incomplete = scan.meta.incomplete && !scan.coordinator.isScanning,
             pendingCheckQueue = pendingCheckQueue,
             stale = scan.meta.stale,
             checkProgress = if (checkState.isRunning) {
@@ -283,10 +321,11 @@ class BookSourceDedupViewModel(
     fun onIntent(intent: BookSourceDedupIntent) {
         when (intent) {
             BookSourceDedupIntent.Scan -> {
-                if (_uiState.value.scanning) return
+                if (_uiState.value.scanning || _uiState.value.initialLoading) return
                 if (_uiState.value.groups.isNotEmpty() && !_uiState.value.scanCheckpointAvailable) {
                     _uiState.update { it.copy(showRescanPrompt = true) }
                 } else {
+                    persistedMeta.update { it.copy(checkpointAvailable = false, incomplete = false) }
                     scanCoordinator.startScan(resumeFromCheckpoint = true)
                 }
             }
@@ -632,6 +671,7 @@ class BookSourceDedupViewModel(
                         },
                     )
                 }
+                refreshPersistedScan()
             } catch (error: Throwable) {
                 _uiState.update { state ->
                     state.copy(deletePreview = state.deletePreview?.copy(executing = false))
@@ -670,6 +710,7 @@ class BookSourceDedupViewModel(
                         ),
                     )
                 }
+                refreshPersistedScan()
             } catch (error: Throwable) {
                 _uiState.update { state ->
                     state.copy(deletePreview = state.deletePreview?.copy(executing = false))

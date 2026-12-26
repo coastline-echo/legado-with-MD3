@@ -12,7 +12,7 @@ data class BookSourceDedupScanRecord(
     val completed: Int = 0,
     val total: Int = 0,
     val sourceSignature: String = "",
-    val algorithmVersion: Int = 2,
+    val algorithmVersion: Int,
     val resultJson: String? = null,
     val checkpointJson: String? = null,
     val updatedAt: Long = 0L,

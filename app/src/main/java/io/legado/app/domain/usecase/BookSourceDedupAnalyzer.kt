@@ -160,7 +160,8 @@ data class BookSourceDedupSourceInput(
     val hasVariablesOrCache: Boolean = false,
 )
 
-private const val SCAN_ALGORITHM_VERSION = 2
+/** 分组算法版本号：断点与扫描记录共用，升级后旧结果与旧断点一并作废。 */
+internal const val SCAN_ALGORITHM_VERSION = 1
 
 /**
  * 纯领域本地书源去重分析引擎（无数据库/Android 依赖）。
@@ -173,13 +174,26 @@ object BookSourceDedupAnalyzer {
 
     /** 计算当前书源集合的去重签名（含名称与行为指纹），用于判定持久化结果或检查点是否可复用。 */
     fun computeSourceSignature(sources: List<BookSource>): String {
-        val fingerprints = sources.associate { it.bookSourceUrl to it.dedupSignatureFingerprint() }
-        val payload = sources.sortedBy { it.bookSourceUrl }.joinToString("\u0000") {
-            it.bookSourceUrl + ":" + fingerprints.getValue(it.bookSourceUrl)
+        val fingerprints = HashMap<String, String>(sources.size)
+        sources.forEach { source ->
+            fingerprints[source.bookSourceUrl] = source.dedupSignatureFingerprint()
         }
-        return MessageDigest.getInstance("SHA-256")
-            .digest(payload.toByteArray(Charsets.UTF_8))
-            .joinToString("") { "%02x".format(it) }
+        return computeSourceSignatureFromFingerprints(fingerprints)
+    }
+
+    /** 基于已计算的书源指纹映射流式生成去重签名，避免拼接超大字符串与重复哈希计算。 */
+    fun computeSourceSignatureFromFingerprints(fingerprintsByUrl: Map<String, String>): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val separator = byteArrayOf(0)
+        val colon = byteArrayOf(':'.code.toByte())
+        val sortedUrls = fingerprintsByUrl.keys.sorted()
+        sortedUrls.forEachIndexed { index, url ->
+            if (index > 0) digest.update(separator)
+            digest.update(url.toByteArray(Charsets.UTF_8))
+            digest.update(colon)
+            digest.update(fingerprintsByUrl.getValue(url).toByteArray(Charsets.UTF_8))
+        }
+        return digest.digest().toLowerHexString()
     }
 
     suspend fun analyze(
@@ -188,6 +202,7 @@ object BookSourceDedupAnalyzer {
         onCheckpoint: suspend (BookSourceScanCheckpoint) -> Unit = {},
         onPartialGroups: suspend (List<BookSourceCandidateGroup>) -> Unit = {},
         onProgress: suspend (BookSourceScanProgress) -> Unit = {},
+        onSignatureComputed: ((String) -> Unit)? = null,
     ): List<BookSourceCandidateGroup> {
         onProgress(BookSourceScanProgress(BookSourceScanPhase.Indexing, 0, inputs.size))
         val profiles = ArrayList<BookSourceValueProfile>(inputs.size)
@@ -242,7 +257,8 @@ object BookSourceDedupAnalyzer {
             }
         }
 
-        val sourceSignature = computeSourceSignature(inputs.map { it.source })
+        val sourceSignature = computeSourceSignatureFromFingerprints(dedupFingerprints)
+        onSignatureComputed?.invoke(sourceSignature)
         onProgress(BookSourceScanProgress(BookSourceScanPhase.Indexing, profiles.size, inputs.size))
         yield()
 
@@ -401,6 +417,20 @@ object BookSourceDedupAnalyzer {
                     val available = items.filter { it.source.bookSourceUrl !in assigned }
                     if (available.size > 1) {
                         add(Triple(BookSourceMatchType.SameRedirectAddress, BookSourceMatchLevel.WeakHint, available))
+                        assigned += available.map { it.source.bookSourceUrl }
+                    }
+                }
+            profilesWithEvidence
+                .filter { profile ->
+                    profile.searchResolution == BookSourceSearchResolution.Static &&
+                        profile.searchIdentity != null
+                }
+                .groupBy { profile ->
+                    profile.searchIdentity to profile.searchOptionsFingerprint
+                }.values.forEach { items ->
+                    val available = items.filter { it.source.bookSourceUrl !in assigned }
+                    if (available.size > 1) {
+                        add(Triple(BookSourceMatchType.SameSearchEntry, BookSourceMatchLevel.WeakHint, available))
                         assigned += available.map { it.source.bookSourceUrl }
                     }
                 }

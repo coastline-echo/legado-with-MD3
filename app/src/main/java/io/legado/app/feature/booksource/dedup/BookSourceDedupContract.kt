@@ -66,6 +66,7 @@ data class BookSourceDedupGroupUi(
 @Stable
 data class BookSourceDedupUiState(
     val groups: ImmutableList<BookSourceDedupGroupUi> = persistentListOf(),
+    val initialLoading: Boolean = true,
     val scanning: Boolean = false,
     val scanProgress: BookSourceDedupScanProgressUi? = null,
     val scanCheckpointAvailable: Boolean = false,
@@ -115,7 +116,11 @@ fun filterAndSortDedupGroups(
     val normalizedQuery = query.trim()
     val filtered = groups.mapNotNull { group ->
         if (!showIgnored && group.isIgnored) return@mapNotNull null
-        if (matchFilter != null && group.matchType != matchFilter) return@mapNotNull null
+        if (matchFilter != null) {
+            val matchesType = group.matchType == matchFilter ||
+                group.sources.any { matchFilter in it.evidenceTypes }
+            if (!matchesType) return@mapNotNull null
+        }
         val matchedSources = group.sources.filter { source ->
             val enabledOk = when (enabledFilter) {
                 BookSourceEnabledFilter.All -> true

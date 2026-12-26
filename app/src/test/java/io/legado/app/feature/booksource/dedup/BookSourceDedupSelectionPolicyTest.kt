@@ -100,4 +100,59 @@ class BookSourceDedupSelectionPolicyTest {
         )
         assertEquals(listOf("https://a.example/"), disabledOnly.single().sources.map { it.sourceUrl })
     }
+
+    @Test
+    fun `filterAndSortDedupGroups matches both primary type and secondary evidence`() {
+        val primarySearch = group(
+            "g-search",
+            BookSourceMatchType.SameSearchEntry,
+            BookSourceMatchLevel.WeakHint,
+            isIgnored = false,
+            "https://s1.example",
+            "https://s2.example",
+        )
+        val baseWithSearchEvidence = BookSourceDedupGroupUi(
+            groupId = "g-base",
+            matchType = BookSourceMatchType.SameBaseAddress,
+            level = BookSourceMatchLevel.HighlySuspected,
+            recommendedUrl = "https://b1.example",
+            sources = persistentListOf(
+                BookSourceDedupSourceUi(
+                    sourceUrl = "https://b1.example",
+                    name = "Base1",
+                    evidenceTypes = persistentListOf(
+                        BookSourceMatchType.SameBaseAddress,
+                        BookSourceMatchType.SameSearchEntry,
+                    ),
+                ),
+                BookSourceDedupSourceUi(
+                    sourceUrl = "https://b2.example",
+                    name = "Base2",
+                    evidenceTypes = persistentListOf(
+                        BookSourceMatchType.SameBaseAddress,
+                        BookSourceMatchType.SameSearchEntry,
+                    ),
+                ),
+            ),
+        )
+        val unrelated = group(
+            "g-name",
+            BookSourceMatchType.SimilarName,
+            BookSourceMatchLevel.WeakHint,
+            isIgnored = false,
+            "https://n1.example",
+            "https://n2.example",
+        )
+
+        val matched = filterAndSortDedupGroups(
+            groups = listOf(primarySearch, baseWithSearchEvidence, unrelated),
+            query = "",
+            matchFilter = BookSourceMatchType.SameSearchEntry,
+            enabledFilter = BookSourceEnabledFilter.All,
+            sort = BookSourceDedupSort.DuplicateCount,
+            showIgnored = false,
+        )
+
+        assertEquals(setOf("g-search", "g-base"), matched.map { it.groupId }.toSet())
+    }
 }

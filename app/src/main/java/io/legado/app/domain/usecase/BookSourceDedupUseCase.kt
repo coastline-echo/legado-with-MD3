@@ -33,11 +33,11 @@ class BookSourceDedupUseCase(
         onProgress: suspend (BookSourceScanProgress) -> Unit = {},
     ): BookSourceDedupScanResult {
         val sources = withContext(Dispatchers.IO) { bookSourceRepository.getAll() }
-        val signature = withContext(Dispatchers.Default) {
-            BookSourceDedupAnalyzer.computeSourceSignature(sources)
-        }
         if (sources.isEmpty()) {
-            return BookSourceDedupScanResult(groups = emptyList(), sourceSignature = signature)
+            val emptySignature = withContext(Dispatchers.Default) {
+                BookSourceDedupAnalyzer.computeSourceSignatureFromFingerprints(emptyMap())
+            }
+            return BookSourceDedupScanResult(groups = emptyList(), sourceSignature = emptySignature)
         }
         val recordsByUrl = withContext(Dispatchers.IO) {
             checkRecordDao.getAll().associateBy { it.sourceUrl }
@@ -55,6 +55,7 @@ class BookSourceDedupUseCase(
                 hasVariablesOrCache = ref?.hasVariablesOrCache == true,
             )
         }
+        var computedSignature = ""
         val groups = withContext(Dispatchers.Default) {
             BookSourceDedupAnalyzer.analyze(
                 inputs = inputs,
@@ -62,9 +63,10 @@ class BookSourceDedupUseCase(
                 onCheckpoint = onCheckpoint,
                 onPartialGroups = onPartialGroups,
                 onProgress = onProgress,
+                onSignatureComputed = { computedSignature = it },
             )
         }
-        return BookSourceDedupScanResult(groups = groups, sourceSignature = signature)
+        return BookSourceDedupScanResult(groups = groups, sourceSignature = computedSignature)
     }
 
     suspend fun scan(

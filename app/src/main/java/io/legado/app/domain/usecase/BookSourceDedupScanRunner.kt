@@ -77,21 +77,34 @@ class BookSourceDedupScanRunner(
         const val STATUS_COMPLETED = "COMPLETED"
         const val STATUS_CANCELLED = "CANCELLED"
         const val STATUS_FAILED = "FAILED"
-        private const val ALGORITHM_VERSION = 2
     }
 
-    suspend fun loadPersisted(): PersistedBookSourceDedupScan? {
+    /** 仅读取并解压持久化结果快照，不计算全库签名，供首屏毫秒级展示结果。 */
+    suspend fun loadPersistedSnapshot(): PersistedBookSourceDedupScan? {
         val record = safeGetRecord() ?: return null
+        // 分组算法升级后旧结果一律作废，避免展示缺少新分组类型的过期结论。
+        if (record.algorithmVersion != SCAN_ALGORITHM_VERSION) return null
         val groups = withContext(Dispatchers.Default) { decodeGroups(record.resultJson) }
-        val currentSignature = dedupUseCase.computeSignature()
         return PersistedBookSourceDedupScan(
             status = record.status,
             sourceSignature = record.sourceSignature,
             groups = groups,
             hasCheckpoint = !record.checkpointJson.isNullOrBlank(),
-            isStale = record.sourceSignature.isNotBlank() && record.sourceSignature != currentSignature,
+            isStale = false,
             updatedAt = record.updatedAt,
         )
+    }
+
+    /** 独立计算当前书源集合签名并与持久化签名比对，判定结果是否过期。 */
+    suspend fun isSignatureStale(persistedSignature: String): Boolean {
+        if (persistedSignature.isBlank()) return false
+        val currentSignature = dedupUseCase.computeSignature()
+        return persistedSignature != currentSignature
+    }
+
+    suspend fun loadPersisted(): PersistedBookSourceDedupScan? {
+        val snapshot = loadPersistedSnapshot() ?: return null
+        return snapshot.copy(isStale = isSignatureStale(snapshot.sourceSignature))
     }
 
     suspend fun discardCheckpoint() {
@@ -136,7 +149,7 @@ class BookSourceDedupScanRunner(
                     completed = 0,
                     total = 0,
                     sourceSignature = activeSignature,
-                    algorithmVersion = ALGORITHM_VERSION,
+                    algorithmVersion = SCAN_ALGORITHM_VERSION,
                     resultJson = preservedResultJson,
                     checkpointJson = latestCheckpointJson,
                     updatedAt = System.currentTimeMillis(),
@@ -161,7 +174,7 @@ class BookSourceDedupScanRunner(
                                 completed = lastCompleted,
                                 total = lastTotal,
                                 sourceSignature = activeSignature,
-                                algorithmVersion = ALGORITHM_VERSION,
+                                algorithmVersion = SCAN_ALGORITHM_VERSION,
                                 resultJson = preservedResultJson,
                                 checkpointJson = encodedCp,
                                 updatedAt = System.currentTimeMillis(),
@@ -192,7 +205,7 @@ class BookSourceDedupScanRunner(
                         completed = lastTotal,
                         total = lastTotal,
                         sourceSignature = activeSignature,
-                        algorithmVersion = ALGORITHM_VERSION,
+                        algorithmVersion = SCAN_ALGORITHM_VERSION,
                         resultJson = encodedResult,
                         checkpointJson = null,
                         updatedAt = System.currentTimeMillis(),
@@ -209,7 +222,7 @@ class BookSourceDedupScanRunner(
                         completed = lastCompleted,
                         total = lastTotal,
                         sourceSignature = activeSignature,
-                        algorithmVersion = ALGORITHM_VERSION,
+                        algorithmVersion = SCAN_ALGORITHM_VERSION,
                         resultJson = preservedResultJson,
                         checkpointJson = latestCheckpointJson,
                         updatedAt = System.currentTimeMillis(),
@@ -226,7 +239,7 @@ class BookSourceDedupScanRunner(
                         completed = lastCompleted,
                         total = lastTotal,
                         sourceSignature = activeSignature,
-                        algorithmVersion = ALGORITHM_VERSION,
+                        algorithmVersion = SCAN_ALGORITHM_VERSION,
                         resultJson = preservedResultJson,
                         checkpointJson = latestCheckpointJson,
                         updatedAt = System.currentTimeMillis(),

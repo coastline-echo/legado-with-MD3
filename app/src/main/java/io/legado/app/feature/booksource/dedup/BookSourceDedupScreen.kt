@@ -1,6 +1,7 @@
 package io.legado.app.feature.booksource.dedup
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -66,6 +67,7 @@ import io.legado.app.ui.widget.components.menu.AppActionMenu
 import io.legado.app.ui.widget.components.menu.AppMenuAnchor
 import io.legado.app.ui.widget.components.modalBottomSheet.AppModalBottomSheet
 import io.legado.app.ui.widget.components.modalBottomSheet.SheetAction
+import io.legado.app.ui.widget.components.progressIndicator.AppCircularProgressIndicator
 import io.legado.app.ui.widget.components.progressIndicator.AppLinearProgressIndicator
 import io.legado.app.ui.widget.components.text.AppText
 import io.legado.app.ui.widget.components.topbar.GlassMediumFlexibleTopAppBar
@@ -77,6 +79,11 @@ import kotlinx.collections.immutable.toImmutableList
 import kotlinx.collections.immutable.toImmutableSet
 
 private enum class DedupCheckSheet { Run, Settings }
+
+private data class DedupEvidenceDetailUi(
+    val group: BookSourceDedupGroupUi,
+    val source: BookSourceDedupSourceUi,
+)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -110,6 +117,7 @@ fun BookSourceDedupScreen(
         mutableStateOf(if (state.checkSourceUrls != null) DedupCheckSheet.Run else null)
     }
     var checkOptionsDraft by remember(state.checkOptions) { mutableStateOf(state.checkOptions) }
+    var evidenceDetail by remember { mutableStateOf<DedupEvidenceDetailUi?>(null) }
 
     DedupCheckSheets(
         sourceUrlsKey = state.checkSourceUrls,
@@ -146,6 +154,11 @@ fun BookSourceDedupScreen(
         onConfirm = { onIntent(BookSourceDedupIntent.ConfirmRescan) },
         dismissText = stringResource(R.string.cancel),
         onDismiss = { onIntent(BookSourceDedupIntent.DismissRescanPrompt) },
+    )
+
+    DedupEvidenceDetailDialog(
+        detail = evidenceDetail,
+        onDismissRequest = { evidenceDetail = null },
     )
 
     BookSourceDeleteImpactDialog(
@@ -232,44 +245,50 @@ fun BookSourceDedupScreen(
             ),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            state.checkProgress?.let { progressText ->
-                item(key = "banner-check-progress") {
-                    CheckProgressBanner(
-                        text = progressText,
-                        onCancel = { onIntent(BookSourceDedupIntent.CancelCheck) },
-                    )
-                }
-            }
-
-            if (state.pendingCheckQueue) {
-                item(key = "banner-pending-check") {
-                    PendingCheckQueueBanner(
-                        onResume = { onIntent(BookSourceDedupIntent.ResumeCheckQueue) },
-                        onDiscard = { onIntent(BookSourceDedupIntent.DiscardCheckQueue) },
-                    )
-                }
-            }
-
-            if (state.scanning && state.scanProgress != null) {
-                item(key = "banner-scan-progress") {
-                    ScanProgressBanner(
-                        progress = state.scanProgress,
-                        onCancel = { onIntent(BookSourceDedupIntent.CancelScan) },
-                    )
-                }
-            } else if (state.scanCheckpointAvailable) {
-                item(key = "banner-scan-checkpoint") {
-                    ScanCheckpointBanner(
-                        incomplete = state.scanIncomplete,
-                        onResume = { onIntent(BookSourceDedupIntent.Scan) },
-                        onDiscard = { onIntent(BookSourceDedupIntent.DiscardScanCheckpoint) },
-                    )
-                }
-            } else if (state.resultsStale) {
-                item(key = "banner-stale") {
-                    StaleResultsBanner(
-                        onRescan = { onIntent(BookSourceDedupIntent.Scan) },
-                    )
+            // 固定占位的顶部横幅槽位，始终位于筛选栏之前，
+            // 避免异步加载完成后插入新 item 触发 LazyListState 锚定上推导致与顶栏重叠或被遮挡。
+            item(key = "top-banners") {
+                val hasAnyBanner = state.checkProgress != null ||
+                    state.pendingCheckQueue ||
+                    (state.scanning && state.scanProgress != null) ||
+                    (!state.scanning && state.scanCheckpointAvailable) ||
+                    (!state.scanning && !state.scanCheckpointAvailable && state.resultsStale)
+                if (hasAnyBanner) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        state.checkProgress?.let { progressText ->
+                            CheckProgressBanner(
+                                text = progressText,
+                                onCancel = { onIntent(BookSourceDedupIntent.CancelCheck) },
+                            )
+                        }
+                        if (state.pendingCheckQueue) {
+                            PendingCheckQueueBanner(
+                                onResume = { onIntent(BookSourceDedupIntent.ResumeCheckQueue) },
+                                onDiscard = { onIntent(BookSourceDedupIntent.DiscardCheckQueue) },
+                            )
+                        }
+                        if (state.scanning && state.scanProgress != null) {
+                            ScanProgressBanner(
+                                progress = state.scanProgress,
+                                onCancel = { onIntent(BookSourceDedupIntent.CancelScan) },
+                            )
+                        } else if (state.scanCheckpointAvailable) {
+                            ScanCheckpointBanner(
+                                incomplete = state.scanIncomplete,
+                                onResume = { onIntent(BookSourceDedupIntent.Scan) },
+                                onDiscard = { onIntent(BookSourceDedupIntent.DiscardScanCheckpoint) },
+                            )
+                        } else if (state.resultsStale) {
+                            StaleResultsBanner(
+                                onRescan = { onIntent(BookSourceDedupIntent.Scan) },
+                            )
+                        }
+                    }
+                } else {
+                    Spacer(modifier = Modifier.fillMaxWidth())
                 }
             }
 
@@ -277,7 +296,18 @@ fun BookSourceDedupScreen(
                 DedupFilterBar(state = state, onIntent = onIntent)
             }
 
-            if (visibleGroups.isEmpty() && !state.scanning) {
+            if (state.initialLoading && !state.scanning && visibleGroups.isEmpty()) {
+                item(key = "initial-loading") {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 48.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        AppCircularProgressIndicator()
+                    }
+                }
+            } else if (visibleGroups.isEmpty() && !state.scanning) {
                 item(key = "empty-state") {
                     EmptyDedupState(
                         hasAnyGroups = state.groups.isNotEmpty(),
@@ -293,6 +323,9 @@ fun BookSourceDedupScreen(
                             selectedSourceUrls = state.selectedSourceUrls,
                             onIntent = onIntent,
                             onEditSource = onEditSource,
+                            onShowEvidence = { source ->
+                                evidenceDetail = DedupEvidenceDetailUi(group = group, source = source)
+                            },
                         )
                     }
                 }
@@ -496,6 +529,7 @@ private fun DedupGroupCard(
     selectedSourceUrls: Set<String>,
     onIntent: (BookSourceDedupIntent) -> Unit,
     onEditSource: (String) -> Unit,
+    onShowEvidence: (BookSourceDedupSourceUi) -> Unit,
 ) {
     GlassCard {
         Column(
@@ -522,7 +556,7 @@ private fun DedupGroupCard(
                         color = when (group.level) {
                             BookSourceMatchLevel.Determined -> LegadoTheme.colorScheme.error
                             BookSourceMatchLevel.HighlySuspected -> LegadoTheme.colorScheme.primary
-                            BookSourceMatchLevel.WeakHint -> LegadoTheme.colorScheme.secondary
+                            BookSourceMatchLevel.WeakHint -> LegadoTheme.colorScheme.onSurfaceVariant
                         },
                     )
                     AppText(
@@ -638,9 +672,10 @@ private fun DedupGroupCard(
                                 AppText(
                                     text = extraEvidenceText,
                                     style = LegadoTheme.typography.labelSmall,
-                                    color = LegadoTheme.colorScheme.secondary,
-                                    maxLines = 1,
+                                    color = LegadoTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 3,
                                     overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.clickable { onShowEvidence(source) },
                                 )
                             }
                         }
@@ -672,6 +707,10 @@ private fun DedupGroupCard(
                                     id = "source_row_actions",
                                     actions = persistentListOf(
                                         AppAction(
+                                            id = "show_evidence",
+                                            label = stringResource(R.string.book_source_dedup_evidence_detail_action),
+                                        ),
+                                        AppAction(
                                             id = "toggle_retained",
                                             label = stringResource(
                                                 if (source.isRetained) R.string.book_source_dedup_unmark_retained
@@ -692,6 +731,7 @@ private fun DedupGroupCard(
                             ),
                             onAction = { id ->
                                 when (id) {
+                                    "show_evidence" -> onShowEvidence(source)
                                     "toggle_retained" -> onIntent(BookSourceDedupIntent.ToggleRetained(source.sourceUrl))
                                     "check_source" -> onIntent(BookSourceDedupIntent.OpenCheck(setOf(source.sourceUrl)))
                                     "delete_source" -> onIntent(BookSourceDedupIntent.PrepareDelete(source.sourceUrl))
@@ -1006,6 +1046,87 @@ private fun DedupCheckSheets(
         onCheckContentChange = { onOptionsChange(options.copy(checkContent = it)) },
         onConfirm = onSaveSettings,
         onDismiss = onDismissSettings,
+    )
+}
+
+@Composable
+private fun DedupEvidenceDetailDialog(
+    detail: DedupEvidenceDetailUi?,
+    onDismissRequest: () -> Unit,
+) {
+    AppAlertDialog(
+        data = detail,
+        onDismissRequest = onDismissRequest,
+        title = stringResource(R.string.book_source_dedup_evidence_detail_title),
+        onConfirm = { onDismissRequest() },
+        content = { item ->
+            val group = item.group
+            val source = item.source
+            val allEvidences = source.evidenceTypes.distinct().map { matchTypeLabel(it) }
+            val extraEvidences = source.evidenceTypes
+                .filterNot { it == group.matchType }
+                .distinct()
+                .map { matchTypeLabel(it) }
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                GlassCard(containerColor = LegadoTheme.colorScheme.onSheetContent) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        AppText(
+                            text = source.name,
+                            style = LegadoTheme.typography.titleSmall,
+                        )
+                        AppText(
+                            text = source.sourceUrl,
+                            style = LegadoTheme.typography.bodySmall,
+                            color = LegadoTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                AppText(
+                    text = stringResource(
+                        R.string.book_source_dedup_evidence_primary,
+                        matchTypeLabel(group.matchType),
+                        levelLabel(group.level),
+                    ),
+                    style = LegadoTheme.typography.bodyMedium,
+                )
+                AppText(
+                    text = stringResource(
+                        R.string.book_source_dedup_evidence_extra_all,
+                        if (extraEvidences.isNotEmpty()) extraEvidences.joinToString(" · ")
+                        else if (allEvidences.isNotEmpty()) allEvidences.joinToString(" · ")
+                        else stringResource(R.string.not_available),
+                    ),
+                    style = LegadoTheme.typography.bodyMedium,
+                    color = LegadoTheme.colorScheme.onSurfaceVariant,
+                )
+                val summaryTags = buildList {
+                    if (source.isRecommended) add(stringResource(R.string.book_source_dedup_recommended))
+                    if (source.isRetained) add(stringResource(R.string.book_source_dedup_retained))
+                    add(stringResource(R.string.book_source_dedup_score_format, source.score))
+                    if (source.referencedBookCount > 0) {
+                        add(stringResource(R.string.book_source_dedup_books_count, source.referencedBookCount))
+                    }
+                    if (source.hasCookie) add(stringResource(R.string.book_source_dedup_cookie_tag))
+                    if (source.hasVariablesOrCache) add(stringResource(R.string.book_source_dedup_cache_tag))
+                    source.checkStatus?.let { add(checkStatusLabel(it)) }
+                }
+                if (summaryTags.isNotEmpty()) {
+                    AppText(
+                        text = summaryTags.joinToString(" · "),
+                        style = LegadoTheme.typography.bodySmall,
+                        color = LegadoTheme.colorScheme.primary,
+                    )
+                }
+            }
+        },
     )
 }
 

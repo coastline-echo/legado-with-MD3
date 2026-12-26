@@ -27,6 +27,7 @@ data class BookSourceDedupScanCoordinatorState(
     val isScanning: Boolean = false,
     val progress: BookSourceScanProgress? = null,
     val partialGroups: List<PersistedBookSourceDedupGroup> = emptyList(),
+    val completedGroups: List<PersistedBookSourceDedupGroup>? = null,
     val lastOutcome: BookSourceDedupScanOutcome? = null,
     val version: Long = 0L,
 )
@@ -77,13 +78,14 @@ class BookSourceDedupScanCoordinator(
                                 }
                             },
                         )
-                    }.onSuccess {
+                    }.onSuccess { slimGroups ->
                         if (runIdCounter.get() == runId) {
                             _state.update {
                                 it.copy(
                                     isScanning = false,
                                     progress = null,
                                     partialGroups = emptyList(),
+                                    completedGroups = slimGroups,
                                     lastOutcome = BookSourceDedupScanOutcome.Completed,
                                     version = it.version + 1,
                                 )
@@ -97,6 +99,7 @@ class BookSourceDedupScanCoordinator(
                                     isScanning = false,
                                     progress = null,
                                     partialGroups = emptyList(),
+                                    completedGroups = null,
                                     lastOutcome = BookSourceDedupScanOutcome.Cancelled,
                                     version = it.version + 1,
                                 )
@@ -107,6 +110,7 @@ class BookSourceDedupScanCoordinator(
                                     isScanning = false,
                                     progress = null,
                                     partialGroups = emptyList(),
+                                    completedGroups = null,
                                     lastOutcome = BookSourceDedupScanOutcome.Failed,
                                     version = it.version + 1,
                                 )
@@ -141,6 +145,11 @@ class BookSourceDedupScanCoordinator(
             }
         }
     }
+
+    suspend fun loadPersistedSnapshot(): PersistedBookSourceDedupScan? = runner.loadPersistedSnapshot()
+
+    suspend fun isSignatureStale(persistedSignature: String): Boolean =
+        runner.isSignatureStale(persistedSignature)
 
     suspend fun loadPersisted(): PersistedBookSourceDedupScan? = runner.loadPersisted()
 }

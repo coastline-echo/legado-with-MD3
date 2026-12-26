@@ -130,4 +130,41 @@ class BookSourceDedupAnalyzerTest {
         assertEquals(BookSourceMatchType.SimilarName, group.matchType)
         assertTrue(group.sources.all { BookSourceMatchType.SimilarName in it.evidenceTypes })
     }
+
+    @Test
+    fun `same static search entry across different hosts forms primary group`() = runBlocking {
+        val s1 = makeSource(
+            url = "https://mirror-a.example.com",
+            name = "镜像A",
+            searchUrl = "https://shared-search.example.net/search?q={{key}}",
+        )
+        val s2 = makeSource(
+            url = "https://mirror-b.example.org",
+            name = "完全不同的名字",
+            searchUrl = "https://shared-search.example.net/search?q={{key}}",
+        )
+
+        val groups = BookSourceDedupAnalyzer.analyze(
+            inputs = listOf(
+                BookSourceDedupSourceInput(s1),
+                BookSourceDedupSourceInput(s2),
+            )
+        )
+
+        val group = groups.single()
+        assertEquals(BookSourceMatchType.SameSearchEntry, group.matchType)
+        assertEquals(BookSourceMatchLevel.WeakHint, group.level)
+        assertEquals(setOf(s1.bookSourceUrl, s2.bookSourceUrl), group.sources.map { it.source.bookSourceUrl }.toSet())
+    }
+
+    @Test
+    fun `computeSourceSignature is stable lowercase sha256 hex`() {
+        val s1 = makeSource("https://a.example.com", "A")
+        val s2 = makeSource("https://b.example.com", "B")
+        val sig1 = BookSourceDedupAnalyzer.computeSourceSignature(listOf(s1, s2))
+        val sig2 = BookSourceDedupAnalyzer.computeSourceSignature(listOf(s2, s1))
+        assertEquals(sig1, sig2)
+        assertEquals(64, sig1.length)
+        assertTrue(sig1.all { it in '0'..'9' || it in 'a'..'f' })
+    }
 }
