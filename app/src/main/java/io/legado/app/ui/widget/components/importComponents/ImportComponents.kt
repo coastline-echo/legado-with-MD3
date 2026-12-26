@@ -263,10 +263,11 @@ fun <T> BatchImportDialog(
         if (isEditing) {
             BatchImportJsonEditContent(
                 data = editingItem.data,
-                version = currentState.version
-            ) { data ->
-                editingIndex?.let { onUpdateItem(it, data) }
-            }
+                version = currentState.version,
+                onDataChange = { data ->
+                    editingIndex?.let { onUpdateItem(it, data) }
+                }
+            )
         } else if (showConfigPage) {
             Column(
                 modifier = Modifier
@@ -318,16 +319,28 @@ fun <T> BatchImportDialog(
 
 @SuppressLint("ConfigurationScreenWidthHeight")
 @Composable
-private fun <T> BatchImportJsonEditContent(
+internal fun <T> BatchImportJsonEditContent(
     data: T,
     version: Int,
-    onDataChange: (T) -> Unit
+    onDataChange: (T) -> Unit,
+    priorityKeys: List<String> = emptyList(),
+    fieldLabel: @Composable (String) -> String = { it },
 ) {
-    val jsonObject = remember(version) { data.toImportJsonObject() }
+    val jsonObject = remember(data, version) { data.toImportJsonObject() }
 
     if (jsonObject == null) {
         AppText(stringResource(R.string.edit_not_supported))
         return
+    }
+
+    val entries = remember(jsonObject, priorityKeys) {
+        val all = jsonObject.entrySet().toList()
+        if (priorityKeys.isEmpty()) {
+            all
+        } else {
+            val prioritized = priorityKeys.mapNotNull { key -> all.firstOrNull { it.key == key } }
+            prioritized + all.filterNot { it.key in priorityKeys }
+        }
     }
 
     LazyColumn(
@@ -338,11 +351,12 @@ private fun <T> BatchImportJsonEditContent(
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         items(
-            items = jsonObject.entrySet().toList(),
+            items = entries,
             key = { it.key }
         ) { entry ->
             BatchImportJsonField(
                 name = entry.key,
+                label = fieldLabel(entry.key),
                 value = entry.value,
                 onValueChange = { value ->
                     val updatedJsonObject = data.toImportJsonObject() ?: return@BatchImportJsonField
@@ -358,7 +372,8 @@ private fun <T> BatchImportJsonEditContent(
 private fun BatchImportJsonField(
     name: String,
     value: JsonElement,
-    onValueChange: (JsonElement) -> Unit
+    onValueChange: (JsonElement) -> Unit,
+    label: String = name,
 ) {
     val primitive = value.takeIf { it.isJsonPrimitive }?.asJsonPrimitive
     if (primitive?.isBoolean == true) {
@@ -366,7 +381,7 @@ private fun BatchImportJsonField(
             containerColor = LegadoTheme.colorScheme.onSheetContent
         ) {
             SwitchSettingItem(
-                title = name,
+                title = label,
                 checked = primitive.asBoolean,
                 onCheckedChange = { onValueChange(JsonPrimitive(it)) }
             )
@@ -385,10 +400,11 @@ private fun BatchImportJsonField(
             text = newText
             newText.toImportJsonElement(value)?.let(onValueChange)
         },
-        label = name,
+        label = label,
         modifier = Modifier.fillMaxWidth(),
-        singleLine = !isJsonText,
-        maxLines = if (isJsonText) 8 else 1
+        // 长 URL / 长规则允许换行展示，避免单行截断看不全
+        singleLine = false,
+        maxLines = if (isJsonText) 12 else 4
     )
 }
 

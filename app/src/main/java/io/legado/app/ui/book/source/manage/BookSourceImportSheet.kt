@@ -4,24 +4,21 @@ import android.annotation.SuppressLint
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FileDownload
@@ -38,6 +35,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -49,31 +47,33 @@ import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.google.gson.JsonParser
 import io.legado.app.R
 import io.legado.app.data.entities.BookSource
 import io.legado.app.domain.usecase.BookSourceImportDecision
 import io.legado.app.domain.usecase.BookSourceImportItemStatus
 import io.legado.app.ui.theme.LegadoTheme
-import io.legado.app.ui.widget.components.AppTextField
+import io.legado.app.ui.theme.LocalAppUiConfiguration
 import io.legado.app.ui.widget.components.alert.AppAlertDialog
-import io.legado.app.ui.widget.components.button.ToggleChip
 import io.legado.app.ui.widget.components.button.series.SmallPlainButton
-import io.legado.app.ui.widget.components.button.series.SmallTonalButton
 import io.legado.app.ui.widget.components.card.GlassCard
 import io.legado.app.ui.widget.components.checkBox.AppCheckbox
 import io.legado.app.ui.widget.components.icon.AppIcon
+import io.legado.app.ui.widget.components.importComponents.BatchImportJsonEditContent
 import io.legado.app.ui.widget.components.modalBottomSheet.AppModalBottomSheet
 import io.legado.app.ui.widget.components.modalBottomSheet.SheetAction
 import io.legado.app.ui.widget.components.progressIndicator.AppCircularProgressIndicator
 import io.legado.app.ui.widget.components.text.AppText
-import io.legado.app.utils.GSON
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
 
+private val ImportWarningLightColor = Color(0xFFB25E00)
+private val ImportWarningDarkColor = Color(0xFFFFB74D)
+
 /**
  * 书源专属批量导入预览弹窗：
- * 彻底独立于通用 `BatchImportDialog`，承载书源冲突分级、本地引用警告、内部重复折叠与内联纠错。
+ * - 独立于通用 `BatchImportDialog`，承载书源冲突分级、本地引用警告与同批次重复容器分组；
+ * - 详情页「编辑」复用完整 `BookSourceEditScreen`（内存草稿模式，不写库）；
+ * - 提升 `LazyListState` 保留编辑/设置/详情返回后的滚动位置。
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @SuppressLint("ConfigurationScreenWidthHeight")
@@ -94,21 +94,33 @@ fun BookSourceImportSheet(
     itemConflictSubtitle: @Composable (BookSourceImportItemUi) -> String? = { null },
     itemDetailText: @Composable (BookSourceImportItemUi) -> String? = { null },
 ) {
+    val loadingState = importState as? BookSourceImportUiState.Loading
     AppAlertDialog(
-        show = importState is BookSourceImportUiState.Loading,
+        show = loadingState != null,
         onDismissRequest = onDismissRequest,
         title = title,
         dismissible = true,
         dismissText = stringResource(R.string.cancel),
         onDismiss = onDismissRequest,
         content = {
-            Box(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(vertical = 16.dp),
-                contentAlignment = Alignment.Center,
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 AppCircularProgressIndicator()
+                AppText(
+                    text = stringResource(
+                        when (loadingState?.stage ?: BookSourceImportLoadingStage.Parsing) {
+                            BookSourceImportLoadingStage.Parsing -> R.string.book_source_import_loading_parsing
+                            BookSourceImportLoadingStage.Analyzing -> R.string.book_source_import_loading_analyzing
+                        }
+                    ),
+                    style = LegadoTheme.typography.bodyMedium,
+                    color = LegadoTheme.colorScheme.onSurfaceVariant,
+                )
             }
         },
     )
@@ -133,6 +145,7 @@ fun BookSourceImportSheet(
     var infoIndex by remember { mutableStateOf<Int?>(null) }
     var showConfig by remember { mutableStateOf(false) }
     var expandedDuplicateGroups by remember { mutableStateOf(emptySet<String>()) }
+    val listState = rememberLazyListState()
 
     val currentSourceKey = (importState as? BookSourceImportUiState.Success)?.source
     LaunchedEffect(show, currentSourceKey) {
@@ -140,7 +153,9 @@ fun BookSourceImportSheet(
         infoIndex = null
         showConfig = false
         expandedDuplicateGroups = emptySet()
-        if (!show) {
+        if (show) {
+            listState.scrollToItem(0)
+        } else {
             cachedState = null
         }
     }
@@ -149,8 +164,19 @@ fun BookSourceImportSheet(
     val currentState = cachedState ?: return
 
     val editingItem = editingIndex?.let { currentState.items.getOrNull(it) }
-    val isEditing = editingItem != null
-    val showConfigPage = showConfig && configContent != null && !isEditing
+    val showConfigPage = showConfig && configContent != null
+    // 编辑页在内存草稿上改，返回时一次性回写并重新分析，避免每次按键都触发全量冲突分析。
+    var draftSource by remember(editingIndex, currentState.version) { mutableStateOf(editingItem?.data) }
+    var draftDirty by remember(editingIndex, currentState.version) { mutableStateOf(false) }
+    val applyDraftEdit: () -> Unit = {
+        val index = editingIndex
+        val updated = draftSource
+        val dirty = draftDirty
+        editingIndex = null
+        if (index != null && updated != null && dirty) {
+            onUpdateItem(index, updated)
+        }
+    }
     val selectedCount = currentState.items.count { it.isSelected && it.isSelectable }
     val selectableItems = currentState.items.filter { it.isSelectable }
     val allSelected = selectableItems.isNotEmpty() && selectableItems.all { item ->
@@ -158,15 +184,15 @@ fun BookSourceImportSheet(
     }
 
     val sheetTitle = when {
-        isEditing -> itemTitle(editingItem.data)
+        editingItem != null -> itemTitle(editingItem.data)
         showConfigPage -> stringResource(R.string.setting)
         selectedCount > 0 -> stringResource(R.string.select_count, selectedCount, currentState.items.size)
         else -> title
     }
 
-    if (isEditing || showConfigPage) {
+    if (editingItem != null || showConfigPage) {
         BackHandler(enabled = true) {
-            if (isEditing) editingIndex = null else showConfig = false
+            if (editingItem != null) applyDraftEdit() else showConfig = false
         }
     }
 
@@ -176,8 +202,8 @@ fun BookSourceImportSheet(
         modifier = Modifier.heightIn(max = LocalConfiguration.current.screenHeightDp.dp * 0.85f),
         title = sheetTitle,
         startSheetAction = when {
-            isEditing -> SheetAction(
-                onClick = { editingIndex = null },
+            editingItem != null -> SheetAction(
+                onClick = applyDraftEdit,
                 icon = Icons.AutoMirrored.Filled.ArrowBack,
                 contentDescription = stringResource(R.string.back),
             )
@@ -188,7 +214,7 @@ fun BookSourceImportSheet(
             )
             else -> null
         },
-        startSheetActions = if (isEditing || showConfigPage) {
+        startSheetActions = if (editingItem != null || showConfigPage) {
             persistentListOf()
         } else {
             listOfNotNull(
@@ -208,7 +234,7 @@ fun BookSourceImportSheet(
                 ),
             ).toImmutableList()
         },
-        endSheetAction = if (!isEditing && !showConfigPage && selectedCount > 0) {
+        endSheetAction = if (editingItem == null && !showConfigPage && selectedCount > 0) {
             SheetAction(
                 onClick = onConfirm,
                 icon = Icons.Default.FileDownload,
@@ -218,53 +244,52 @@ fun BookSourceImportSheet(
             null
         },
     ) {
-        when {
-            isEditing -> {
-                BookSourceImportJsonEditContent(
-                    data = editingItem.data,
-                    version = currentState.version,
-                ) { updated ->
-                    editingIndex?.let { idx ->
-                        onUpdateItem(idx, updated)
-                        editingIndex = null
+        if (editingItem != null) {
+            // 与 main 一致的竖排全字段编辑：核心字段置顶并显示中文标签，长 URL / 规则可换行查看。
+            BatchImportJsonEditContent(
+                data = draftSource ?: editingItem.data,
+                version = currentState.version,
+                onDataChange = { updated ->
+                    draftSource = updated
+                    draftDirty = true
+                },
+                priorityKeys = BookSourceImportCoreFieldKeys,
+                fieldLabel = { key ->
+                    bookSourceImportFieldLabelRes(key)?.let { stringResource(it) } ?: key
+                },
+            )
+        } else if (showConfigPage) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = LocalConfiguration.current.screenHeightDp.dp * 0.58f)
+                    .verticalScroll(rememberScrollState()),
+            ) {
+                configContent()
+            }
+        } else {
+            BookSourceImportListContent(
+                state = currentState,
+                listState = listState,
+                expandedDuplicateGroups = expandedDuplicateGroups,
+                onToggleExpandGroup = { key ->
+                    expandedDuplicateGroups = if (key in expandedDuplicateGroups) {
+                        expandedDuplicateGroups - key
+                    } else {
+                        expandedDuplicateGroups + key
                     }
-                }
-            }
-
-            showConfigPage -> {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = LocalConfiguration.current.screenHeightDp.dp * 0.58f)
-                        .verticalScroll(rememberScrollState()),
-                ) {
-                    configContent()
-                }
-            }
-
-            else -> {
-                BookSourceImportListContent(
-                    state = currentState,
-                    expandedDuplicateGroups = expandedDuplicateGroups,
-                    onToggleExpandGroup = { key ->
-                        expandedDuplicateGroups = if (key in expandedDuplicateGroups) {
-                            expandedDuplicateGroups - key
-                        } else {
-                            expandedDuplicateGroups + key
-                        }
-                    },
-                    onToggleItem = onToggleItem,
-                    onNextDecision = { index, item ->
-                        val next = nextBookSourceImportDecision(item, item.decision)
-                        onSetDecision(index, next)
-                    },
-                    onBlockedClick = onBlockedClick,
-                    onOpenInfo = { index -> infoIndex = index },
-                    itemTitle = itemTitle,
-                    itemSubtitle = itemSubtitle,
-                    itemConflictSubtitle = itemConflictSubtitle,
-                )
-            }
+                },
+                onToggleItem = onToggleItem,
+                onNextDecision = { index, item ->
+                    val next = nextBookSourceImportDecision(item, item.decision)
+                    onSetDecision(index, next)
+                },
+                onBlockedClick = onBlockedClick,
+                onOpenInfo = { index -> infoIndex = index },
+                itemTitle = itemTitle,
+                itemSubtitle = itemSubtitle,
+                itemConflictSubtitle = itemConflictSubtitle,
+            )
         }
     }
 
@@ -315,9 +340,29 @@ fun BookSourceImportSheet(
     )
 }
 
+/** 导入编辑页置顶的核心字段（其余字段保持原始 JSON key 顺序）。 */
+private val BookSourceImportCoreFieldKeys = listOf(
+    "bookSourceName",
+    "bookSourceUrl",
+    "bookSourceGroup",
+    "searchUrl",
+    "exploreUrl",
+)
+
+/** 核心字段的中文标签资源；未命中时回退为原始 JSON key。 */
+private fun bookSourceImportFieldLabelRes(key: String): Int? = when (key) {
+    "bookSourceName" -> R.string.source_name
+    "bookSourceUrl" -> R.string.source_url
+    "bookSourceGroup" -> R.string.source_group
+    "searchUrl" -> R.string.r_search_url
+    "exploreUrl" -> R.string.r_find_url
+    else -> null
+}
+
 @Composable
 private fun BookSourceImportListContent(
     state: BookSourceImportUiState.Success,
+    listState: LazyListState,
     expandedDuplicateGroups: Set<String>,
     onToggleExpandGroup: (String) -> Unit,
     onToggleItem: (Int) -> Unit,
@@ -344,32 +389,16 @@ private fun BookSourceImportListContent(
                 val groupMembers = groupKey?.let { groupsByKey[it] }.orEmpty()
                 if (groupKey != null && groupMembers.size > 1) {
                     if (emittedGroups.add(groupKey)) {
-                        val isExpanded = groupKey in expandedDuplicateGroups
-                        add(ImportRenderEntry.DuplicateHeader(groupKey, groupMembers.size, isExpanded))
-                        if (isExpanded) {
-                            groupMembers.forEach { (memberIdx, member) ->
-                                add(
-                                    ImportRenderEntry.Row(
-                                        index = memberIdx,
-                                        item = member,
-                                        indented = member.status == BookSourceImportItemStatus.InternalDuplicate,
-                                    )
-                                )
-                            }
-                        } else {
-                            val representative = groupMembers.firstOrNull { (_, m) -> m.isSelected }
-                                ?: groupMembers.first()
-                            add(
-                                ImportRenderEntry.Row(
-                                    index = representative.first,
-                                    item = representative.second,
-                                    indented = false,
-                                )
+                        add(
+                            ImportRenderEntry.DuplicateGroup(
+                                groupKey = groupKey,
+                                members = groupMembers,
+                                expanded = groupKey in expandedDuplicateGroups,
                             )
-                        }
+                        )
                     }
                 } else {
-                    add(ImportRenderEntry.Row(idx, item, indented = false))
+                    add(ImportRenderEntry.Row(idx, item))
                 }
             }
         }
@@ -397,34 +426,68 @@ private fun BookSourceImportListContent(
         }
 
         LazyColumn(
+            state = listState,
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(max = LocalConfiguration.current.screenHeightDp.dp * 0.56f),
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             items(
                 items = renderedEntries,
                 key = { entry ->
                     when (entry) {
-                        is ImportRenderEntry.DuplicateHeader -> "dup:${entry.groupKey}"
+                        is ImportRenderEntry.DuplicateGroup -> "dup:${entry.groupKey}"
                         is ImportRenderEntry.Row -> entry.item.entryId
                     }
                 },
             ) { entry ->
                 when (entry) {
-                    is ImportRenderEntry.DuplicateHeader -> {
-                        DuplicateGroupHeaderRow(
-                            count = entry.count,
-                            expanded = entry.expanded,
-                            onToggle = { onToggleExpandGroup(entry.groupKey) },
-                        )
+                    is ImportRenderEntry.DuplicateGroup -> {
+                        // 将同批次重复标题与组内条目包裹在同一个外层分组卡片中，与独立书源明确区分边界
+                        GlassCard(
+                            modifier = Modifier.fillMaxWidth(),
+                            containerColor = LegadoTheme.colorScheme.surfaceContainerHigh,
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                DuplicateGroupHeaderRow(
+                                    count = entry.members.size,
+                                    expanded = entry.expanded,
+                                    onToggle = { onToggleExpandGroup(entry.groupKey) },
+                                )
+                                val visibleMembers = if (entry.expanded) {
+                                    entry.members
+                                } else {
+                                    listOf(
+                                        entry.members.firstOrNull { (_, m) -> m.isSelected }
+                                            ?: entry.members.first()
+                                    )
+                                }
+                                visibleMembers.forEach { (memberIdx, member) ->
+                                    BookSourceImportItemRow(
+                                        item = member,
+                                        title = itemTitle(member.data),
+                                        subtitle = itemConflictSubtitle(member) ?: itemSubtitle(member.data),
+                                        onToggle = {
+                                            if (member.isSelectable) onToggleItem(memberIdx)
+                                            else onBlockedClick(member)
+                                        },
+                                        onNextDecision = { onNextDecision(memberIdx, member) },
+                                        onInfoClick = { onOpenInfo(memberIdx) },
+                                    )
+                                }
+                            }
+                        }
                     }
 
                     is ImportRenderEntry.Row -> {
                         BookSourceImportItemRow(
                             item = entry.item,
-                            indented = entry.indented,
                             title = itemTitle(entry.item.data),
                             subtitle = itemConflictSubtitle(entry.item) ?: itemSubtitle(entry.item.data),
                             onToggle = {
@@ -442,16 +505,15 @@ private fun BookSourceImportListContent(
 }
 
 private sealed interface ImportRenderEntry {
-    data class DuplicateHeader(
+    data class DuplicateGroup(
         val groupKey: String,
-        val count: Int,
+        val members: List<Pair<Int, BookSourceImportItemUi>>,
         val expanded: Boolean,
     ) : ImportRenderEntry
 
     data class Row(
         val index: Int,
         val item: BookSourceImportItemUi,
-        val indented: Boolean,
     ) : ImportRenderEntry
 }
 
@@ -500,7 +562,7 @@ private fun DuplicateGroupHeaderRow(
             .fillMaxWidth()
             .minimumInteractiveComponentSize()
             .clickable(onClick = onToggle)
-            .padding(horizontal = 8.dp, vertical = 4.dp)
+            .padding(horizontal = 4.dp, vertical = 2.dp)
             .semantics {
                 contentDescription = "$toggleLabel ($count)"
             },
@@ -522,7 +584,6 @@ private fun DuplicateGroupHeaderRow(
 @Composable
 private fun BookSourceImportItemRow(
     item: BookSourceImportItemUi,
-    indented: Boolean,
     title: String,
     subtitle: String,
     onToggle: () -> Unit,
@@ -540,19 +601,29 @@ private fun BookSourceImportItemRow(
     } else {
         null
     }
+    val isEInkTheme = LocalAppUiConfiguration.current.isEInkTheme
+    val warningColor = when {
+        isEInkTheme -> LegadoTheme.colorScheme.onSurface
+        LegadoTheme.isDark -> ImportWarningDarkColor
+        else -> ImportWarningLightColor
+    }
     val statusColor = when (item.status) {
         BookSourceImportItemStatus.New -> LegadoTheme.colorScheme.primary
+        BookSourceImportItemStatus.Update,
+        BookSourceImportItemStatus.IncompleteLocal -> LegadoTheme.colorScheme.tertiary
+        BookSourceImportItemStatus.NormalizedConflict,
+        BookSourceImportItemStatus.RawSourceKeyConflict,
+        BookSourceImportItemStatus.HostConflict,
+        BookSourceImportItemStatus.IncompleteImport -> warningColor
         BookSourceImportItemStatus.InvalidUrl,
         BookSourceImportItemStatus.InvalidPattern,
-        BookSourceImportItemStatus.MissingSourceKey,
-        BookSourceImportItemStatus.IncompleteImport -> LegadoTheme.colorScheme.error
-        else -> LegadoTheme.colorScheme.secondary
+        BookSourceImportItemStatus.MissingSourceKey -> LegadoTheme.colorScheme.error
+        BookSourceImportItemStatus.Existing,
+        BookSourceImportItemStatus.InternalDuplicate -> LegadoTheme.colorScheme.onSurfaceVariant
     }
 
     GlassCard(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(start = if (indented) 16.dp else 0.dp),
+        modifier = Modifier.fillMaxWidth(),
         containerColor = LegadoTheme.colorScheme.onSheetContent,
     ) {
         Row(
@@ -636,115 +707,4 @@ private fun importStatusLabel(status: BookSourceImportItemStatus): String = when
     BookSourceImportItemStatus.MissingSourceKey -> stringResource(R.string.import_status_missing_source_key)
     BookSourceImportItemStatus.IncompleteImport -> stringResource(R.string.import_status_incomplete_import)
     BookSourceImportItemStatus.IncompleteLocal -> stringResource(R.string.import_status_incomplete_local)
-}
-
-@Composable
-private fun BookSourceImportJsonEditContent(
-    data: BookSource,
-    version: Int,
-    onUpdate: (BookSource) -> Unit,
-) {
-    val jsonObject = remember(data, version) {
-        GSON.toJsonTree(data).asJsonObject
-    }
-    val keys = remember(jsonObject) {
-        val coreKeys = listOf("bookSourceName", "bookSourceUrl", "bookSourceGroup", "searchUrl", "exploreUrl")
-        val existingKeys = jsonObject.keySet()
-        buildList {
-            coreKeys.forEach { if (it in existingKeys || it == "bookSourceName" || it == "bookSourceUrl") add(it) }
-            existingKeys.forEach { if (it !in this) add(it) }
-        }
-    }
-    var selectedKey by remember(keys) { mutableStateOf(keys.firstOrNull().orEmpty()) }
-    var editValue by remember(selectedKey, jsonObject) {
-        mutableStateOf(
-            jsonObject.get(selectedKey)?.let { element ->
-                if (element.isJsonPrimitive) element.asString else element.toString()
-            }.orEmpty()
-        )
-    }
-    var parseError by remember { mutableStateOf<String?>(null) }
-    val invalidFormatMsg = stringResource(R.string.invalid_format)
-
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 8.dp)
-            .navigationBarsPadding(),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            items(keys, key = { it }) { key ->
-                ToggleChip(
-                    label = key,
-                    selected = key == selectedKey,
-                    onToggle = {
-                        selectedKey = key
-                        parseError = null
-                    },
-                )
-            }
-        }
-        AppTextField(
-            value = editValue,
-            onValueChange = {
-                editValue = it
-                parseError = null
-            },
-            label = selectedKey,
-            modifier = Modifier.fillMaxWidth(),
-        )
-        parseError?.let {
-            AppText(
-                text = it,
-                style = LegadoTheme.typography.bodySmall,
-                color = LegadoTheme.colorScheme.error,
-            )
-        }
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.End,
-        ) {
-            SmallTonalButton(
-                onClick = {
-                    val copyObj = jsonObject.deepCopy()
-                    if (editValue.isBlank()) {
-                        if (selectedKey == "bookSourceUrl" || selectedKey == "bookSourceName") {
-                            copyObj.addProperty(selectedKey, "")
-                        } else {
-                            copyObj.remove(selectedKey)
-                        }
-                    } else {
-                        val existing = copyObj.get(selectedKey)
-                        if (existing != null && (existing.isJsonObject || existing.isJsonArray)) {
-                            val parsed = runCatching { JsonParser.parseString(editValue) }.getOrNull()
-                            if (parsed == null) {
-                                parseError = invalidFormatMsg
-                                return@SmallTonalButton
-                            }
-                            copyObj.add(selectedKey, parsed)
-                        } else if (existing != null && existing.isJsonPrimitive && existing.asJsonPrimitive.isBoolean) {
-                            copyObj.addProperty(selectedKey, editValue.toBooleanStrictOrNull() ?: false)
-                        } else if (existing != null && existing.isJsonPrimitive && existing.asJsonPrimitive.isNumber) {
-                            editValue.toLongOrNull()?.let { copyObj.addProperty(selectedKey, it) }
-                                ?: editValue.toDoubleOrNull()?.let { copyObj.addProperty(selectedKey, it) }
-                                ?: copyObj.addProperty(selectedKey, editValue)
-                        } else {
-                            copyObj.addProperty(selectedKey, editValue)
-                        }
-                    }
-                    runCatching {
-                        GSON.fromJson(copyObj, BookSource::class.java)
-                    }.onSuccess { updated ->
-                        onUpdate(updated)
-                    }.onFailure { err ->
-                        parseError = err.localizedMessage ?: invalidFormatMsg
-                    }
-                },
-                icon = Icons.Default.Edit,
-                text = stringResource(R.string.ok),
-            )
-        }
-        Spacer(modifier = Modifier.height(8.dp))
-    }
 }

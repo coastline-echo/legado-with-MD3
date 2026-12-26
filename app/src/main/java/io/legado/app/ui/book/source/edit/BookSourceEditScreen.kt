@@ -272,7 +272,7 @@ fun SourceEditFieldCard(
                 text = field.value.ifBlank { "—" },
                 style = LegadoTheme.typography.bodyMedium,
                 color = LegadoTheme.colorScheme.onSurfaceVariant,
-                maxLines = 4,
+                maxLines = 12,
                 overflow = TextOverflow.Ellipsis,
             )
         }
