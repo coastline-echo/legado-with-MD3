@@ -4230,4 +4230,17 @@
     <string name="book_source_delete_executing">正在迁移并删除…</string>
     <string name="book_source_dedup_extra_evidence">附加证据：%1$s</string>
     <string name="book_source_dedup_toggle_enable">启用或禁用 %1$s</string>
+    <string name="book_source_import_loading_parsing">正在解析书源文件…</string>
+    <string name="book_source_import_loading_analyzing">正在分析本地书源冲突…</string>
+    <string name="book_source_import_error_permission">无法读取该文件，系统未授予或已收回访问权限。请改用书源管理页内的「本地导入」重新选择文件。</string>
+    <string name="book_source_import_error_not_found">找不到要导入的文件，可能已被移动或删除。</string>
+    <string name="book_source_import_error_oom">导入文件过大，内存不足，请拆分后分批导入。</string>
+    <string name="book_source_import_error_io">读取导入文件失败，请确认文件完整且可访问。</string>
+    <string name="book_source_dedup_evidence_detail_action">查看重复依据</string>
+    <string name="book_source_dedup_evidence_detail_title">重复依据详情</string>
+    <string name="book_source_dedup_evidence_primary">主关系：%1$s（%2$s）</string>
+    <string name="book_source_dedup_evidence_extra_all">附加证据：%1$s</string>
+    <string name="book_source_delete_overview_summary">共 %1$d 个书源：%2$d 个有关联数据需处理，%3$d 个无关联可直接删除</string>
+    <string name="book_source_delete_unimpacted_collapsed">另有 %1$d 个书源无关联数据，将直接删除（点击展开）</string>
+    <string name="book_source_delete_target_search_hint">搜索目标书源名称或地址</string>
 </resources>

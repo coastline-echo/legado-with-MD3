@@ -3328,4 +3328,17 @@
     <string name="book_source_delete_executing">正在遷移並刪除…</string>
     <string name="book_source_dedup_extra_evidence">附加證據：%1$s</string>
     <string name="book_source_dedup_toggle_enable">啟用或停用 %1$s</string>
+    <string name="book_source_import_loading_parsing">正在解析書源檔案…</string>
+    <string name="book_source_import_loading_analyzing">正在分析本機書源衝突…</string>
+    <string name="book_source_import_error_permission">無法讀取此檔案，系統未授予或已收回存取權限。請改用書源管理頁內的「本機匯入」重新選擇檔案。</string>
+    <string name="book_source_import_error_not_found">找不到要匯入的檔案，可能已被移動或刪除。</string>
+    <string name="book_source_import_error_oom">匯入檔案過大，記憶體不足，請拆分後分批匯入。</string>
+    <string name="book_source_import_error_io">讀取匯入檔案失敗，請確認檔案完整且可存取。</string>
+    <string name="book_source_dedup_evidence_detail_action">檢視重複依據</string>
+    <string name="book_source_dedup_evidence_detail_title">重複依據詳情</string>
+    <string name="book_source_dedup_evidence_primary">主關係：%1$s（%2$s）</string>
+    <string name="book_source_dedup_evidence_extra_all">附加證據：%1$s</string>
+    <string name="book_source_delete_overview_summary">共 %1$d 個書源：%2$d 個有關聯資料需處理，%3$d 個無關聯可直接刪除</string>
+    <string name="book_source_delete_unimpacted_collapsed">另有 %1$d 個書源無關聯資料，將直接刪除（點擊展開）</string>
+    <string name="book_source_delete_target_search_hint">搜尋目標書源名稱或位址</string>
 </resources>

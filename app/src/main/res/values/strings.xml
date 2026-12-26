@@ -4236,4 +4236,17 @@
     <string name="book_source_delete_executing">Migrating and deleting…</string>
     <string name="book_source_dedup_extra_evidence">Extra evidence: %1$s</string>
     <string name="book_source_dedup_toggle_enable">Toggle %1$s</string>
+    <string name="book_source_import_loading_parsing">Parsing book source file…</string>
+    <string name="book_source_import_loading_analyzing">Analyzing local conflicts…</string>
+    <string name="book_source_import_error_permission">Cannot read this file because access permission was denied or revoked. Please use Local Import in Book Source Management to pick the file again.</string>
+    <string name="book_source_import_error_not_found">File not found. It may have been moved or deleted.</string>
+    <string name="book_source_import_error_oom">File is too large to process. Please split it into smaller batches and retry.</string>
+    <string name="book_source_import_error_io">Failed to read the import file. Please make sure it is complete and accessible.</string>
+    <string name="book_source_dedup_evidence_detail_action">View match evidence</string>
+    <string name="book_source_dedup_evidence_detail_title">Match evidence details</string>
+    <string name="book_source_dedup_evidence_primary">Primary match: %1$s (%2$s)</string>
+    <string name="book_source_dedup_evidence_extra_all">Extra evidence: %1$s</string>
+    <string name="book_source_delete_overview_summary">%1$d sources selected: %2$d have related data, %3$d can be deleted directly</string>
+    <string name="book_source_delete_unimpacted_collapsed">%1$d more sources have no related data and will be deleted directly (tap to expand)</string>
+    <string name="book_source_delete_target_search_hint">Search target source name or URL</string>
 </resources>
