@@ -42,12 +42,16 @@ import io.legado.app.help.http.newCallResponseBody
 import io.legado.app.help.http.okHttpClient
 import io.legado.app.help.source.SourceHelp
 import io.legado.app.service.hasPendingBookSourceCheckQueue
+import io.legado.app.ui.association.BOOK_SOURCE_IMPORT_CACHE_DIR
 import io.legado.app.utils.GSON
 import io.legado.app.utils.NetworkUtils
 import io.legado.app.utils.inputStream
 import io.legado.app.utils.isAbsUrl
 import io.legado.app.utils.isUri
 import io.legado.app.utils.splitNotBlank
+import java.io.File
+import java.io.FileNotFoundException
+import java.io.IOException
 import java.io.Reader
 import java.io.StringReader
 import kotlinx.collections.immutable.toImmutableList
@@ -435,6 +439,8 @@ class BookSourceViewModel(
             BookSourceIntent.CancelImport -> {
                 importJob?.cancel()
                 importJob = null
+                val previousSource = (importState.value as? BookSourceImportUiState.Success)?.source
+                deleteImportTempFileIfOwned(previousSource)
                 importState.value = BookSourceImportUiState.Idle
             }
             BookSourceIntent.SaveImportedSources -> saveImportedSources()
@@ -637,7 +643,7 @@ class BookSourceViewModel(
 
     private fun importSources(input: String) {
         importJob?.cancel()
-        importState.value = BookSourceImportUiState.Loading
+        importState.value = BookSourceImportUiState.Loading(BookSourceImportLoadingStage.Parsing)
         importJob = launch {
             runCatching {
                 val sources = when {
@@ -666,6 +672,7 @@ class BookSourceViewModel(
                         parseImportSources(reader)
                     }
                 }
+                importState.value = BookSourceImportUiState.Loading(BookSourceImportLoadingStage.Analyzing)
                 val existingSources = repository.getAll()
                 val localReferences = localReferenceRepository.loadReferenceSummaries(
                     existingSources.map { it.bookSourceUrl }
@@ -684,12 +691,24 @@ class BookSourceViewModel(
                     keepOriginalEnable = settings.importKeepEnable,
                 )
             }.onSuccess { importState.value = it }
-                .onFailure {
+                .onFailure { error ->
+                    deleteImportTempFileIfOwned(input)
                     importState.value = BookSourceImportUiState.Error(
-                        it.localizedMessage
-                            ?: application.getString(io.legado.app.R.string.book_source_import_failed)
+                        formatBookSourceImportError(application, error)
                     )
                 }
+        }
+    }
+
+    private fun deleteImportTempFileIfOwned(input: String?) {
+        if (input.isNullOrBlank() || !input.startsWith("file://")) return
+        runCatching {
+            val file = File(input.toUri().path ?: return@runCatching)
+            val cacheDir = File(application.cacheDir, BOOK_SOURCE_IMPORT_CACHE_DIR).canonicalFile
+            val targetFile = file.canonicalFile
+            if (targetFile.parentFile == cacheDir && targetFile.isFile) {
+                targetFile.delete()
+            }
         }
     }
 
@@ -844,6 +863,7 @@ class BookSourceViewModel(
                         ContentProcessor.upReplaceRules()
                         checkGateway.refreshExpiration(plan.sources.mapTo(hashSetOf()) { it.bookSourceUrl })
                     }.onSuccess {
+                        deleteImportTempFileIfOwned(state.source)
                         importState.value = BookSourceImportUiState.Idle
                         _effects.tryEmit(BookSourceEffect.ImportFinished)
                         _effects.tryEmit(
@@ -922,6 +942,16 @@ class BookSourceViewModel(
         }
     }
 
+}
+
+/** 将书源导入异常转换为普通用户可理解的本地化错误说明，避免暴露权限栈与 Provider 细节。 */
+internal fun formatBookSourceImportError(application: Application, error: Throwable): String = when (error) {
+    is SecurityException -> application.getString(io.legado.app.R.string.book_source_import_error_permission)
+    is FileNotFoundException -> application.getString(io.legado.app.R.string.book_source_import_error_not_found)
+    is OutOfMemoryError -> application.getString(io.legado.app.R.string.book_source_import_error_oom)
+    is IOException -> application.getString(io.legado.app.R.string.book_source_import_error_io)
+    else -> error.localizedMessage?.takeIf(String::isNotBlank)
+        ?: application.getString(io.legado.app.R.string.book_source_import_failed)
 }
 
 /** 导入数据的顶层形态。 */

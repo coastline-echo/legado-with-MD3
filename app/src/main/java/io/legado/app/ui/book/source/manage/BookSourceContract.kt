@@ -74,11 +74,19 @@ data class BookSourceImportItemUi(
         get() = underlyingLocalStatus ?: status
 }
 
+/** 书源导入加载阶段，用于在大文件解析和冲突分析期间提供明确的进度提示。 */
+enum class BookSourceImportLoadingStage {
+    Parsing,
+    Analyzing,
+}
+
 /** 书源专属批量导入流转状态。 */
 @Stable
 sealed interface BookSourceImportUiState {
     data object Idle : BookSourceImportUiState
-    data object Loading : BookSourceImportUiState
+    data class Loading(
+        val stage: BookSourceImportLoadingStage = BookSourceImportLoadingStage.Parsing,
+    ) : BookSourceImportUiState
     data class Error(val msg: String) : BookSourceImportUiState
     data class Success(
         val source: String,

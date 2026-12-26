@@ -108,4 +108,15 @@ class BookSourceCheckPolicyTest {
         )
         assertEquals(setOf("B", "D"), newIds)
     }
+
+    @Test
+    fun `toLowerHexString matches format hex encoding`() {
+        val sample = byteArrayOf(0x00, 0x0f, 0x10, 0xab.toByte(), 0xff.toByte())
+        val expected = sample.joinToString("") { "%02x".format(it) }
+        assertEquals(expected, sample.toLowerHexString())
+
+        val fp = sampleSource().behaviorFingerprint()
+        assertEquals(64, fp.length)
+        assertTrue(fp.all { it in '0'..'9' || it in 'a'..'f' })
+    }
 }

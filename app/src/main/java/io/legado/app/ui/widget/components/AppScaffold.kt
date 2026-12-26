@@ -42,6 +42,7 @@ import io.legado.app.ui.theme.LocalAppUiConfiguration
 import io.legado.app.ui.theme.LocalHasMiuixPopupHost
 import io.legado.app.ui.theme.LocalHazeState
 import io.legado.app.ui.theme.LocalMiuixBarBackdrop
+import io.legado.app.ui.theme.LocalSuppressMiuixBackdrop
 import io.legado.app.ui.theme.LocalTopBarBackdrop
 import io.legado.app.ui.theme.LocalMochiBackdropRegistry
 import io.legado.app.ui.theme.LocalMochiScrollBlurProgress
@@ -127,12 +128,13 @@ fun AppScaffold(
         remember(couiBackdrop, view) { AppCouiTopBarHost(couiBackdrop, view) }
     } else null
     val density = LocalDensity.current
+    val suppressMiuixBackdrop = LocalSuppressMiuixBackdrop.current
     val miuixEngine = composeEngine == ComposeEngine.Miuix
     val miuixSurfaceColor = MiuixTheme.colorScheme.surface
     val miuixBarBlur = miuixEngine && nativeSamplingSupported && hasBars
     val miuixGlassMenus = miuixEngine && themeSettings.useHyperOs4Components &&
         ThemeResolver.isBlurSupported()
-    val miuixBackdrop = if (nativeSamplingSupported && (miuixBarBlur || miuixGlassMenus)) {
+    val miuixBackdrop = if (!suppressMiuixBackdrop && nativeSamplingSupported && (miuixBarBlur || miuixGlassMenus)) {
         // The scaffold surface sits outside this recording. Match its visible base color.
         rememberMiuixLayerBackdrop(backgroundColor = miuixSurfaceColor)
     } else null

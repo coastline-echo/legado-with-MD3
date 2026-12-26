@@ -121,6 +121,7 @@ import io.legado.app.ui.main.rss.RssRouteScreen
 import io.legado.app.ui.theme.ComposeEngine
 import io.legado.app.ui.theme.LegadoTheme
 import io.legado.app.ui.theme.LocalAppUiConfiguration
+import io.legado.app.ui.theme.LocalSuppressMiuixBackdrop
 import io.legado.app.ui.theme.LocalBottomOverlayPadding
 import io.legado.app.ui.theme.LocalMiuixBarBackdrop
 import io.legado.app.ui.theme.ProvideAppContentColor
@@ -390,7 +391,8 @@ fun MainScreen(
             remember(pageBackdrop, renderer) { CouiFloatingNavigation(pageBackdrop, renderer) }
         } else null
     } else null
-    val miuixPageBackdrop = if (engine == ComposeEngine.Miuix && useLiquidGlass) {
+    val suppressMiuixBackdrop = LocalSuppressMiuixBackdrop.current
+    val miuixPageBackdrop = if (!suppressMiuixBackdrop && engine == ComposeEngine.Miuix && useLiquidGlass) {
         rememberMiuixLayerBackdrop(backgroundColor = floatingBarSurfaceColor)
     } else null
     val floatingBarBackdrop = if (engine == ComposeEngine.Material && useLiquidGlass) {

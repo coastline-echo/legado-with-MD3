@@ -43,6 +43,19 @@ data class BookSourceCheckSnapshot(
     val checkedAt: Long = 0L,
 )
 
+private val SHA256_HEX_CHARS = "0123456789abcdef".toCharArray()
+
+/** 将字节数组零额外 Formatter 分配地编码为小写十六进制字符串。 */
+internal fun ByteArray.toLowerHexString(): String {
+    val chars = CharArray(size * 2)
+    for (i in indices) {
+        val value = this[i].toInt() and 0xFF
+        chars[i * 2] = SHA256_HEX_CHARS[value ushr 4]
+        chars[i * 2 + 1] = SHA256_HEX_CHARS[value and 0x0F]
+    }
+    return String(chars)
+}
+
 /**
  * 计算仅包含网络请求与规则解析行为字段的稳定 SHA-256 指纹。
  *
@@ -82,7 +95,7 @@ fun BookSource.behaviorFingerprint(): String {
     )
     return MessageDigest.getInstance("SHA-256")
         .digest(payload.toByteArray(Charsets.UTF_8))
-        .joinToString("") { "%02x".format(it) }
+        .toLowerHexString()
 }
 
 /** 从待提交检测队列中移除已在执行或已在等待队列中的书源 ID。 */

@@ -34,6 +34,13 @@ internal fun isMiuixHyperOs4Enabled(): Boolean =
 internal val LocalMiuixBarBackdrop = compositionLocalOf<LayerBackdrop?> { null }
 
 /**
+ * 离开 Miuix 引擎前的 1 帧安全卸载标记：
+ * 在 `AppTheme` 移动 `movableContentOf` 之前先撤除 `miuixLayerBackdrop` 修饰符，
+ * 避免上游 `LayerBackdropNode.onAttach` 排队的 `sideEffect` 在节点 detach 后调用 `traverseDescendants` 崩溃。
+ */
+internal val LocalSuppressMiuixBackdrop = compositionLocalOf { false }
+
+/**
  * Whether this composition can render into a Miuix Scaffold's popup host.
  *
  * `AppScaffold` provides it for the Miuix tree; window-level sheets/dialogs must override it to
