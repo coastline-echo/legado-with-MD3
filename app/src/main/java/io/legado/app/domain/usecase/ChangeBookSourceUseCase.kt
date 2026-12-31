@@ -16,6 +16,8 @@ import io.legado.app.help.book.isLocal
 import io.legado.app.model.ReadBook
 import io.legado.app.model.webBook.WebBook
 import io.legado.app.utils.mapAsync
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.asFlow
 import kotlinx.coroutines.flow.toList
 import java.util.concurrent.atomic.AtomicInteger
@@ -35,6 +37,12 @@ data class ChangeSourceMigrationOptions(
 data class ChangeBookSourceResult(
     val oldBookUrl: String,
     val book: Book,
+)
+
+internal data class PreparedBookChange(
+    val oldBook: Book,
+    val newBook: Book,
+    val chapters: List<BookChapter>,
 )
 
 data class BatchChangeBookSourceResult(
@@ -107,19 +115,59 @@ class ChangeBookSourceUseCase(
             BookHelp.updateCacheFolder(oldBook, newBook)
         }
         database.withTransaction {
-            bookChapterDao.delByBook(oldBook.bookUrl)
-            bookDao.delete(oldBook)
-            bookDao.insert(newBook)
-            if (options.migrateChapters) {
-                bookChapterDao.insert(*chapters.toTypedArray())
-            }
-            // 旧书已从书架删除，它的阅读会话必须跟着改挂到新副本，否则新副本的时长会从零开始。
-            readRecordRepository.reassignBookReadSessions(oldBook, newBook)
+            persistChange(oldBook, newBook, chapters, options.migrateChapters)
         }
         if (options.migrateChapters) {
             ReadBook.onChapterListUpdated(newBook, oldBookUrl)
         }
         return ChangeBookSourceResult(oldBookUrl, newBook)
+    }
+
+    private suspend fun persistChange(
+        oldBook: Book,
+        newBook: Book,
+        chapters: List<BookChapter>,
+        migrateChapters: Boolean,
+    ) {
+        bookChapterDao.delByBook(oldBook.bookUrl)
+        bookDao.delete(oldBook)
+        bookDao.insert(newBook)
+        if (migrateChapters) bookChapterDao.insert(*chapters.toTypedArray())
+        readRecordRepository.reassignBookReadSessions(oldBook, newBook)
+    }
+
+    /** 网络和数据库分阶段执行，删除书源时可将整组换源与原源清理放入同一事务。 */
+    internal suspend fun prepareChange(oldBook: Book, source: BookSource): PreparedBookChange? {
+        if (oldBook.isLocal || source.bookSourceUrl == oldBook.origin) return null
+        val candidate = WebBook.preciseSearchAwait(source, oldBook.name, oldBook.author).getOrNull()
+        currentCoroutineContext().ensureActive()
+        if (candidate == null || candidate.bookUrl.isBlank()) return null
+        val chapters = loadCandidateChapters(source, candidate)
+        currentCoroutineContext().ensureActive()
+        if (chapters.isNullOrEmpty() || candidate.origin != source.bookSourceUrl) return null
+        return PreparedBookChange(oldBook, candidate, chapters)
+    }
+
+    internal suspend fun commitPreparedChanges(changes: List<PreparedBookChange>) {
+        val destinations = hashSetOf<String>()
+        for ((old, target) in changes) {
+            check(destinations.add(target.bookUrl) &&
+                (old.bookUrl == target.bookUrl || !bookDao.has(target.bookUrl))) { "book_conflict" }
+        }
+        for ((old, target, chapters) in changes) {
+            val current = bookDao.getBook(old.bookUrl)
+            check(current != null && current.origin == old.origin && current.name == old.name &&
+                current.author == old.author) { "source_changed" }
+            applyMigration(current, target, chapters, ChangeSourceMigrationOptions())
+            persistChange(current, target, chapters, migrateChapters = true)
+        }
+    }
+
+    internal fun publishChanges(changes: List<PreparedBookChange>) {
+        changes.forEach { (old, target) ->
+            if (old.bookUrl != target.bookUrl) BookHelp.updateCacheFolder(old, target)
+            ReadBook.onChapterListUpdated(target, old.bookUrl)
+        }
     }
 
     suspend fun batchChangeTo(
