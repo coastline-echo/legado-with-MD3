@@ -73,6 +73,34 @@ class BookSourceIdentityNormalizerTest {
     }
 
     @Test
+    fun `site url ignores plain fragment while canonical url keeps it`() {
+        val markerA = normalizeBookSourceIdentity("https://www.missevan.com#活力宝")
+        val markerB = normalizeBookSourceIdentity("https://www.missevan.com # pb1025")
+        val doubleMarker = normalizeBookSourceIdentity("https://www.missevan.com##")
+        val bare = normalizeBookSourceIdentity("https://www.missevan.com")
+
+        assertNotNull(markerA)
+        assertNotNull(markerB)
+        assertNotNull(doubleMarker)
+        // 主键层语义不变：普通 fragment 仍参与 canonicalUrl
+        assertEquals("https://www.missevan.com#活力宝", markerA?.canonicalUrl)
+        assertNotEquals(markerA?.canonicalUrl, markerB?.canonicalUrl)
+        assertEquals("https://www.missevan.com", doubleMarker?.canonicalUrl)
+
+        // 弱关联层：忽略 fragment 后四者指向同一地址
+        assertEquals("https://www.missevan.com", markerA?.siteUrl)
+        assertEquals(markerA?.siteUrl, markerB?.siteUrl)
+        assertEquals(markerA?.siteUrl, doubleMarker?.siteUrl)
+        assertEquals(markerA?.siteUrl, bare?.siteUrl)
+
+        // 路径与查询参数仍参与 siteUrl 区分
+        val withPath = normalizeBookSourceIdentity("https://www.missevan.com/x#a")
+        val withQuery = normalizeBookSourceIdentity("https://www.missevan.com?a=1#b")
+        assertNotEquals(markerA?.siteUrl, withPath?.siteUrl)
+        assertNotEquals(markerA?.siteUrl, withQuery?.siteUrl)
+    }
+
+    @Test
     fun `acceptance 1 excludes custom keys from network url normalization`() {
         assertNull(normalizeBookSourceIdentity("小说站A"))
         assertNull(normalizeBookSourceIdentity("my-source-001"))
@@ -145,5 +173,16 @@ class BookSourceIdentityNormalizerTest {
         assertNull(normalizeBookSourceIdentity("http://example.com:9999999999/a"))
         assertNull(normalizeBookSourceIdentity("http://example.com:0/a"))
         assertTrue(isInvalidBookSourceImportPattern(" https?://example.com/.*"))
+    }
+
+    @Test
+    fun `status labels never change query data or merge credentialed authorities`() {
+        val base = "https://example.com"
+        assertEquals(normalizeBookSourceIdentity(base), normalizeBookSourceIdentity(base + "已整理"))
+        for (suffix in listOf("?status=已整理", "/api已验证", "?q=.*")) {
+            assertEquals(base + suffix, normalizeBookSourceIdentity(base + suffix)?.canonicalUrl)
+        }
+        assertNull(normalizeBookSourceIdentity("https://user@example.com"))
+        assertNull(normalizeBookSourceIdentity("$base/a b"))
     }
 }

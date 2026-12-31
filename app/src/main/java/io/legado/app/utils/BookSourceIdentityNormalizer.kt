@@ -7,6 +7,7 @@ import java.util.Locale
 /**
  * 书源地址规范化后的分层身份：
  * - [canonicalUrl] 用于精确去重与规范化冲突判定（保留协议、有效端口、路径、查询参数及普通 fragment）；
+ * - [siteUrl] 用于「同一地址、仅标注 fragment 不同」的弱关联判定（忽略普通 fragment）；
  * - [accessSite] 用于同协议+主机+有效端口的弱关联提示；
  * - [host] 用于同主机名不同端点的弱关联提示。
  *
@@ -14,6 +15,7 @@ import java.util.Locale
  */
 data class BookSourceUrlIdentity(
     val canonicalUrl: String,
+    val siteUrl: String,
     val accessSite: String,
     val host: String,
 )
@@ -35,8 +37,8 @@ private val STATUS_SUFFIX_REGEX = Regex("(?:已校验|已验证|已整理)$")
 fun isInvalidBookSourceImportPattern(value: String): Boolean {
     val trimmed = value.trimStart()
     return INVALID_PATTERN_REGEX.containsMatchIn(trimmed) ||
-        trimmed.contains("(?!") ||
-        trimmed.contains(".*")
+        trimmed.substringBefore('?').contains("(?!") ||
+        trimmed.substringBefore('?').contains(".*")
 }
 
 /** 普通自定义书源主键，不参与 URL 规范化但可作为稳定存储键。 */
@@ -53,8 +55,10 @@ fun isCustomBookSourceKey(value: String): Boolean {
 /**
  * 统一构造书源 URL 的比较身份（导入冲突与本地去重共用）。
  *
- * - 仅剥离明确书源标注（`##...`、全角 `＃...`、`#requestWithoutUA`、无 fragment 时的状态后缀）；
+ * - 仅剥离明确书源标注（`##...`、全角 `＃...`、`#requestWithoutUA`、裸域名后的状态后缀）；
  * - 保留协议（区分 http/https）、非默认端口、路径（仅去末尾斜杠）、查询参数及普通 URL fragment；
+ * - `canonicalUrl` 保留普通 fragment（主键层语义不变）；`siteUrl` 在此基础上忽略普通 fragment，
+ *   供「同一地址、仅标注不同」的弱关联分组使用；
  * - 保持完整主机名，不将 `www.example.com` 与 `api.example.com` 合并；
  * - 非网络地址的自定义主键返回 `null`，避免被猜测成网络域名。
  */
@@ -71,6 +75,7 @@ fun normalizeBookSourceIdentity(value: String): BookSourceUrlIdentity? {
     val parseValue = if (hasExplicitScheme) cleaned else "https://$cleaned"
     val uri = runCatching { URI(parseValue) }.getOrNull() ?: return null
     val scheme = uri.scheme?.lowercase(Locale.ROOT)?.takeIf(String::isNotEmpty) ?: return null
+    if (uri.rawAuthority?.let { '@' in it || '%' in it } == true) return null
     val host = normalizeUriHost(uri) ?: return null
     val defaultPort = defaultPortForScheme(scheme)
     val explicitPort = resolveExplicitPort(uri) ?: return null
@@ -88,15 +93,17 @@ fun normalizeBookSourceIdentity(value: String): BookSourceUrlIdentity? {
     val rawQuery = uri.rawQuery?.takeIf(String::isNotEmpty)
     val rawFragment = uri.rawFragment?.takeIf(String::isNotEmpty)
 
-    val canonicalUrl = buildString {
+    // siteUrl 忽略普通 fragment：HTTP 请求不携带 fragment，`#标注` 与 `##标注` 一样只是书源标记
+    val siteUrl = buildString {
         append(accessSite)
         append(normalizedPath)
         if (rawQuery != null) append('?').append(rawQuery)
-        if (rawFragment != null) append('#').append(rawFragment)
     }
+    val canonicalUrl = if (rawFragment != null) "$siteUrl#$rawFragment" else siteUrl
 
     return BookSourceUrlIdentity(
         canonicalUrl = canonicalUrl,
+        siteUrl = siteUrl,
         accessSite = accessSite,
         host = host,
     )
@@ -132,16 +139,18 @@ fun classifyBookSourceUrlConflict(
 }
 
 private fun stripBookSourceAnnotations(value: String): String? {
-    val compact = value
-        .filterNot { it.isWhitespace() || it.isISOControl() || Character.getType(it) == Character.FORMAT.toInt() }
-        .replace("\\://", "://")
-    if (compact.isEmpty()) return null
-
+    val raw = value.trim().replace("://\n", "://").replace("://\r\n", "://").replace("\\://", "://")
+    val address = raw.substringBefore('#').substringBefore('＃').trimEnd()
+    if (address.isBlank() || address.any {
+            it.isWhitespace() || it.isISOControl() || Character.getType(it) == Character.FORMAT.toInt()
+        }) return null
+    val compact = address + raw.substring(address.length).filterNot { it.isWhitespace() || it.isISOControl() }
     val withoutDoubleMarker = compact.substringBefore("##")
     val withoutFullWidthMarker = withoutDoubleMarker.substringBefore('＃')
     val withoutUaTag = withoutFullWidthMarker.replace(REQUEST_WITHOUT_UA_REGEX, "")
-    val hasFragment = withoutUaTag.contains('#')
-    val withoutStatusSuffix = if (hasFragment) {
+    // 裸域名后的状态词视为标注。路径、查询参数与普通 fragment 可能参与请求。
+    val authorityOnly = withoutUaTag.substringAfter("://").none { it == '/' || it == '?' || it == '#' }
+    val withoutStatusSuffix = if (!authorityOnly) {
         withoutUaTag
     } else {
         withoutUaTag.replace(STATUS_SUFFIX_REGEX, "")
