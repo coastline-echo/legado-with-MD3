@@ -438,7 +438,10 @@ fun MainActivity.mainEntryProvider(
         BookSourceRouteScreen(
             initialImportUrl = route.importUrl,
             closeAfterImport = route.importUrl != null,
-            onImportClosed = onNavigateBack,
+            onImportClosed = {
+                // 退出动画中的旧页可能迟到完成，不能关闭新打开的导入页。
+                MainNavigator.navigateBack(this@mainEntryProvider, backStack, navRouteTracker, fromRoute = route)
+            },
             onBackClick = onNavigateBack,
             onAddSource = { onNavigateToRoute(MainRouteBookSourceEdit()) },
             onEditSource = { onNavigateToRoute(MainRouteBookSourceEdit(it)) },

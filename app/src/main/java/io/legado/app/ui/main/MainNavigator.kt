@@ -135,7 +135,15 @@ object MainNavigator {
 
             is MainRouteWebView -> backStack.add(route)
 
-            is MainRouteBookSourceManage,
+            is MainRouteBookSourceManage -> {
+                // 文件关联每次生成不同的缓存地址。连续打开时只替换临时导入页，保留原来的管理页和返回路径。
+                if (route.importUrl != null && currentRoute is MainRouteBookSourceManage && currentRoute.importUrl != null) {
+                    backStack[backStack.lastIndex] = route
+                } else {
+                    backStack.add(route)
+                }
+            }
+
             MainRouteBookSourceDedup,
             is MainRouteBookSourceEdit,
             MainRouteRssSourceManage,

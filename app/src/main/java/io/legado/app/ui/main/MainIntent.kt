@@ -24,6 +24,7 @@ object MainIntent {
     const val EXTRA_CHAPTER_CHANGED = "chapterChanged"
     const val EXTRA_EXPLORE_NAME = "exploreName"
     const val EXTRA_SOURCE_URL = "sourceUrl"
+    const val EXTRA_RSS_IMPORT_FILE = "rssImportFile"
     const val EXTRA_BOOK_SOURCE_IMPORT = "bookSourceImport"
     const val EXTRA_SOURCE_LOGIN_TYPE = "source_login_type"
     const val EXTRA_SOURCE_LOGIN_KEY = "source_login_key"
@@ -119,6 +120,8 @@ object MainIntent {
     ): Intent =
         createLauncherIntent(context).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            // 文件关联 Activity 可能就在主界面之上，此时 SINGLE_TOP 无法单独复用主界面。
+            if (importSource != null) addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
             putExtra(EXTRA_START_ROUTE, MainRouteConst.ROUTE_BOOK_SOURCE_MANAGE)
             putExtra(EXTRA_BOOK_SOURCE_IMPORT, importSource)
         }
