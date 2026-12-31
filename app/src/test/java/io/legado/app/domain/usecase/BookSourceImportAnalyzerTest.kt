@@ -117,6 +117,36 @@ class BookSourceImportAnalyzerTest {
     }
 
     @Test
+    fun `groups marker-only variants by site key without changing status or strict duplicates`() {
+        val incoming = listOf(
+            fullSource("https://www.missevan.com#活力宝", "活力宝"),
+            fullSource("https://www.missevan.com#活力宝", "活力宝重复"),
+            fullSource("https://www.missevan.com # pb1025", "pb1025"),
+            fullSource("https://www.missevan.com##", "无标注"),
+        )
+
+        val analysis = analyzeBookSourceImport(incoming, existingSources = emptyList())
+
+        // 严格重复口径不变：只有规范化地址完全相同的前两条折叠
+        assertEquals(1, analysis.internalDuplicateCount)
+        assertEquals(BookSourceImportItemStatus.New, analysis.candidates[0].status)
+        assertEquals(BookSourceImportItemStatus.InternalDuplicate, analysis.candidates[1].status)
+        // 其余两条状态与默认决策不受 siteUrl 影响
+        assertEquals(BookSourceImportItemStatus.New, analysis.candidates[2].status)
+        assertEquals(BookSourceImportItemStatus.New, analysis.candidates[3].status)
+        assertEquals(BookSourceImportDecision.UseImport, analysis.candidates[2].defaultDecision)
+        assertEquals(BookSourceImportDecision.UseImport, analysis.candidates[3].defaultDecision)
+
+        // 弱关联键：四条共享同一地址（忽略标注 fragment）
+        val siteKeys = analysis.candidates.mapNotNull { it.siteGroupKey }.distinct()
+        assertEquals(1, siteKeys.size)
+        assertEquals("https://www.missevan.com", siteKeys.first())
+
+        // 展示分组：四条进入同一连续分组
+        assertEquals(1, analysis.candidates.map { it.displayGroupIndex }.distinct().size)
+    }
+
+    @Test
     fun `folds internal duplicates while preserving all peers for user selection`() {
         val emptyDup = BookSource(
             bookSourceUrl = "https://dup.example.com/##@旧",

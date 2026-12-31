@@ -2,7 +2,6 @@ package io.legado.app.domain.usecase
 
 import io.legado.app.data.entities.BookSource
 import io.legado.app.utils.BookSourceUrlIdentity
-import io.legado.app.utils.bookSourceImportDuplicateKey
 import io.legado.app.utils.isCustomBookSourceKey
 import io.legado.app.utils.isInvalidBookSourceImportPattern
 import io.legado.app.utils.normalizeBookSourceIdentity
@@ -44,13 +43,6 @@ data class BookSourceImportDuplicateRef(
     val valueScore: Int,
 )
 
-data class BookSourceImportDisplayEntry(
-    val index: Int,
-    val name: String,
-    val url: String,
-    val searchUrl: String?,
-)
-
 data class BookSourceImportCandidate(
     val originalIndex: Int,
     val source: BookSource,
@@ -67,6 +59,8 @@ data class BookSourceImportCandidate(
     val displayGroupIndex: Int,
     val localReference: BookSourceLocalReferenceSummary?,
     val underlyingLocalStatus: BookSourceImportItemStatus? = null,
+    /** 同一地址（忽略标注 fragment）的弱关联键；仅用于展示分组，不改变状态与决策。 */
+    val siteGroupKey: String? = null,
 )
 
 data class BookSourceImportAnalysis(
@@ -94,207 +88,170 @@ fun bookSourceImportValueScore(source: BookSource): Int = listOf(
 fun BookSource.hasCoreRules(): Boolean =
     ruleSearch != null && ruleBookInfo != null && ruleToc != null && ruleContent != null
 
-/**
- * 按名称、书源规范化地址与静态搜索入口构建导入预览的连续视觉分组。
- * 仅用于 UI 连续展示，不改变冲突分类或存储主键。
- */
-fun groupBookSourceImportDisplay(entries: List<BookSourceImportDisplayEntry>): List<List<Int>> {
-    if (entries.isEmpty()) return emptyList()
-    val parent = IntArray(entries.size) { it }
-    fun find(value: Int): Int {
-        var root = value
-        while (parent[root] != root) root = parent[root]
-        var current = value
-        while (parent[current] != current) {
-            val next = parent[current]
-            parent[current] = root
-            current = next
-        }
-        return root
-    }
-    fun union(first: Int, second: Int) {
-        val a = find(first)
-        val b = find(second)
-        if (a != b) parent[b] = a
-    }
-
-    val firstByKey = hashMapOf<String, Int>()
-    entries.forEachIndexed { position, entry ->
-        val keys = buildSet {
-            normalizeImportDisplayName(entry.name)?.let { add("name:$it") }
-            entry.url.takeIf(String::isNotBlank)?.let {
-                add("url:${bookSourceImportDuplicateKey(it)}")
-            }
-            normalizeBookSourceSearchUrl(entry.searchUrl, entry.url)?.let {
-                add("search:$it")
-            }
-        }
-        keys.forEach { key ->
-            firstByKey[key]?.let { union(position, it) } ?: run { firstByKey[key] = position }
-        }
-    }
-
-    return entries.indices.groupBy(::find).values.map { group ->
-        group.map { position -> entries[position].index }
-    }
-}
-
-/**
- * 分析批量导入的书源列表：
- * - 拦截空地址、仅有名称/规则但无地址、正则式非法地址；
- * - 折叠并关联同批次内部重复条目（保留全量候选供用户切换保留项）；
- * - 对精确命中与规范化冲突默认保留本地（不静默覆盖），同主机不同路径仅提示并默认允许并存。
- */
 fun analyzeBookSourceImport(
     incoming: List<BookSource>,
     existingSources: List<BookSource>,
     localReferences: Map<String, BookSourceLocalReferenceSummary> = emptyMap(),
-): BookSourceImportAnalysis {
-    if (incoming.isEmpty()) {
-        return BookSourceImportAnalysis(
-            candidates = emptyList(),
-            totalInputCount = 0,
-            newCount = 0,
-            updateCount = 0,
-            existingCount = 0,
-            conflictCount = 0,
-            sameHostCount = 0,
-            internalDuplicateCount = 0,
-            invalidCount = 0,
-        )
+): BookSourceImportAnalysis = BookSourceImportSession(incoming, existingSources, localReferences).analysis()
+
+/**
+ * 每个导入会话持有一次本地快照。编辑在同一个串行任务队列中执行，已发布的候选项不会被原地修改。
+ * 用倒排表记录展示关系，修改时只重算旧连通分量和新连接到的分量。展示关系不参与写库决策。
+ */
+class BookSourceImportSession(
+    incoming: List<BookSource>,
+    existingSources: List<BookSource>,
+    private val localReferences: Map<String, BookSourceLocalReferenceSummary> = emptyMap(),
+) {
+    private val existingByRawUrl = existingSources.associateBy { it.bookSourceUrl }
+    internal fun localSource(url: String): BookSource? = existingByRawUrl[url]
+    internal fun containsLocal(url: String): Boolean = url in existingByRawUrl
+
+    private val existingByCanonicalUrl = hashMapOf<String, BookSource>()
+    private val existingByHost = hashMapOf<String, BookSource>()
+    private val candidates = ArrayList<BookSourceImportCandidate>(incoming.size)
+    private val links = hashMapOf<String, MutableSet<Int>>()
+
+    init {
+        for (source in existingSources) {
+            val identity = normalizeBookSourceIdentity(source.bookSourceUrl) ?: continue
+            existingByCanonicalUrl.putIfAbsent(identity.canonicalUrl, source)
+            existingByHost.putIfAbsent(identity.host, source)
+        }
+        incoming.forEachIndexed { index, source ->
+            val item = classify(index, source)
+            candidates.add(item)
+            addLinks(index, keys(item))
+        }
+        regroup(candidates.indices)
+        links.keys.filter { it.startsWith("url:") }.forEach(::rank)
     }
 
-    val existingByRawUrl = existingSources.associateBy { it.bookSourceUrl }
-    val existingIdentities = existingSources.mapNotNull { source ->
-        normalizeBookSourceIdentity(source.bookSourceUrl)?.let { it to source }
-    }
-    val existingByCanonicalUrl = existingIdentities.groupBy({ it.first.canonicalUrl }, { it.second })
-    val existingByHost = existingIdentities.groupBy({ it.first.host }, { it.second })
-
-    val identitiesByIndex = incoming.map { normalizeBookSourceIdentity(it.bookSourceUrl) }
-    val scoresByIndex = incoming.map(::bookSourceImportValueScore)
-
-    // 先识别合法条目（非空、非正则模式、且可解析为 URL 或合法自定义主键或精确命中本地旧键）
-    val validIndices = incoming.indices.filter { index ->
-        val rawUrl = incoming[index].bookSourceUrl
-        rawUrl.isNotBlank() &&
-            !isInvalidBookSourceImportPattern(rawUrl) &&
-            (identitiesByIndex[index] != null ||
-                rawUrl in existingByRawUrl ||
-                isCustomBookSourceKey(rawUrl))
+    private fun keys(item: BookSourceImportCandidate): Set<String> = buildSet {
+        normalizeImportDisplayName(item.source.bookSourceName)?.let { add("name:$it") }
+        item.siteGroupKey?.let { add("site:$it") }
+        item.searchUrlHint?.let { add("search:$it") }
+        duplicateKey(item)?.let(::add)
     }
 
-    val duplicateGroupsByKey = validIndices
-        .groupBy { index -> bookSourceImportDuplicateKey(incoming[index].bookSourceUrl) }
+    private fun duplicateKey(item: BookSourceImportCandidate): String? =
+        if (item.selectable) "url:" + (item.identity?.canonicalUrl ?: item.source.bookSourceUrl.trim()) else null
 
-    val primaryIndexByGroupKey = hashMapOf<String, Int>()
-    val peersByGroupKey = hashMapOf<String, List<BookSourceImportDuplicateRef>>()
-    duplicateGroupsByKey.forEach { (groupKey, indices) ->
-        val sorted = indices.sortedWith(
-            compareByDescending<Int> { scoresByIndex[it] }
-                .thenByDescending { incoming[it].lastUpdateTime }
-                .thenBy { it }
-        )
-        primaryIndexByGroupKey[groupKey] = sorted.first()
-        if (sorted.size > 1) {
-            peersByGroupKey[groupKey] = sorted.map { idx ->
-                BookSourceImportDuplicateRef(
-                    originalIndex = idx,
-                    name = incoming[idx].bookSourceName,
-                    url = incoming[idx].bookSourceUrl,
-                    valueScore = scoresByIndex[idx],
-                )
+    private fun addLinks(index: Int, keys: Set<String>) {
+        keys.forEach { links.getOrPut(it) { linkedSetOf() }.add(index) }
+    }
+
+    private fun regroup(seeds: Iterable<Int>) {
+        val visited = hashSetOf<Int>()
+        val expanded = hashSetOf<String>()
+        for (seed in seeds) {
+            if (!visited.add(seed)) continue
+            val members = arrayListOf(seed)
+            var cursor = 0
+            while (cursor < members.size) {
+                for (key in keys(candidates[members[cursor++]])) {
+                    if (!expanded.add(key)) continue
+                    for (neighbor in links[key].orEmpty()) {
+                        if (visited.add(neighbor)) members.add(neighbor)
+                    }
+                }
+            }
+            val first = members.min()
+            for (id in members) {
+                val item = candidates[id]
+                if (item.displayGroupIndex != first) candidates[id] = item.copy(displayGroupIndex = first)
             }
         }
     }
 
-    val displayGroups = groupBookSourceImportDisplay(
-        incoming.mapIndexed { index, source ->
-            BookSourceImportDisplayEntry(
-                index = index,
-                name = source.bookSourceName,
-                url = source.bookSourceUrl,
-                searchUrl = source.searchUrl,
+    private fun rank(key: String) {
+        val ordered = links[key]?.sortedWith(
+            compareByDescending<Int> { candidates[it].valueScore }
+                .thenByDescending { candidates[it].source.lastUpdateTime }
+                .thenBy { it }
+        ) ?: return
+        val peers = if (ordered.size <= 1) emptyList() else ordered.map { index ->
+            val item = candidates[index]
+            BookSourceImportDuplicateRef(index, item.source.bookSourceName, item.source.bookSourceUrl, item.valueScore)
+        }
+        for (index in ordered) {
+            val item = candidates[index]
+            val secondary = index != ordered.first()
+            val local = item.underlyingLocalStatus ?: item.status
+            val decision = when {
+                secondary -> BookSourceImportDecision.Skip
+                local == BookSourceImportItemStatus.HostConflict -> BookSourceImportDecision.KeepBoth
+                local == BookSourceImportItemStatus.New -> BookSourceImportDecision.UseImport
+                else -> BookSourceImportDecision.KeepLocal
+            }
+            candidates[index] = item.copy(
+                status = if (secondary) BookSourceImportItemStatus.InternalDuplicate else local,
+                underlyingLocalStatus = if (secondary) local else null,
+                defaultDecision = decision,
+                duplicateGroupKey = if (peers.isEmpty()) null else key.removePrefix("url:"),
+                duplicatePeers = peers,
             )
         }
-    )
-    val displayGroupIndexByOriginal = hashMapOf<Int, Int>()
-    displayGroups.forEachIndexed { groupIdx, memberIndices ->
-        memberIndices.forEach { member -> displayGroupIndexByOriginal[member] = groupIdx }
     }
 
-    val candidates = incoming.mapIndexed { index, source ->
+    fun edit(index: Int, source: BookSource) {
+        val previous = candidates[index]
+        val fresh = classify(index, source).copy(displayGroupIndex = previous.displayGroupIndex)
+        val before = keys(previous)
+        val after = keys(fresh)
+        candidates[index] = fresh
+        if (before != after) {
+            // 删除旧边可能拆组，旧边的其余端点也必须作为重算起点。
+            val seeds = hashSetOf(index)
+            for (key in before - after) {
+                val members = links.getValue(key)
+                members.remove(index)
+                if (members.isEmpty()) links.remove(key) else seeds.add(members.first())
+            }
+            addLinks(index, after - before)
+            regroup(seeds)
+        }
+        setOfNotNull(duplicateKey(previous), duplicateKey(fresh)).forEach(::rank)
+    }
+
+    private fun classify(index: Int, source: BookSource): BookSourceImportCandidate {
         val rawUrl = source.bookSourceUrl
-        val identity = identitiesByIndex[index]
+        val identity = normalizeBookSourceIdentity(rawUrl)
         val exactLocal = existingByRawUrl[rawUrl]
         val searchHint = normalizeBookSourceSearchUrl(source.searchUrl, rawUrl)
-        val valueScore = scoresByIndex[index]
-        val displayGroupIdx = displayGroupIndexByOriginal[index] ?: index
-
-        if (rawUrl.isBlank()) {
-            return@mapIndexed BookSourceImportCandidate(
-                originalIndex = index,
-                source = source,
-                matchedLocal = null,
-                identity = null,
-                searchUrlHint = searchHint,
-                status = BookSourceImportItemStatus.MissingSourceKey,
-                defaultDecision = BookSourceImportDecision.Skip,
-                selectable = false,
-                canKeepBoth = false,
-                valueScore = valueScore,
-                duplicateGroupKey = null,
-                duplicatePeers = emptyList(),
-                displayGroupIndex = displayGroupIdx,
-                localReference = null,
-            )
+        val valueScore = bookSourceImportValueScore(source)
+        val invalid = when {
+            rawUrl.isBlank() -> BookSourceImportItemStatus.MissingSourceKey
+            isInvalidBookSourceImportPattern(rawUrl) -> BookSourceImportItemStatus.InvalidPattern
+            identity == null && exactLocal == null && !isCustomBookSourceKey(rawUrl) -> BookSourceImportItemStatus.InvalidUrl
+            else -> null
         }
-
-        if (isInvalidBookSourceImportPattern(rawUrl)) {
-            return@mapIndexed BookSourceImportCandidate(
+        if (invalid != null) {
+            return BookSourceImportCandidate(
                 originalIndex = index,
                 source = source,
                 matchedLocal = null,
                 identity = null,
                 searchUrlHint = searchHint,
-                status = BookSourceImportItemStatus.InvalidPattern,
+                status = invalid,
                 defaultDecision = BookSourceImportDecision.Skip,
                 selectable = false,
                 canKeepBoth = false,
                 valueScore = valueScore,
                 duplicateGroupKey = null,
                 duplicatePeers = emptyList(),
-                displayGroupIndex = displayGroupIdx,
-                localReference = null,
-            )
-        }
-
-        if (identity == null && exactLocal == null && !isCustomBookSourceKey(rawUrl)) {
-            return@mapIndexed BookSourceImportCandidate(
-                originalIndex = index,
-                source = source,
-                matchedLocal = null,
-                identity = null,
-                searchUrlHint = searchHint,
-                status = BookSourceImportItemStatus.InvalidUrl,
-                defaultDecision = BookSourceImportDecision.Skip,
-                selectable = false,
-                canKeepBoth = false,
-                valueScore = valueScore,
-                duplicateGroupKey = null,
-                duplicatePeers = emptyList(),
-                displayGroupIndex = displayGroupIdx,
+                displayGroupIndex = index,
                 localReference = null,
             )
         }
 
         val normalizedLocal = if (exactLocal == null && identity != null) {
-            existingByCanonicalUrl[identity.canonicalUrl]?.firstOrNull()
+            existingByCanonicalUrl[identity.canonicalUrl]
         } else {
             null
         }
         val hostLocal = if (exactLocal == null && normalizedLocal == null && identity != null) {
-            existingByHost[identity.host]?.firstOrNull()
+            existingByHost[identity.host]
         } else {
             null
         }
@@ -320,30 +277,7 @@ fun analyzeBookSourceImport(
                 Triple(BookSourceImportItemStatus.New, BookSourceImportDecision.UseImport, true)
         }
 
-        val dupKey = bookSourceImportDuplicateKey(rawUrl)
-        val peers = peersByGroupKey[dupKey].orEmpty()
-        val isPrimary = primaryIndexByGroupKey[dupKey] == index
-        if (!isPrimary) {
-            return@mapIndexed BookSourceImportCandidate(
-                originalIndex = index,
-                source = source,
-                matchedLocal = matchedLocal,
-                identity = identity,
-                searchUrlHint = searchHint,
-                status = BookSourceImportItemStatus.InternalDuplicate,
-                defaultDecision = BookSourceImportDecision.Skip,
-                selectable = true,
-                canKeepBoth = canKeepBoth,
-                valueScore = valueScore,
-                duplicateGroupKey = dupKey,
-                duplicatePeers = peers,
-                displayGroupIndex = displayGroupIdx,
-                localReference = localRef,
-                underlyingLocalStatus = localStatus,
-            )
-        }
-
-        BookSourceImportCandidate(
+        return BookSourceImportCandidate(
             originalIndex = index,
             source = source,
             matchedLocal = matchedLocal,
@@ -354,34 +288,38 @@ fun analyzeBookSourceImport(
             selectable = true,
             canKeepBoth = canKeepBoth,
             valueScore = valueScore,
-            duplicateGroupKey = dupKey,
-            duplicatePeers = peers,
-            displayGroupIndex = displayGroupIdx,
+            duplicateGroupKey = null,
+            duplicatePeers = emptyList(),
+            displayGroupIndex = index,
             localReference = localRef,
             underlyingLocalStatus = localStatus,
+            siteGroupKey = identity?.siteUrl,
         )
     }
 
-    return BookSourceImportAnalysis(
-        candidates = candidates,
-        totalInputCount = incoming.size,
-        newCount = candidates.count { it.status == BookSourceImportItemStatus.New },
-        updateCount = candidates.count { it.status == BookSourceImportItemStatus.Update },
-        existingCount = candidates.count { it.status == BookSourceImportItemStatus.Existing },
-        conflictCount = candidates.count {
-            it.status == BookSourceImportItemStatus.NormalizedConflict ||
-                it.status == BookSourceImportItemStatus.RawSourceKeyConflict ||
-                it.status == BookSourceImportItemStatus.IncompleteImport ||
-                it.status == BookSourceImportItemStatus.IncompleteLocal
-        },
-        sameHostCount = candidates.count { it.status == BookSourceImportItemStatus.HostConflict },
-        internalDuplicateCount = candidates.count { it.status == BookSourceImportItemStatus.InternalDuplicate },
-        invalidCount = candidates.count {
-            it.status == BookSourceImportItemStatus.InvalidUrl ||
-                it.status == BookSourceImportItemStatus.InvalidPattern ||
-                it.status == BookSourceImportItemStatus.MissingSourceKey
-        },
-    )
+    fun analysis(): BookSourceImportAnalysis {
+        val candidates = this.candidates.toList()
+        return BookSourceImportAnalysis(
+            candidates = candidates,
+            totalInputCount = candidates.size,
+            newCount = candidates.count { it.status == BookSourceImportItemStatus.New },
+            updateCount = candidates.count { it.status == BookSourceImportItemStatus.Update },
+            existingCount = candidates.count { it.status == BookSourceImportItemStatus.Existing },
+            conflictCount = candidates.count {
+                it.status == BookSourceImportItemStatus.NormalizedConflict ||
+                    it.status == BookSourceImportItemStatus.RawSourceKeyConflict ||
+                    it.status == BookSourceImportItemStatus.IncompleteImport ||
+                    it.status == BookSourceImportItemStatus.IncompleteLocal
+            },
+            sameHostCount = candidates.count { it.status == BookSourceImportItemStatus.HostConflict },
+            internalDuplicateCount = candidates.count { it.status == BookSourceImportItemStatus.InternalDuplicate },
+            invalidCount = candidates.count {
+                it.status == BookSourceImportItemStatus.InvalidUrl ||
+                    it.status == BookSourceImportItemStatus.InvalidPattern ||
+                    it.status == BookSourceImportItemStatus.MissingSourceKey
+            },
+        )
+    }
 }
 
 private fun normalizeImportDisplayName(value: String): String? = value
