@@ -29,9 +29,11 @@ object SourceConfig {
     }
 
 
-    fun removeSource(origin: String) {
+    fun removeSource(origin: String, survivingSourceUrls: Set<String> = emptySet()) {
+        if (origin.isBlank()) return
         sp.all.keys.filter {
-            it.startsWith(origin)
+            it == origin || (it.startsWith("${origin}_") &&
+                survivingSourceUrls.none { other -> it == other || it.startsWith("${other}_") })
         }.let {
             sp.edit {
                 it.forEach {

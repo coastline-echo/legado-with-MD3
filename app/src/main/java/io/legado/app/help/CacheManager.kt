@@ -34,7 +34,7 @@ object AppCacheManager {
 
     fun clearSourceVariables() {
         memoryLruCache.snapshot().keys.forEach {
-            if (it.startsWith("v_")
+            if (it.startsWith("v2_")
                 || it.startsWith("userInfo_")
                 || it.startsWith("loginHeader_")
                 || it.startsWith("sourceVariable_")

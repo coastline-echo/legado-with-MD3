@@ -7,6 +7,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 import io.legado.app.constant.AppConst
 import io.legado.app.constant.BookSourceType
 import io.legado.app.constant.BookType
+import io.legado.app.data.entities.migratedVariableKey
 
 object DatabaseMigrations {
 
@@ -903,6 +904,22 @@ object DatabaseMigrations {
     /** 137 → 138：新增书源检测结果缓存表与去重扫描快照表。 */
     private val migration_137_138 = object : Migration(137, 138) {
         override fun migrate(db: SupportSQLiteDatabase) {
+            val owners = db.query(
+                "SELECT bookSourceUrl FROM book_sources UNION SELECT sourceUrl FROM rssSources"
+            ).use { cursor ->
+                buildSet { while (cursor.moveToNext()) add(cursor.getString(0)) }
+            }
+            val keys = db.query("SELECT `key` FROM caches WHERE `key` GLOB 'v_*'").use { cursor ->
+                buildList { while (cursor.moveToNext()) add(cursor.getString(0)) }
+            }
+            db.compileStatement("UPDATE OR IGNORE caches SET `key` = ? WHERE `key` = ?").use { update ->
+                keys.forEach { old ->
+                    val new = migratedVariableKey(old, owners) ?: return@forEach
+                    update.bindString(1, new)
+                    update.bindString(2, old)
+                    update.executeUpdateDelete()
+                }
+            }
             db.execSQL(
                 """CREATE TABLE IF NOT EXISTS `book_source_check_records` (
                     `sourceUrl` TEXT NOT NULL,

@@ -6,6 +6,7 @@ import io.legado.app.data.entities.BookSource
 import io.legado.app.data.entities.BookSourceCheckRecord
 import io.legado.app.data.entities.Cache
 import io.legado.app.data.entities.Cookie
+import io.legado.app.data.entities.sourceVariableKey
 import io.legado.app.data.repository.BookSourceCheckRepository
 import io.legado.app.data.repository.BookSourceRepository
 import io.legado.app.data.repository.ReadRecordRepository
@@ -18,6 +19,7 @@ import io.legado.app.domain.model.settings.OtherSettings
 import io.legado.app.domain.model.settings.ReadSettings
 import io.legado.app.help.config.AppConfigStore
 import io.legado.app.support.InMemoryAppDatabaseFixture
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.runBlocking
@@ -75,6 +77,7 @@ class BookSourceSafeDeleteUseCaseTest {
     fun setUp() {
         val app = RuntimeEnvironment.getApplication()
         app.injectAsAppCtx()
+        okhttp3.OkHttp.initialize(app)
         AppConfigStore.init(app)
         fixture = InMemoryAppDatabaseFixture(app)
         val bookSourceRepo = BookSourceRepository(db.bookSourceDao)
@@ -99,6 +102,7 @@ class BookSourceSafeDeleteUseCaseTest {
             bookSourceRepository = bookSourceRepo,
         )
         safeDeleteUseCase = BookSourceSafeDeleteUseCase(
+            database = db,
             bookDao = db.bookDao,
             cookieDao = db.cookieDao,
             cacheDao = db.cacheDao,
@@ -111,6 +115,61 @@ class BookSourceSafeDeleteUseCaseTest {
     @After
     fun tearDown() {
         fixture.close()
+    }
+
+    @Test
+    fun `credentials cannot be copied through overwrite or cookie settings`() = runBlocking {
+        val old = "https://a.test"
+        val target = "https://b.test"
+        db.bookSourceDao.insert(BookSource(bookSourceUrl = old), BookSource(bookSourceUrl = target))
+        db.cacheDao.insert(Cache("userInfo_$old", "secret"), Cache("loginHeader_$old", "cookie"))
+        suspend fun migrate(decision: CredentialMigrationDecision) = safeDeleteUseCase.migrateAndDelete(
+            setOf(old), mapOf(old to target), overwriteDataConflicts = true, credentialDecision = decision,
+        ).single()
+        assertEquals("credentials_pending", migrate(CredentialMigrationDecision.Unspecified).failureReason)
+        assertEquals("unsafe_credentials", migrate(CredentialMigrationDecision.Move).failureReason)
+        assertNotNull(db.bookSourceDao.getBookSource(old))
+        assertTrue(migrate(CredentialMigrationDecision.Delete).deleted)
+        assertNull(db.cacheDao.get("userInfo_$target"))
+        assertNull(db.cacheDao.get("loginHeader_$target"))
+    }
+
+    @Test
+    fun `deleting the shorter source never deletes another source variable or ambiguous legacy key`() = runBlocking {
+        val old = "https://a.test/a"
+        val target = "${old}_b"
+        db.bookSourceDao.insert(BookSource(bookSourceUrl = old), BookSource(bookSourceUrl = target))
+        val key = sourceVariableKey(target, "x_y")
+        val legacy = "v_${target}_token"
+        db.cacheDao.insert(Cache(key, "target"), Cache(legacy, "unknown"),
+            Cache(sourceVariableKey(old, "token"), "old"))
+        val outcome = safeDeleteUseCase.migrateAndDelete(
+            setOf(old), mapOf(old to target), deleteUnknownCache = true
+        ).single()
+        assertTrue(outcome.deleted)
+        assertEquals("unknown", db.cacheDao.get(legacy)?.value)
+        assertEquals("target", db.cacheDao.get(key)?.value)
+        assertEquals("old", db.cacheDao.get(sourceVariableKey(target, "token"))?.value)
+    }
+
+    @Test
+    fun `failed source in batch still protects shared cookie and unknown cache`() = runBlocking {
+        val first = "https://a.example.com"
+        val second = "https://b.example.com"
+        val target = "https://target.test"
+        listOf(first, second, target).forEach { db.bookSourceDao.insert(BookSource(bookSourceUrl = it)) }
+        db.cookieDao.insert(Cookie("example.com", "session"))
+        val shared = "extra_${first}_${second}"
+        db.cacheDao.insert(Cache("sourceVariable_$second", "old"), Cache("sourceVariable_$target", "new"),
+            Cache(shared, "keep"))
+        val outcomes = safeDeleteUseCase.migrateAndDelete(
+            linkedSetOf(first, second), mapOf(first to target, second to target),
+            cookieDecision = CookieMigrationDecision.Delete, deleteUnknownCache = true,
+        )
+        assertTrue(outcomes.first().deleted)
+        assertFalse(outcomes.last().deleted)
+        assertNotNull(db.cookieDao.get("example.com"))
+        assertNotNull(db.cacheDao.get(shared))
     }
 
     @Test
@@ -259,5 +318,97 @@ class BookSourceSafeDeleteUseCaseTest {
         )
         assertTrue(deleteOutcomes.single().deleted)
         assertEquals("target-session=1", db.cookieDao.get("cookie-share.example.com")?.cookie)
+    }
+
+    @Test
+    fun `deleteDirect reports source level progress before each source`() = runBlocking {
+        val urls = listOf(
+            "https://progress-1.example.com",
+            "https://progress-2.example.com",
+            "https://progress-3.example.com",
+        )
+        db.bookSourceDao.insert(
+            BookSource(bookSourceUrl = urls[0], bookSourceName = "源1"),
+            BookSource(bookSourceUrl = urls[1], bookSourceName = "源2"),
+            BookSource(bookSourceUrl = urls[2], bookSourceName = "源3"),
+        )
+
+        val progress = mutableListOf<Triple<Int, Int, String>>()
+        val outcomes = safeDeleteUseCase.deleteDirect(urls.toSet()) { current, total, sourceUrl ->
+            progress += Triple(current, total, sourceUrl)
+        }
+
+        assertTrue(outcomes.all { it.deleted })
+        assertEquals(listOf(1, 2, 3), progress.map { it.first })
+        assertTrue(progress.all { it.second == 3 })
+        assertEquals(urls, progress.map { it.third })
+    }
+
+    @Test
+    fun `deleteDirect still clears check results when cancelled mid batch`() = runBlocking {
+        val first = "https://cancel-direct-1.example.com"
+        val second = "https://cancel-direct-2.example.com"
+        db.bookSourceDao.insert(
+            BookSource(bookSourceUrl = first, bookSourceName = "源1"),
+            BookSource(bookSourceUrl = second, bookSourceName = "源2"),
+        )
+        db.bookSourceCheckRecordDao.upsert(
+            BookSourceCheckRecord(
+                sourceUrl = first,
+                checkedAt = 1L,
+                sourceFingerprint = "fp",
+                overallStatus = "Succeeded",
+            )
+        )
+
+        var cancelled = false
+        try {
+            safeDeleteUseCase.deleteDirect(linkedSetOf(first, second)) { current, _, _ ->
+                if (current == 2) throw CancellationException("stop")
+            }
+        } catch (error: CancellationException) {
+            cancelled = true
+        }
+
+        assertTrue(cancelled)
+        assertNull(db.bookSourceDao.getBookSource(first))
+        assertNotNull(db.bookSourceDao.getBookSource(second))
+        // 已删源的校验记录必须被清理，不能因取消而残留
+        assertNull(db.bookSourceCheckRecordDao.get(first))
+    }
+
+    @Test
+    fun `migrateAndDelete still clears check results when cancelled mid batch`() = runBlocking {
+        val first = "https://cancel-migrate-1.example.com"
+        val second = "https://cancel-migrate-2.example.com"
+        db.bookSourceDao.insert(
+            BookSource(bookSourceUrl = first, bookSourceName = "源1"),
+            BookSource(bookSourceUrl = second, bookSourceName = "源2"),
+        )
+        db.bookSourceCheckRecordDao.upsert(
+            BookSourceCheckRecord(
+                sourceUrl = first,
+                checkedAt = 1L,
+                sourceFingerprint = "fp",
+                overallStatus = "Succeeded",
+            )
+        )
+
+        var cancelled = false
+        try {
+            safeDeleteUseCase.migrateAndDelete(
+                sourceUrls = linkedSetOf(first, second),
+                targetsBySource = mapOf(first to null, second to null),
+            ) { current, _, _ ->
+                if (current == 2) throw CancellationException("stop")
+            }
+        } catch (error: CancellationException) {
+            cancelled = true
+        }
+
+        assertTrue(cancelled)
+        assertNull(db.bookSourceDao.getBookSource(first))
+        assertNotNull(db.bookSourceDao.getBookSource(second))
+        assertNull(db.bookSourceCheckRecordDao.get(first))
     }
 }

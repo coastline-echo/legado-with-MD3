@@ -5,6 +5,7 @@ import io.legado.app.data.dao.CacheDao
 import io.legado.app.data.dao.CookieDao
 import io.legado.app.data.entities.Book
 import io.legado.app.data.entities.BookSource
+import io.legado.app.data.entities.sourceVariablePrefix
 import io.legado.app.data.repository.BookSourceRepository
 import io.legado.app.help.book.BookHelp
 import io.legado.app.help.book.getFolderNameNoCache
@@ -43,10 +44,8 @@ class BookSourceDeleteImpactUseCase(
             val sourceUrlsByDomain = allSources
                 .mapNotNull { src -> domainBySourceUrl[src.bookSourceUrl]?.let { it to src.bookSourceUrl } }
                 .groupBy({ it.first }, { it.second })
-            val explicitCacheUrlsByKey = HashMap<String, String>()
-            allCacheKeys.forEach { key ->
-                extractExplicitSourceUrl(key)?.let { owner -> explicitCacheUrlsByKey[key] = owner }
-            }
+            val sourcesByUrl = allSources.associateBy { it.bookSourceUrl }
+            val cacheIndex = SourceCacheIndex(sourcesByUrl.keys, allCacheKeys)
 
             sourceUrls.map { url ->
                 val bookCount = bookCountsByOrigin[url] ?: 0
@@ -64,7 +63,9 @@ class BookSourceDeleteImpactUseCase(
                 val explicitEntriesByKey = if (url.isBlank()) {
                     emptyMap()
                 } else {
-                    cacheDao.getSourceData(url).associateBy { it.key }
+                    cacheDao.getSourceData(url).filter {
+                        classifySourceCacheKey(it.key, url) == SourceCacheOwnership.Explicit
+                    }.associateBy { it.key }
                 }
                 val explicitCaches = mutableListOf<BookSourceDataPreview>()
                 val unknownCaches = mutableListOf<BookSourceDataPreview>()
@@ -76,20 +77,12 @@ class BookSourceDeleteImpactUseCase(
                         deadline = entry.deadline,
                     )
                 }
-                if (url.isNotBlank()) {
-                    allCacheKeys.forEach { key ->
-                        if (key !in explicitEntriesByKey && explicitCacheUrlsByKey[key] == null && key.contains(url)) {
-                            unknownCaches += BookSourceDataPreview(
-                                type = BookSourceDataType.Cache,
-                                key = key,
-                                sizeBytes = 0,
-                                deadline = 0L,
-                            )
-                        }
-                    }
+                cacheIndex.unknownKeys(url).forEach { key ->
+                    unknownCaches += BookSourceDataPreview(BookSourceDataType.Cache, key, 0, 0L)
                 }
+                val books = if (bookCount > 0) bookDao.getByOrigin(url) else emptyList()
                 val fileCacheItems = if (bookCount > 0) {
-                    runCatching { fileCacheScanner(bookDao.getByOrigin(url)) }.getOrDefault(emptyList())
+                    fileCacheScanner(books)
                 } else {
                     emptyList()
                 }
@@ -103,6 +96,10 @@ class BookSourceDeleteImpactUseCase(
                     sourceDataItems = explicitCaches,
                     unknownSourceDataItems = unknownCaches,
                     fileCacheItems = fileCacheItems,
+                    revision = deletionRevision(
+                        sourcesByUrl[url], books.map { it.bookUrl }, explicitEntriesByKey.values,
+                        cookieUrls, cacheIndex.unknownKeys(url),
+                    ),
                 )
             }
         }
@@ -117,20 +114,8 @@ class BookSourceDeleteImpactUseCase(
                 )
         }
 
-    private fun extractExplicitSourceUrl(key: String): String? = when {
-        key.startsWith("sourceVariable_") -> key.removePrefix("sourceVariable_")
-        key.startsWith("userInfo_") -> key.removePrefix("userInfo_")
-        key.startsWith("loginHeader_") -> key.removePrefix("loginHeader_")
-        key.startsWith("v_") -> {
-            val rest = key.removePrefix("v_")
-            val sep = rest.lastIndexOf('_')
-            if (sep > 0) rest.substring(0, sep) else null
-        }
-        else -> null
-    }?.takeIf { it.isNotBlank() }
-
     private fun resolveDataType(key: String, sourceUrl: String): BookSourceDataType = when {
-        key == "sourceVariable_$sourceUrl" || key.startsWith("v_${sourceUrl}_") ->
+        key == "sourceVariable_$sourceUrl" || key.startsWith(sourceVariablePrefix(sourceUrl)) ->
             BookSourceDataType.Variable
         key == "userInfo_$sourceUrl" -> BookSourceDataType.UserInfo
         key == "loginHeader_$sourceUrl" -> BookSourceDataType.LoginHeader

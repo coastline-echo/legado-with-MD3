@@ -5,6 +5,7 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import io.legado.app.data.entities.Cache
+import io.legado.app.data.entities.sourceVariablePrefix
 
 @Dao
 interface CacheDao {
@@ -15,12 +16,11 @@ interface CacheDao {
     @Query(
         "SELECT * FROM caches WHERE `key` = :sourceUrl " +
             "OR `key` = 'sourceVariable_' || :sourceUrl " +
-            "OR (substr(`key`, 1, length('v_' || :sourceUrl || '_')) = 'v_' || :sourceUrl || '_' " +
-            "AND length(`key`) > length('v_' || :sourceUrl || '_')) " +
+            "OR substr(`key`, 1, length(:prefix)) = :prefix " +
             "OR `key` = 'userInfo_' || :sourceUrl " +
             "OR `key` = 'loginHeader_' || :sourceUrl"
     )
-    fun getSourceData(sourceUrl: String): List<Cache>
+    fun getSourceData(sourceUrl: String, prefix: String = sourceVariablePrefix(sourceUrl)): List<Cache>
 
     @Query("select * from caches where `key` = :key")
     fun get(key: String): Cache?
@@ -38,13 +38,12 @@ interface CacheDao {
     fun delete(key: String)
 
     @Query(
-        """delete from caches where (substr(`key`, 1, length('v_' || :key || '_')) = 'v_' || :key || '_'
-        and length(`key`) > length('v_' || :key || '_'))
+        """delete from caches where substr(`key`, 1, length(:prefix)) = :prefix
         or `key` = 'userInfo_' || :key
         or `key` = 'loginHeader_' || :key
         or `key` = 'sourceVariable_' || :key"""
     )
-    fun deleteSourceVariables(key: String)
+    fun deleteSourceVariables(key: String, prefix: String = sourceVariablePrefix(key))
 
     @Query("delete from caches where deadline > 0 and deadline < :now")
     fun clearDeadline(now: Long)

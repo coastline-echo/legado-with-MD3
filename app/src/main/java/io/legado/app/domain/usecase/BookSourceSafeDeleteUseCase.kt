@@ -1,24 +1,33 @@
 package io.legado.app.domain.usecase
 
-import com.google.gson.JsonObject
+import androidx.room.withTransaction
 import com.google.gson.JsonParser
+import io.legado.app.constant.AppLog
+import io.legado.app.data.AppDatabase
 import io.legado.app.data.dao.BookDao
 import io.legado.app.data.dao.CacheDao
 import io.legado.app.data.dao.CookieDao
+import io.legado.app.data.entities.BookSource
 import io.legado.app.data.entities.Cache
 import io.legado.app.data.entities.Cookie
+import io.legado.app.data.entities.sourceVariablePrefix
 import io.legado.app.data.repository.BookSourceGovernancePreferencesRepository
 import io.legado.app.data.repository.BookSourceRepository
 import io.legado.app.domain.gateway.BookSourceCheckGateway
 import io.legado.app.help.CacheManager
+import io.legado.app.help.config.SourceConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * 书源安全删除与数据迁移用例：
- * 组合调用 [ChangeBookSourceUseCase] 完成书籍换源，并负责 Cookie 与显式变量/缓存迁移；
- * 先预检缓存冲突再换源，换源失败或存在未决数据键冲突时严禁删除原书源及原源缓存。
+ * 每个原源独立提交。网络请求在事务外完成，事务内重读源、书架、授权与缓存；
+ * 只有本源所有目标均通过核验才改动书架。共享数据清理使用实际存活集合。
  */
 class BookSourceSafeDeleteUseCase(
     private val bookDao: BookDao,
@@ -27,41 +36,27 @@ class BookSourceSafeDeleteUseCase(
     private val bookSourceRepository: BookSourceRepository,
     private val checkGateway: BookSourceCheckGateway,
     private val changeBookSourceUseCase: ChangeBookSourceUseCase,
+    private val database: AppDatabase,
     private val governancePreferences: BookSourceGovernancePreferencesRepository? = null,
 ) {
-    suspend fun deleteDirect(sourceUrls: Set<String>): List<BookSourceDeleteExecutionOutcome> =
-        withContext(Dispatchers.IO) {
-            if (sourceUrls.isEmpty()) return@withContext emptyList()
-            val outcomes = sourceUrls.map { url ->
-                runCatching {
-                    bookSourceRepository.deleteSource(url)
-                    cacheDao.delete(url)
-                    runCatching { CacheManager.deleteMemory(url) }
-                }.fold(
-                    onSuccess = {
-                        BookSourceDeleteExecutionOutcome(
-                            sourceUrl = url,
-                            targetUrl = null,
-                            migratedSucceeded = false,
-                            deleted = true,
-                        )
-                    },
-                    onFailure = { error ->
-                        if (error is CancellationException) throw error
-                        BookSourceDeleteExecutionOutcome(
-                            sourceUrl = url,
-                            targetUrl = null,
-                            migratedSucceeded = false,
-                            deleted = false,
-                            failureReason = error.localizedMessage ?: error.javaClass.simpleName,
-                        )
-                    },
-                )
-            }
-            val deletedUrls = outcomes.filter { it.deleted }.mapTo(hashSetOf()) { it.sourceUrl }
-            cleanupPostDelete(deletedUrls)
-            outcomes
-        }
+    private suspend fun retained() = governancePreferences?.state?.first()?.retainedSourceUrls.orEmpty()
+
+    suspend fun smartMatch(
+        sourceUrls: Set<String>,
+        preferredBySource: Map<String, String?> = emptyMap(),
+        onProgress: (Int, Int, String) -> Unit = { _, _, _ -> },
+    ): List<BookSourceBookMatch> = withContext(Dispatchers.IO) {
+        BookSourceDeleteMatcher(bookDao, changeBookSourceUseCase).match(
+            bookSourceRepository.getAll(), sourceUrls, preferredBySource,
+            retained(), checkGateway.state.value.results, onProgress,
+        )
+    }
+
+    suspend fun deleteDirect(
+        sourceUrls: Set<String>,
+        expectedRevisions: Map<String, String> = emptyMap(),
+        onSourceProgress: (Int, Int, String) -> Unit = { _, _, _ -> },
+    ) = execute(sourceUrls, expectedRevisions, null, onSourceProgress)
 
     suspend fun migrateAndDelete(
         sourceUrls: Set<String>,
@@ -69,378 +64,339 @@ class BookSourceSafeDeleteUseCase(
         cookieDecision: CookieMigrationDecision = CookieMigrationDecision.Keep,
         overwriteDataConflicts: Boolean = false,
         deleteUnknownCache: Boolean = false,
+        credentialDecision: CredentialMigrationDecision = CredentialMigrationDecision.Unspecified,
+        targetsByBook: Map<String, String?> = emptyMap(),
+        expectedRevisions: Map<String, String> = emptyMap(),
+        expectedTargetFingerprints: Map<String, String> = emptyMap(),
         onProgress: (Int, Int, String) -> Unit = { _, _, _ -> },
-    ): List<BookSourceDeleteExecutionOutcome> = withContext(Dispatchers.IO) {
-        if (sourceUrls.isEmpty()) return@withContext emptyList()
-        val allSourcesByUrl = bookSourceRepository.getAll().associateBy { it.bookSourceUrl }
-        val survivingSourceUrls = allSourcesByUrl.keys - sourceUrls
-        val bookCountsByOrigin = bookDao.countByOrigins().associate { it.origin to it.count }
-        val referencedBookCounts = sourceUrls.associateWith { bookCountsByOrigin[it] ?: 0 }
-        val validation = validateBatchDeleteTargets(
-            sourceUrls = sourceUrls,
-            referencedBookCounts = referencedBookCounts,
-            migrationTargets = targetsBySource,
+        onSourceProgress: (Int, Int, String) -> Unit = { _, _, _ -> },
+    ) = execute(
+        sourceUrls, expectedRevisions,
+        Migration(targetsBySource, targetsByBook, expectedTargetFingerprints, cookieDecision,
+            credentialDecision, overwriteDataConflicts, deleteUnknownCache, onProgress),
+        onSourceProgress,
+    )
+
+    private data class Migration(
+        val bySource: Map<String, String?>,
+        val byBook: Map<String, String?>,
+        val targetFingerprints: Map<String, String>,
+        val cookie: CookieMigrationDecision,
+        val credentials: CredentialMigrationDecision,
+        val overwrite: Boolean,
+        val deleteUnknown: Boolean,
+        val onProgress: (Int, Int, String) -> Unit,
+    )
+
+    private data class SharedSnapshot(
+        val cacheIndex: SourceCacheIndex,
+        val cookiesByDomain: Map<String, List<String>>,
+        val cookieUrls: Set<String>,
+        val unknownValues: Map<String, Cache>,
+        val cookieValues: Map<String, Cookie>,
+    ) {
+        fun cookies(url: String): Set<String> = buildSet {
+            if (url in cookieUrls) add(url)
+            addAll(cookiesByDomain[cookieDomainOf(url)].orEmpty())
+        }
+    }
+
+    private fun snapshot(urls: Set<String>, migration: Migration?): SharedSnapshot {
+        val owners = database.bookSourceDao.allPart.map { it.bookSourceUrl }
+        val index = SourceCacheIndex(owners, cacheDao.allKeys())
+        val cookieUrls = cookieDao.allUrls()
+        val unknown = if (migration?.deleteUnknown == true) {
+            urls.flatMapTo(hashSetOf(), index::unknownKeys).chunked(500)
+                .flatMap(cacheDao::getByKeys).associateBy { it.key }
+        } else emptyMap()
+        val cookies = if (migration?.cookie == CookieMigrationDecision.Delete) {
+            cookieUrls.mapNotNull(cookieDao::get).associateBy { it.url }
+        } else emptyMap()
+        return SharedSnapshot(
+            index, cookieUrls.mapNotNull { url -> cookieDomainOf(url)?.let { it to url } }
+                .groupBy({ it.first }, { it.second }), cookieUrls.toSet(), unknown, cookies,
         )
-        if (!validation.canProceed) {
-            return@withContext sourceUrls.map { url ->
-                val reason = when (url) {
-                    in validation.invalidTargetSourceUrls -> "invalid_target"
-                    in validation.missingTargetSourceUrls -> "missing_target"
-                    else -> "aborted"
-                }
-                BookSourceDeleteExecutionOutcome(
-                    sourceUrl = url,
-                    targetUrl = targetsBySource[url],
-                    migratedSucceeded = false,
-                    deleted = false,
-                    failureReason = reason,
-                )
-            }
-        }
+    }
 
-        // 仅对“有关联书籍”或“显式指定了非空迁移目标”的源校验目标必须存在且不在待删集内
-        val invalidOrMissingSources = sourceUrls.filter { url ->
-            val target = targetsBySource[url]
-            val requiresTarget = (referencedBookCounts[url] ?: 0) > 0 || !target.isNullOrBlank()
-            requiresTarget && (target.isNullOrBlank() || target !in allSourcesByUrl || target in sourceUrls)
-        }
-        if (invalidOrMissingSources.isNotEmpty()) {
-            val invalidSet = invalidOrMissingSources.toSet()
-            return@withContext sourceUrls.map { url ->
-                val target = targetsBySource[url]
-                val reason = when {
-                    url !in invalidSet -> "aborted"
-                    target.isNullOrBlank() || target !in allSourcesByUrl -> "missing_target"
-                    else -> "invalid_target"
-                }
-                BookSourceDeleteExecutionOutcome(
-                    sourceUrl = url,
-                    targetUrl = target,
-                    migratedSucceeded = false,
-                    deleted = false,
-                    failureReason = reason,
-                )
-            }
-        }
-
-        val allCookieUrls = cookieDao.allUrls()
-        val allCacheKeys = cacheDao.allKeys()
+    private suspend fun execute(
+        urls: Set<String>,
+        expected: Map<String, String>,
+        migration: Migration?,
+        progress: (Int, Int, String) -> Unit,
+    ): List<BookSourceDeleteExecutionOutcome> = withContext(Dispatchers.IO) {
+        if (urls.isEmpty()) return@withContext emptyList()
+        // 管理页直接删除不读全库书源、书架、Cookie 和缓存来生成预览。
+        val shared = if (expected.isNotEmpty() || migration != null) snapshot(urls, migration) else null
+        val deleted = linkedSetOf<String>()
         val outcomes = mutableListOf<BookSourceDeleteExecutionOutcome>()
-        val deletedUrls = mutableSetOf<String>()
-
-        sourceUrls.forEach { sourceUrl ->
-            val targetUrl = targetsBySource[sourceUrl]?.takeIf { it.isNotBlank() }
-            val targetSource = targetUrl?.let(allSourcesByUrl::get)
-            val books = bookDao.getByOrigin(sourceUrl)
-            if (books.isNotEmpty() && (targetUrl == null || targetSource == null)) {
-                outcomes += BookSourceDeleteExecutionOutcome(
-                    sourceUrl = sourceUrl,
-                    targetUrl = targetUrl,
-                    migratedSucceeded = false,
-                    deleted = false,
-                    failureReason = "missing_target",
-                )
-                return@forEach
-            }
-
-            // 无目标源且无关联书籍时，直接安全删除并清理本源残留
-            if (targetUrl == null || targetSource == null) {
-                val directResult = runCatching {
-                    bookSourceRepository.deleteSource(sourceUrl)
-                    cacheDao.delete(sourceUrl)
-                    runCatching { CacheManager.deleteMemory(sourceUrl) }
-                }
-                val deleted = directResult.isSuccess
-                if (deleted) deletedUrls += sourceUrl
-                directResult.exceptionOrNull()?.let { if (it is CancellationException) throw it }
-                outcomes += BookSourceDeleteExecutionOutcome(
-                    sourceUrl = sourceUrl,
-                    targetUrl = null,
-                    migratedSucceeded = deleted,
-                    deleted = deleted,
-                    failureReason = directResult.exceptionOrNull()
-                        ?.let { it.localizedMessage ?: it.javaClass.simpleName },
-                )
-                return@forEach
-            }
-
-            val itemOutcome = runCatching {
-                // 0. 先只读预检显式变量/缓存冲突：存在未决冲突时绝不提前改写书架书籍
-                val cachePlan = prepareExplicitCacheMigration(
-                    sourceUrl = sourceUrl,
-                    targetUrl = targetUrl,
-                    overwriteDataConflicts = overwriteDataConflicts,
-                )
-                if (cachePlan.unresolvedConflicts.isNotEmpty()) {
-                    return@runCatching BookSourceDeleteExecutionOutcome(
-                        sourceUrl = sourceUrl,
-                        targetUrl = targetUrl,
-                        migratedSucceeded = false,
-                        deleted = false,
-                        failureReason = "data_conflict",
-                        conflictKeys = cachePlan.unresolvedConflicts,
-                    )
-                }
-
-                // 1. 书籍换源迁移（组合调用既有 ChangeBookSourceUseCase，不改动其内部职责）
-                var hasMigrationFailure = false
-                var failureReason: String? = null
-                if (books.isNotEmpty()) {
-                    val changeResult = changeBookSourceUseCase.batchChangeTo(
-                        books = books,
-                        source = targetSource,
-                        options = ChangeSourceMigrationOptions(),
-                        onProgress = onProgress,
-                    )
-                    if (changeResult.failedCount > 0) {
-                        hasMigrationFailure = true
-                        failureReason = "book_migration_failed:${changeResult.failedCount}"
-                    }
-                }
-
-                // 2. 仅在书籍换源全部成功后才迁移/删除显式缓存与 Cookie，避免残留源失活
-                if (!hasMigrationFailure) {
-                    applyExplicitCacheMigration(cachePlan)
-                    migrateCookies(
-                        sourceUrl = sourceUrl,
-                        targetUrl = targetUrl,
-                        allCookieUrls = allCookieUrls,
-                        survivingSourceUrls = survivingSourceUrls,
-                        requestedDecision = cookieDecision,
-                        overwriteDataConflicts = overwriteDataConflicts,
-                    )
-                    if (deleteUnknownCache && sourceUrl.isNotBlank()) {
-                        allCacheKeys.forEach { key ->
-                            val matchesSource = classifySourceCacheKey(key, sourceUrl) == SourceCacheOwnership.Unknown
-                            val ownedByTarget = classifySourceCacheKey(key, targetUrl) != null
-                            val ownedByOtherSurviving = survivingSourceUrls.any { other ->
-                                classifySourceCacheKey(key, other) != null
-                            }
-                            if (matchesSource && !ownedByTarget && !ownedByOtherSurviving) {
-                                cacheDao.delete(key)
-                                runCatching { CacheManager.deleteMemory(key) }
-                            }
+        try {
+            for ((index, url) in urls.withIndex()) {
+                currentCoroutineContext().ensureActive()
+                progress(index + 1, urls.size, url)
+                val target = migration?.bySource?.get(url)?.takeIf { it.isNotBlank() }
+                try {
+                    check(url.isNotBlank() && url !in retained()) { "retained" }
+                    val request = prepare(url, target, urls, expected, migration, shared)
+                    currentCoroutineContext().ensureActive()
+                    // 提交后即使外层取消也必须登记成功项，防止清理结果和实际数据库状态脱节。
+                    withContext(NonCancellable) {
+                        database.withTransaction {
+                            check(url !in retained()) { "retained" }
+                            commit(request, migration, shared)
                         }
+                        deleted += url
+                        runCatching {
+                            request.entries.forEach { CacheManager.deleteMemory(it.key) }
+                            request.writes.forEach { CacheManager.deleteMemory(it.key) }
+                        }.onFailure { AppLog.put("书源已删除，清理内存缓存失败", it) }
+                        runCatching { changeBookSourceUseCase.publishChanges(request.changes) }
+                            .onFailure { AppLog.put("书源迁移后同步章节缓存失败", it) }
                     }
+                    outcomes += BookSourceDeleteExecutionOutcome(url, target, migration != null, true)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    outcomes += BookSourceDeleteExecutionOutcome(
+                        url, target, false, false, error.message ?: error.javaClass.simpleName,
+                        (error as? CacheConflict)?.keys.orEmpty(),
+                    )
                 }
-
-                val allowDelete = canDeleteSourceAfterMigration(
-                    migrationSucceeded = !hasMigrationFailure,
-                    unresolvedConflicts = cachePlan.unresolvedConflicts,
-                )
-                if (allowDelete) {
-                    bookSourceRepository.deleteSource(sourceUrl)
-                    cacheDao.delete(sourceUrl)
-                    runCatching { CacheManager.deleteMemory(sourceUrl) }
-                    deletedUrls += sourceUrl
-                }
-                BookSourceDeleteExecutionOutcome(
-                    sourceUrl = sourceUrl,
-                    targetUrl = targetUrl,
-                    migratedSucceeded = !hasMigrationFailure,
-                    deleted = allowDelete,
-                    failureReason = failureReason,
-                )
-            }.getOrElse { error ->
-                if (error is CancellationException) throw error
-                BookSourceDeleteExecutionOutcome(
-                    sourceUrl = sourceUrl,
-                    targetUrl = targetUrl,
-                    migratedSucceeded = false,
-                    deleted = false,
-                    failureReason = error.localizedMessage ?: error.javaClass.simpleName,
-                )
             }
-            outcomes += itemOutcome
+        } finally {
+            if (deleted.isNotEmpty()) withContext(NonCancellable) {
+                val surviving = database.bookSourceDao.allPart.mapTo(hashSetOf()) { it.bookSourceUrl }
+                val removed = deleted - surviving
+                if (shared != null && migration != null && removed.isNotEmpty()) {
+                    runCatching { cleanupShared(removed, shared, migration) }
+                        .onFailure { AppLog.put("书源迁移后共享数据清理失败，保留共享数据", it) }
+                }
+                removed.forEach { url ->
+                    runCatching { SourceConfig.removeSource(url, surviving) }
+                        .onFailure { AppLog.put("书源已删除，清理配置失败", it) }
+                }
+                runCatching { checkGateway.clearResults(removed) }
+                    .onFailure { AppLog.put("书源已删除，清理校验任务失败", it) }
+                runCatching { governancePreferences?.updateRetainedSourceUrls { it - removed } }
+                    .onFailure { AppLog.put("书源已删除，清理保留锁失败", it) }
+            }
         }
-        cleanupPostDelete(deletedUrls)
         outcomes
     }
 
-    private suspend fun cleanupPostDelete(deletedUrls: Set<String>) {
-        if (deletedUrls.isEmpty()) return
-        checkGateway.clearResults(deletedUrls)
-        governancePreferences?.updateRetainedSourceUrls { current -> current - deletedUrls }
-    }
-
-    private data class PreparedExplicitCacheMigration(
-        val mappedPairs: List<Triple<Cache, String, String?>>,
-        val targetExisting: Map<String, Cache>,
-        val planByKey: Map<String, SourceDataMigrationItem>,
-        val unresolvedConflicts: List<String>,
+    private data class PreparedSource(
+        val url: String,
+        val target: String?,
+        val sourceFingerprint: String?,
+        val targets: Map<String, String>,
+        val entries: List<Cache>,
+        val existing: Map<String, Cache>,
+        val writes: List<Cache>,
+        val changes: List<PreparedBookChange>,
+        val revision: String?,
+        val rssShared: Boolean,
     )
 
-    private fun prepareExplicitCacheMigration(
-        sourceUrl: String,
-        targetUrl: String,
-        overwriteDataConflicts: Boolean,
-    ): PreparedExplicitCacheMigration {
+    private fun entries(url: String): List<Cache> =
+        cacheDao.getSourceData(url).filter { classifySourceCacheKey(it.key, url) == SourceCacheOwnership.Explicit }
+            .sortedBy { it.key }
+
+    private suspend fun prepare(
+        url: String,
+        target: String?,
+        deleting: Set<String>,
+        expected: Map<String, String>,
+        migration: Migration?,
+        shared: SharedSnapshot?,
+    ): PreparedSource {
+        val source = database.bookSourceDao.getBookSource(url)
+        check(source != null) { "source_changed" }
+        val entries = entries(url)
+        val books = if (shared != null) bookDao.getByOrigin(url) else emptyList()
+        val revision = expected[url]
+        if (expected.isNotEmpty()) {
+            check(revision != null && shared != null && revision == deletionRevision(
+                source, books.map { it.bookUrl }, entries, shared.cookies(url), shared.cacheIndex.unknownKeys(url),
+            )) { "source_changed" }
+        }
+        val rssShared = database.rssSourceDao.has(url)
+        val request = PreparedSource(url, target, source.behaviorFingerprint(), emptyMap(), entries,
+            emptyMap(), emptyList(), emptyList(), revision, rssShared)
+        if (migration == null) return request
+        if (target == null) {
+            check(books.isEmpty() && (entries.isEmpty() || rssShared)) { "missing_target" }
+            return request
+        }
+        val targets = mutableMapOf<String, BookSource>()
+        fun resolve(key: String): BookSource = targets.getOrPut(key) {
+            check(key !in deleting) { "invalid_target" }
+            val candidate = database.bookSourceDao.getBookSource(key)
+            check(candidate != null) { "missing_target" }
+            if (migration.targetFingerprints.isNotEmpty()) {
+                check(migration.targetFingerprints[key] == candidate.behaviorFingerprint()) { "source_changed" }
+            }
+            candidate
+        }
+        resolve(target)
         val now = System.currentTimeMillis()
-        val oldEntries = cacheDao.getSourceData(sourceUrl).filter { entry ->
-            classifySourceCacheKey(entry.key, sourceUrl) == SourceCacheOwnership.Explicit &&
-                (entry.deadline == 0L || entry.deadline > now)
+        val old = entries.filterNot { rssShared || (it.deadline != 0L && it.deadline <= now) }
+        val mapped = old.mapNotNull { item ->
+            if (isCredential(item.key, url)) {
+                when (migration.credentials) {
+                    CredentialMigrationDecision.Unspecified -> error("credentials_pending")
+                    CredentialMigrationDecision.Delete -> return@mapNotNull null
+                    CredentialMigrationDecision.Move -> check(canMoveCredentials(url, target)) { "unsafe_credentials" }
+                }
+            }
+            val key = mapKey(item.key, url, target)
+            check(classifySourceCacheKey(key, target) == SourceCacheOwnership.Explicit) { "invalid_target" }
+            item.copy(key = key)
         }
-        if (oldEntries.isEmpty()) {
-            return PreparedExplicitCacheMigration(emptyList(), emptyMap(), emptyMap(), emptyList())
+        check(mapped.isEmpty() || !database.rssSourceDao.has(target)) { "unsafe_credentials" }
+        val existing = loadTargets(mapped)
+        val writes = planWrites(mapped, existing, target, migration.overwrite, now)
+        val changes = books.mapIndexed { index, book ->
+            currentCoroutineContext().ensureActive()
+            migration.onProgress(index + 1, books.size, book.name)
+            val key = if (book.bookUrl in migration.byBook) migration.byBook[book.bookUrl] else target
+            check(!key.isNullOrBlank()) { "missing_target" }
+            val chosen = resolve(key)
+            check(chosen.bookSourceType == source.bookSourceType) { "invalid_target" }
+            val prepared = withTimeoutOrNull(30_000L) {
+                changeBookSourceUseCase.prepareChange(book, chosen.copy())
+            }
+            checkNotNull(prepared) { "book_migration_failed:1" }
         }
-
-        val mappedPairs = oldEntries.mapNotNull { entry ->
-            val targetKey = mapSourceDataKey(entry.key, sourceUrl, targetUrl) ?: return@mapNotNull null
-            Triple(entry, targetKey, entry.value)
-        }
-        val targetExisting = if (mappedPairs.isEmpty()) {
-            emptyMap()
-        } else {
-            mappedPairs.map { it.second }
-                .distinct()
-                .chunked(500)
-                .flatMap { cacheDao.getByKeys(it) }
-                .filter { it.deadline == 0L || it.deadline > now }
-                .associateBy { it.key }
-        }
-        val oldMap = mappedPairs.associate { it.second to it.third }
-        val targetMap = mappedPairs.associate { (_, targetKey, _) ->
-            targetKey to targetExisting[targetKey]?.value
-        }
-        val plan = planSourceDataMigration(oldMap, targetMap)
-        val rawConflicts = plan.filter { it.decision == SourceDataMigrationDecision.Confirm }
-            .map { it.key }
-        val unresolved = unresolvedMigrationConflictKeys(
-            conflictKeys = rawConflicts,
-            confirmedKeys = emptySet(),
-            keepAll = overwriteDataConflicts,
-        )
-        return PreparedExplicitCacheMigration(
-            mappedPairs = mappedPairs,
-            targetExisting = targetExisting,
-            planByKey = plan.associateBy { it.key },
-            unresolvedConflicts = unresolved,
+        return request.copy(
+            targets = targets.mapValues { it.value.behaviorFingerprint() },
+            existing = existing, writes = writes, changes = changes,
         )
     }
 
-    private fun applyExplicitCacheMigration(prepared: PreparedExplicitCacheMigration) {
-        prepared.mappedPairs.forEach { (oldEntry, targetKey, oldValue) ->
-            val decision = prepared.planByKey[targetKey]?.decision ?: SourceDataMigrationDecision.Skip
-            when (decision) {
-                SourceDataMigrationDecision.Move,
-                SourceDataMigrationDecision.Confirm -> {
-                    cacheDao.insert(
-                        Cache(
-                            key = targetKey,
-                            value = oldValue,
-                            deadline = oldEntry.deadline,
-                        )
-                    )
-                    cacheDao.delete(oldEntry.key)
-                    runCatching {
-                        CacheManager.deleteMemory(oldEntry.key)
-                        CacheManager.deleteMemory(targetKey)
-                    }
+    private suspend fun commit(request: PreparedSource, migration: Migration?, shared: SharedSnapshot?) {
+        val url = request.url
+        val source = database.bookSourceDao.getBookSource(url)
+        check(source != null && source.behaviorFingerprint() == request.sourceFingerprint &&
+            database.rssSourceDao.has(url) == request.rssShared && entries(url) == request.entries
+        ) { "source_changed" }
+        val books = if (shared != null) bookDao.getByOrigin(url) else emptyList()
+        if (request.revision != null && shared != null) {
+            check(request.revision == deletionRevision(
+                source, books.map { it.bookUrl }, request.entries,
+                shared.cookies(url), shared.cacheIndex.unknownKeys(url),
+            )) { "source_changed" }
+        }
+        if (migration != null) {
+            check(books.map { it.bookUrl }.toSet() == request.changes.map { it.oldBook.bookUrl }.toSet()) {
+                "source_changed"
+            }
+            request.targets.forEach { (target, fingerprint) ->
+                check(database.bookSourceDao.getBookSource(target)?.behaviorFingerprint() == fingerprint) {
+                    "source_changed"
                 }
-
-                SourceDataMigrationDecision.Merge -> {
-                    val existing = prepared.targetExisting[targetKey]
-                    val merged = mergeJsonObjects(
-                        existingJson = existing?.value,
-                        incomingJson = oldValue,
-                    ) ?: oldValue
-                    cacheDao.insert(
-                        Cache(
-                            key = targetKey,
-                            value = merged,
-                            deadline = mergeDeadline(oldEntry.deadline, existing?.deadline ?: 0L),
-                        )
-                    )
-                    cacheDao.delete(oldEntry.key)
-                    runCatching {
-                        CacheManager.deleteMemory(oldEntry.key)
-                        CacheManager.deleteMemory(targetKey)
-                    }
-                }
-
-                SourceDataMigrationDecision.KeepTarget,
-                SourceDataMigrationDecision.KeepBoth,
-                SourceDataMigrationDecision.Skip -> Unit
+            }
+            if (request.writes.isNotEmpty()) {
+                check(request.target != null && !database.rssSourceDao.has(request.target)) { "unsafe_credentials" }
+                check(loadTargets(request.writes) == request.existing) { "source_changed" }
+            }
+            changeBookSourceUseCase.commitPreparedChanges(request.changes)
+            if (request.writes.isNotEmpty()) cacheDao.insert(*request.writes.toTypedArray())
+            if (migration.cookie == CookieMigrationDecision.Copy && request.target != null) {
+                copyCookie(url, request.target, migration.overwrite)
             }
         }
+        if (!request.rssShared) request.entries.forEach { cacheDao.delete(it.key) }
+        database.bookSourceCheckRecordDao.delete(url)
+        database.bookSourceDao.delete(url)
     }
 
-    private fun mergeDeadline(first: Long, second: Long): Long =
-        if (first == 0L || second == 0L) 0L else maxOf(first, second)
+    private fun loadTargets(mapped: List<Cache>): Map<String, Cache> =
+        mapped.map { it.key }.chunked(500).flatMap(cacheDao::getByKeys).associateBy { it.key }
 
-    private fun migrateCookies(
-        sourceUrl: String,
-        targetUrl: String,
-        allCookieUrls: Collection<String>,
-        survivingSourceUrls: Collection<String>,
-        requestedDecision: CookieMigrationDecision,
-        overwriteDataConflicts: Boolean,
-    ) {
-        if (requestedDecision == CookieMigrationDecision.Keep) return
-        val oldDomain = cookieDomainOf(sourceUrl)
-        val targetDomain = cookieDomainOf(targetUrl)
+    private class CacheConflict(val keys: List<String>) : IllegalStateException("data_conflict")
 
-        when (requestedDecision) {
-            CookieMigrationDecision.Copy -> {
-                val impact = findCookieImpact(sourceUrl, allCookieUrls, survivingSourceUrls - targetUrl)
-                if (oldDomain.isNullOrBlank() || targetDomain.isNullOrBlank() || oldDomain != targetDomain) {
-                    return
-                }
-                if (impact.sharedCookieSourceUrls.isNotEmpty()) return
-                val sourceUrlCookie = cookieDao.get(sourceUrl)
-                val targetHasCookie = cookieDao.hasUrl(targetDomain)
-                if (sourceUrlCookie != null && sourceUrl != targetDomain && targetHasCookie && !overwriteDataConflicts) {
-                    return
-                }
-                val sourceCookie = sourceUrlCookie ?: cookieDao.get(oldDomain) ?: return
-                cookieDao.insert(Cookie(url = targetDomain, cookie = sourceCookie.cookie))
-                runCatching {
-                    CacheManager.deleteMemory("${targetDomain}_cookie")
-                    CacheManager.deleteMemory("${targetUrl}_cookie")
-                }
-            }
-
-            CookieMigrationDecision.Delete -> {
-                // 删除 Cookie 必须同时保护迁移目标源（以及其它存活源）正在使用的同域 Cookie
-                val impact = findCookieImpact(sourceUrl, allCookieUrls, survivingSourceUrls)
-                if (impact.sharedCookieSourceUrls.isNotEmpty()) return
-                impact.cookieUrls.forEach { cookieUrl ->
-                    cookieDao.delete(cookieUrl)
-                    runCatching { CacheManager.deleteMemory("${cookieUrl}_cookie") }
-                }
-                oldDomain?.let { domain ->
-                    cookieDao.delete(domain)
-                    runCatching { CacheManager.deleteMemory("${domain}_cookie") }
-                }
-            }
-
-            CookieMigrationDecision.Keep,
-            CookieMigrationDecision.Confirm -> Unit
+    private fun planWrites(
+        mapped: List<Cache>,
+        existing: Map<String, Cache>,
+        target: String,
+        overwrite: Boolean,
+        now: Long,
+    ): List<Cache> {
+        val live = existing.filterValues { it.deadline == 0L || it.deadline > now }
+        val plan = planSourceDataMigration(mapped.associate { it.key to it.value }, live.mapValues { it.value.value })
+        val conflicts = mutableListOf<String>()
+        val writes = mapped.mapIndexed { index, item ->
+            val previous = live[item.key] ?: return@mapIndexed item
+            val decision = plan[index].decision
+            val credential = isCredential(item.key, target)
+            // 登录头和账户是整体，禁止拼接来自不同凭据的字段。
+            if (decision == SourceDataMigrationDecision.Confirm || (credential && previous.value != item.value)) {
+                if (!overwrite) conflicts += item.key
+                item
+            } else if (decision == SourceDataMigrationDecision.Merge) {
+                val merged = JsonParser.parseString(item.value).asJsonObject
+                JsonParser.parseString(previous.value).asJsonObject.entrySet().forEach { (k, v) -> merged.add(k, v) }
+                val deadline = if (item.deadline == 0L || previous.deadline == 0L) 0L
+                    else maxOf(item.deadline, previous.deadline)
+                item.copy(value = merged.toString(), deadline = deadline)
+            } else if (decision == SourceDataMigrationDecision.Skip) previous else item
         }
+        if (conflicts.isNotEmpty()) throw CacheConflict(conflicts)
+        return writes
     }
 
-    private fun mapSourceDataKey(
-        oldKey: String,
-        sourceUrl: String,
-        targetUrl: String,
-    ): String? = when {
-        oldKey == sourceUrl -> targetUrl
-        oldKey == "sourceVariable_$sourceUrl" -> "sourceVariable_$targetUrl"
-        oldKey == "userInfo_$sourceUrl" -> "userInfo_$targetUrl"
-        oldKey == "loginHeader_$sourceUrl" -> "loginHeader_$targetUrl"
-        oldKey.startsWith("v_${sourceUrl}_") ->
-            "v_${targetUrl}_${oldKey.removePrefix("v_${sourceUrl}_")}"
-        else -> null
+    private fun mapKey(key: String, old: String, target: String): String = when (key) {
+        old -> target
+        "sourceVariable_$old" -> "sourceVariable_$target"
+        "userInfo_$old" -> "userInfo_$target"
+        "loginHeader_$old" -> "loginHeader_$target"
+        else -> sourceVariablePrefix(target) + key.removePrefix(sourceVariablePrefix(old))
     }
 
-    private fun mergeJsonObjects(existingJson: String?, incomingJson: String?): String? {
-        val existingObj = existingJson?.let { runCatching { JsonParser.parseString(it) }.getOrNull() as? JsonObject }
-            ?: return incomingJson
-        val incomingObj = incomingJson?.let { runCatching { JsonParser.parseString(it) }.getOrNull() as? JsonObject }
-            ?: return existingJson
-        val merged = JsonObject()
-        incomingObj.entrySet().forEach { (k, v) -> merged.add(k, v) }
-        existingObj.entrySet().forEach { (k, v) -> merged.add(k, v) }
-        return merged.toString()
+    private fun isCredential(key: String, origin: String) =
+        key == "userInfo_$origin" || key == "loginHeader_$origin"
+
+    private fun copyCookie(old: String, target: String, overwrite: Boolean) {
+        val domain = cookieDomainOf(old) ?: return
+        if (domain != cookieDomainOf(target) || old == domain) return
+        val cookie = cookieDao.get(old) ?: return
+        if (cookieDao.hasUrl(domain) && !overwrite) return
+        if (database.bookSourceDao.allPart.any {
+                it.bookSourceUrl != old && it.bookSourceUrl != target && cookieDomainOf(it.bookSourceUrl) == domain
+            } || database.rssSourceDao.all.any { cookieDomainOf(it.sourceUrl) == domain }) return
+        cookieDao.insert(Cookie(domain, cookie.cookie))
+        CacheManager.deleteMemory("${domain}_cookie")
+        CacheManager.deleteMemory("${target}_cookie")
+    }
+
+    /** 不清理预览后新增或已变更的数据，批次中的失败项、重新导入的源及 RSS 共同保护共享项。 */
+    private suspend fun cleanupShared(deleted: Set<String>, snapshot: SharedSnapshot, migration: Migration) {
+        if (!migration.deleteUnknown && migration.cookie != CookieMigrationDecision.Delete) return
+        database.withTransaction {
+            val surviving = database.bookSourceDao.allPart.mapTo(hashSetOf()) { it.bookSourceUrl }
+            database.rssSourceDao.all.mapTo(surviving) { it.sourceUrl }
+            if (migration.cookie == CookieMigrationDecision.Delete) {
+                val protected = surviving.mapNotNullTo(hashSetOf(), ::cookieDomainOf)
+                for (key in deleted.flatMapTo(hashSetOf(), snapshot::cookies)) {
+                    val domain = cookieDomainOf(key) ?: continue
+                    val value = snapshot.cookieValues[key] ?: continue
+                    if (domain !in protected && cookieDao.get(key) == value) {
+                        cookieDao.delete(key)
+                        CacheManager.deleteMemory("${key}_cookie")
+                    }
+                }
+            }
+            if (migration.deleteUnknown) {
+                val keys = deleted.flatMapTo(hashSetOf(), snapshot.cacheIndex::unknownKeys)
+                val live = SourceCacheIndex(surviving, keys)
+                val protected = surviving.flatMapTo(hashSetOf(), live::unknownKeys)
+                for (key in keys) {
+                    val value = snapshot.unknownValues[key] ?: continue
+                    if (key !in surviving && key !in protected && cacheDao.get(key) == value) {
+                        cacheDao.delete(key)
+                        CacheManager.deleteMemory(key)
+                    }
+                }
+            }
+        }
     }
 }

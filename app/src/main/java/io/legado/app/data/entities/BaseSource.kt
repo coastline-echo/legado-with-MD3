@@ -281,7 +281,7 @@ interface BaseSource : JsExtensions {
      */
     @JavascriptInterface
     fun put(key: String, value: String): String {
-        CacheManager.put("v_${getKey()}_${key}", value)
+        CacheManager.put(sourceVariableKey(getKey(), key), value)
         return value
     }
 
@@ -290,7 +290,7 @@ interface BaseSource : JsExtensions {
      */
     @JavascriptInterface
     fun get(key: String): String {
-        return CacheManager.get("v_${getKey()}_${key}") ?: ""
+        return CacheManager.get(sourceVariableKey(getKey(), key)) ?: ""
     }
 
     /**

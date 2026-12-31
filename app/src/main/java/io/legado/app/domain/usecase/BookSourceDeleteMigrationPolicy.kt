@@ -2,10 +2,13 @@ package io.legado.app.domain.usecase
 
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
-import io.legado.app.data.entities.Cookie
-import io.legado.app.utils.normalizeBookSourceIdentity
-import okhttp3.internal.publicsuffix.PublicSuffixDatabase
+import io.legado.app.data.entities.BookSource
+import io.legado.app.data.entities.Cache
+import io.legado.app.data.entities.sourceVariablePrefix
+import io.legado.app.utils.GSON
+import io.legado.app.utils.NetworkUtils
 import java.net.URI
+import java.security.MessageDigest
 import java.util.Locale
 
 enum class BookSourceDataType {
@@ -37,8 +40,6 @@ enum class SourceCacheOwnership {
 enum class SourceDataMigrationDecision {
     Move,
     Merge,
-    KeepTarget,
-    KeepBoth,
     Skip,
     Confirm,
 }
@@ -50,32 +51,23 @@ enum class CookieMigrationDecision {
     Confirm,
 }
 
-enum class UnknownCacheMigrationDecision {
-    Keep,
+enum class CredentialMigrationDecision {
+    Unspecified,
     Delete,
     Move,
 }
 
-enum class FileCacheMigrationDecision {
-    Keep,
-    Delete,
-    Move,
-}
-
-data class CookieMigrationPlan(
-    val oldDomain: String?,
-    val targetDomain: String?,
-    val cookies: List<Cookie> = emptyList(),
-    val sharedByOtherSources: Boolean = false,
-    val targetHasCookie: Boolean = false,
-) {
-    val defaultDecision: CookieMigrationDecision
-        get() = classifyCookieMigration(
-            oldDomain = oldDomain,
-            targetDomain = targetDomain,
-            targetHasCookie = targetHasCookie,
-            sharedByOtherSources = sharedByOtherSources,
-        )
+/** 登录凭据的授权只在显式 HTTPS 同源时有效，不能沿用 Cookie 的注册域规则。 */
+fun canMoveCredentials(sourceUrl: String, targetUrl: String): Boolean {
+    fun origin(value: String): Pair<String, Int>? {
+        val uri = runCatching { URI(value) }.getOrNull() ?: return null
+        if (!uri.scheme.equals("https", true) || uri.rawUserInfo != null) return null
+        val host = uri.host?.lowercase(Locale.ROOT) ?: return null
+        val port = if (uri.port == -1) 443 else uri.port
+        return if (port in 1..65535) host to port else null
+    }
+    val old = origin(sourceUrl) ?: return false
+    return old == origin(targetUrl)
 }
 
 data class SourceDataMigrationItem(
@@ -98,6 +90,7 @@ data class BookSourceDeleteImpactSummary(
     val sourceDataItems: List<BookSourceDataPreview> = emptyList(),
     val unknownSourceDataItems: List<BookSourceDataPreview> = emptyList(),
     val fileCacheItems: List<BookSourceFileCachePreview> = emptyList(),
+    val revision: String = "",
 ) {
     val requiresConfirmation: Boolean
         get() = referencedBookCount > 0 || hasCookie || hasVariablesOrCache
@@ -118,22 +111,13 @@ data class BookSourceDeleteExecutionOutcome(
     val conflictKeys: List<String> = emptyList(),
 )
 
-private val IPV4_HOST_REGEX = Regex("^\\d{1,3}(?:\\.\\d{1,3}){3}$")
-
 /** 提取 Cookie 对应的规范化域名（用于识别同域共享 Cookie，避免误删影响其他书源）。 */
 fun cookieDomainOf(value: String): String? = runCatching {
     val raw = value.substringBefore('|').trim()
     if (raw.isBlank()) return@runCatching null
     val candidate = if (raw.contains("://")) raw else "https://$raw"
-    val host = URI(candidate).host?.lowercase(Locale.ROOT)?.trimStart('.') ?: return@runCatching null
-    if (host.contains(':') || IPV4_HOST_REGEX.matches(host)) {
-        host
-    } else {
-        val effective = runCatching { PublicSuffixDatabase.get().getEffectiveTldPlusOne(host) }
-            .getOrNull()
-        effective?.takeIf { it != host || host.count { c -> c == '.' } < 2 }
-            ?: host.split('.').takeLast(2).joinToString(".")
-    }
+    val host = URI(candidate).host?.lowercase(Locale.ROOT) ?: return@runCatching null
+    NetworkUtils.getSubDomainOrNull("https://$host")
 }.getOrNull()
 
 /** 判定 Cookie 迁移默认策略：被其他源共享时默认保留，目标已有 Cookie 时需人工确认。 */
@@ -156,22 +140,16 @@ fun findCookieImpact(
     allCookieUrls: Collection<String>,
     allSourceUrls: Collection<String>,
 ): CookieImpactAnalysis {
-    val sourceHost = normalizeBookSourceIdentity(sourceUrl)?.host
-    val cookieDomains = allCookieUrls.mapNotNull(::cookieDomainOf)
-        .filter { domain -> sourceHost == domain || sourceHost?.endsWith(".$domain") == true }
-        .toSet()
+    val domain = cookieDomainOf(sourceUrl)
     val matchedCookieUrls = allCookieUrls.filter { url ->
-        url == sourceUrl || (cookieDomainOf(url) in cookieDomains)
+        url == sourceUrl || (domain != null && cookieDomainOf(url) == domain)
     }
-    val sharedSourceUrls = if (cookieDomains.isEmpty()) {
+    val sharedSourceUrls = if (domain == null || matchedCookieUrls.isEmpty()) {
         emptyList()
     } else {
         allSourceUrls
             .filterNot { it == sourceUrl }
-            .filter { candidate ->
-                val host = normalizeBookSourceIdentity(candidate)?.host
-                cookieDomains.any { domain -> host == domain || host?.endsWith(".$domain") == true }
-            }
+            .filter { cookieDomainOf(it) == domain }
     }
     return CookieImpactAnalysis(
         cookieUrls = matchedCookieUrls,
@@ -182,13 +160,86 @@ fun findCookieImpact(
 /** 识别缓存键对特定书源的归属程度（显式键 vs 仅包含 URL 的未知键）。 */
 fun classifySourceCacheKey(key: String, sourceUrl: String): SourceCacheOwnership? = when {
     sourceUrl.isBlank() -> null
-    key == sourceUrl ||
-        key == "sourceVariable_$sourceUrl" ||
-        key.startsWith("v_${sourceUrl}_") ||
-        key == "userInfo_$sourceUrl" ||
-        key == "loginHeader_$sourceUrl" -> SourceCacheOwnership.Explicit
+    key.startsWith("v_") -> null // 137 升级后仍保留的旧键归属不明，禁止猜测删除
+    explicitCacheOwner(key) != null -> SourceCacheOwnership.Explicit.takeIf { explicitCacheOwner(key) == sourceUrl }
+    key == sourceUrl -> SourceCacheOwnership.Explicit
     key.contains(sourceUrl) -> SourceCacheOwnership.Unknown
     else -> null
+}
+
+internal fun explicitCacheOwner(key: String): String? {
+    if (key.startsWith("v2_")) {
+        val separator = key.indexOf('_', 3)
+        if (separator < 4) return null
+        val length = key.substring(3, separator).toIntOrNull() ?: return null
+        if (length !in 1 until key.length - separator - 1) return null
+        val owner = key.substring(separator + 1, separator + 1 + length)
+        return owner.takeIf { key.startsWith(sourceVariablePrefix(it)) }
+    }
+    return when {
+        key.startsWith("sourceVariable_") -> key.removePrefix("sourceVariable_")
+        key.startsWith("userInfo_") -> key.removePrefix("userInfo_")
+        key.startsWith("loginHeader_") -> key.removePrefix("loginHeader_")
+        else -> null
+    }
+}
+
+/** 未知键只匹配一次。相同前缀来源的多个命中必须全部保留，避免误删仍有引用的键。 */
+internal class SourceCacheIndex(sourceUrls: Collection<String>, keys: Collection<String>) {
+    private class Node {
+        val children = hashMapOf<Char, Node>()
+        var owner: String? = null
+    }
+
+    private val explicit = hashSetOf<String>()
+    private val unknown = hashMapOf<String, MutableList<String>>()
+
+    init {
+        val urls = sourceUrls.filterTo(hashSetOf()) { it.isNotBlank() }
+        val root by lazy {
+            val node = Node()
+            for (url in urls) {
+                var current = node
+                for (char in url) current = current.children.getOrPut(char, ::Node)
+                current.owner = url
+            }
+            node
+        }
+        for (key in keys) {
+            if (key.startsWith("v_")) continue
+            val owner = explicitCacheOwner(key) ?: key.takeIf { it in urls }
+            if (owner != null) {
+                explicit.add(owner)
+                continue
+            }
+            if (key.startsWith("v2_")) continue
+            for (start in key.indices) {
+                var current = root
+                for (i in start until key.length) {
+                    current = current.children[key[i]] ?: break
+                    val matched = current.owner ?: continue
+                    val matches = unknown.getOrPut(matched) { arrayListOf() }
+                    if (matches.lastOrNull() != key) matches += key
+                }
+            }
+        }
+    }
+
+    fun hasData(url: String) = url in explicit || url in unknown
+    fun unknownKeys(url: String): List<String> = unknown[url].orEmpty()
+}
+
+/** 只把摘要传给预览层，不暴露账户或缓存值。书籍进度在提交时从数据库重新读取。 */
+internal fun deletionRevision(
+    source: BookSource?,
+    bookUrls: List<String>,
+    entries: Collection<Cache>,
+    cookieUrls: Collection<String>,
+    unknownKeys: Collection<String>,
+): String {
+    val payload = listOf(source?.behaviorFingerprint(), source?.bookSourceName, bookUrls.sorted(),
+        entries.sortedBy { it.key }, cookieUrls.sorted(), unknownKeys.sorted())
+    return MessageDigest.getInstance("SHA-256").digest(GSON.toJson(payload).toByteArray()).toLowerHexString()
 }
 
 /**
