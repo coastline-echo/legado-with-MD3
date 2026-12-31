@@ -161,6 +161,17 @@ class BookSourceCheckService : BaseService() {
         super.onCreate()
         if (foregroundStartRejected) return
         lifecycleScope.launch {
+            governancePreferences.removedSources.collect { ids ->
+                queueMutex.withLock {
+                    if (!queueRestored) return@withLock
+                    queueSnapshot = queueSnapshot.withoutSources(ids)
+                    deferredUnconfirmedEntries = BookSourceCheckQueueSnapshot(queued = deferredUnconfirmedEntries)
+                        .withoutSources(ids).queued
+                    persistQueueLocked()
+                }
+            }
+        }
+        lifecycleScope.launch {
             checkGateway.state.collectLatest { state ->
                 if (state.isRunning) {
                     notificationBuilder

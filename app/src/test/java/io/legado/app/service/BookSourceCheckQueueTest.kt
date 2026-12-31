@@ -11,6 +11,18 @@ import org.junit.Test
 class BookSourceCheckQueueTest {
 
     @Test
+    fun removalPrunesPendingWorkWithoutChangingHistory() {
+        val batch = BookSourceCheckQueueEntry(ids = setOf("a", "b"))
+        val onlyA = BookSourceCheckQueueEntry(ids = setOf("a"))
+        val snapshot = BookSourceCheckQueueSnapshot(
+            active = onlyA, queued = listOf(batch, onlyA), history = listOf(onlyA),
+        ).withoutSources(setOf("a"))
+        assertNull(snapshot.active)
+        assertEquals(listOf(batch.copy(ids = setOf("b"))), snapshot.queued)
+        assertEquals(listOf(onlyA), snapshot.history)
+    }
+
+    @Test
     fun `encode and decode round trip queue snapshot and reject corrupted or mismatched versions`() {
         val settingsJson = CheckSourceSettings(quickMode = true).toSettingsFingerprint()
         val entry = BookSourceCheckQueueEntry(

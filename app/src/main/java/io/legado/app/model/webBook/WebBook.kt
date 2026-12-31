@@ -94,7 +94,10 @@ object WebBook {
             }
         }
         checkRedirect(bookSource, res)
-        res.url.takeIf { it.isNotBlank() }?.let { onResponseUrl?.invoke(it) }
+        // 仅搜索入口发生 HTTP 跳转时才产生去重证据。
+        if (onResponseUrl != null && generateSequence(res.raw.priorResponse) { it.priorResponse }.any { it.isRedirect }) {
+            onResponseUrl(res.url)
+        }
         return BookList.analyzeBookList(
             bookSource = bookSource,
             ruleData = ruleData,

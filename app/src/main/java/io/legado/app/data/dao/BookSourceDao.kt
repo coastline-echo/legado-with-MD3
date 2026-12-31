@@ -341,12 +341,14 @@ interface BookSourceDao {
      */
     @Query(
         """update book_sources
-        set bookSourceGroup = :group,
-            bookSourceComment = :comment,
+        set bookSourceGroup = CASE WHEN bookSourceGroup IS :initialGroup THEN :group ELSE bookSourceGroup END,
+            bookSourceComment = CASE WHEN bookSourceComment IS :initialComment THEN :comment ELSE bookSourceComment END,
             respondTime = :respondTime
         where bookSourceUrl = :bookSourceUrl"""
     )
     fun updateCheckResult(
+        initialGroup: String?,
+        initialComment: String?,
         bookSourceUrl: String,
         group: String?,
         comment: String?,

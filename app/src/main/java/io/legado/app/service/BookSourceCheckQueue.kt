@@ -33,6 +33,14 @@ data class BookSourceCheckQueueSnapshot(
     val history: List<BookSourceCheckQueueEntry> = emptyList(),
 )
 
+internal fun BookSourceCheckQueueSnapshot.withoutSources(ids: Set<String>): BookSourceCheckQueueSnapshot {
+    fun prune(entry: BookSourceCheckQueueEntry): BookSourceCheckQueueEntry? {
+        val remaining = entry.ids - ids
+        return if (remaining.isEmpty()) null else entry.copy(ids = remaining)
+    }
+    return copy(active = active?.let(::prune), queued = queued.mapNotNull(::prune))
+}
+
 /** 将书源校验队列快照编码为 JSON；全部为空时返回 null 以便清理存储键。 */
 fun encodeBookSourceCheckQueue(snapshot: BookSourceCheckQueueSnapshot): String? {
     val trimmedHistory = snapshot.history.takeLast(MAX_BOOK_SOURCE_CHECK_HISTORY)

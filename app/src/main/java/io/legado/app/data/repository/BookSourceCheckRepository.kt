@@ -18,6 +18,7 @@ import io.legado.app.exception.ContentEmptyException
 import io.legado.app.exception.NoStackTraceException
 import io.legado.app.exception.TocEmptyException
 import io.legado.app.help.source.exploreKinds
+import io.legado.app.help.source.SourceCheckMode
 import io.legado.app.model.webBook.WebBook
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -26,6 +27,9 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.job
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -64,10 +68,13 @@ class BookSourceCheckRepository(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     restoreScope: CoroutineScope = CoroutineScope(SupervisorJob() + ioDispatcher),
     observeSourceChanges: Boolean = true,
+    private val governancePreferences: BookSourceGovernancePreferencesRepository? = null,
     private val sourceChecker: BookSourceCheckExecutor? = null,
 ) : BookSourceCheckGateway {
     private val _state = MutableStateFlow(BookSourceCheckState())
     override val state = _state.asStateFlow()
+    private val activeChecks = ConcurrentHashMap<String, Job>()
+    private val removedDuringCheck = ConcurrentHashMap.newKeySet<String>()
     private val isChecking = AtomicBoolean(false)
     private val stateGeneration = AtomicLong(0L)
 
@@ -105,6 +112,11 @@ class BookSourceCheckRepository(
 
     override suspend fun clearResults(sourceIds: Set<String>) {
         if (sourceIds.isEmpty()) return
+        if (isChecking.get()) {
+            removedDuringCheck.addAll(sourceIds)
+            val caller = coroutineContext.job
+            sourceIds.forEach { id -> activeChecks[id]?.takeUnless { it === caller }?.cancel() }
+        }
         restoreJob.join()
         stateGeneration.incrementAndGet()
         withContext(ioDispatcher) {
@@ -116,8 +128,13 @@ class BookSourceCheckRepository(
             state.copy(
                 results = state.results - sourceIds,
                 checkedSourceIds = state.checkedSourceIds - sourceIds,
+                total = (state.checkedSourceIds - sourceIds).size,
+                completed = state.completed - sourceIds.count {
+                    it in state.checkedSourceIds && state.results[it]?.status?.isTerminal == true
+                },
             )
         }
+        governancePreferences?.removePendingSources(sourceIds)
     }
 
     override suspend fun refreshExpiration(sourceIds: Set<String>) {
@@ -184,6 +201,7 @@ class BookSourceCheckRepository(
     ) {
         if (sourceIds.isEmpty() || !isChecking.compareAndSet(false, true)) return
         try {
+            removedDuringCheck.clear()
             restoreJob.join()
             val settings = (settingsOverride ?: settingsGateway.currentSettings).normalized()
             val effectiveKeyword = keyword.ifBlank { DEFAULT_CHECK_KEYWORD }
@@ -207,7 +225,11 @@ class BookSourceCheckRepository(
             try {
                 coroutineScope {
                     sourceIds.map { id ->
-                        async(dispatcher) {
+                        launch(dispatcher) {
+                            val task = coroutineContext.job
+                            activeChecks[id] = task
+                            task.invokeOnCompletion { activeChecks.remove(id, task) }
+                            if (id in removedDuringCheck) return@launch
                             runCatching {
                                 checkOne(
                                     sourceId = id,
@@ -231,7 +253,7 @@ class BookSourceCheckRepository(
                                 withContext(NonCancellable + ioDispatcher) {
                                     val source = bookSourceRepository.getBookSource(id) ?: return@withContext
                                     val persisted = _state.value.results[id] ?: return@withContext
-                                    recordDao.upsert(
+                                    recordDao.saveCurrent(
                                         persisted.toRecord(
                                             source = source,
                                             keyword = effectiveKeyword,
@@ -241,7 +263,7 @@ class BookSourceCheckRepository(
                                 }
                             }
                         }
-                    }.awaitAll()
+                    }.joinAll()
                 }
                 completedNormally = true
             } finally {
@@ -292,13 +314,16 @@ class BookSourceCheckRepository(
                             )
                         }
                         if (recordsToUpsert.isNotEmpty()) {
-                            recordDao.upsertAll(recordsToUpsert)
+                            recordsToUpsert.forEach { recordDao.saveCurrent(it) }
                         }
                     }
                 }
             }
         } finally {
             isChecking.set(false)
+            withContext(NonCancellable + ioDispatcher) {
+                refreshExpiration(sourceIds)
+            }
         }
     }
 
@@ -333,6 +358,9 @@ class BookSourceCheckRepository(
             )
             return
         }
+        val initialFingerprint = source.behaviorFingerprint()
+        val initialGroup = source.bookSourceGroup
+        val initialComment = source.bookSourceComment
         val startedAt = System.currentTimeMillis()
         val stageStatuses = ConcurrentHashMap<BookSourceCheckStage, BookSourceCheckStatus>()
         val resolvedUrlRef = AtomicReference<String?>(null)
@@ -351,8 +379,10 @@ class BookSourceCheckRepository(
                         if (url.isNotBlank()) resolvedUrlRef.compareAndSet(null, url)
                     }
                 } else {
-                    checkSource(source, keyword, settings, stageStatuses) { url ->
-                        if (url.isNotBlank()) resolvedUrlRef.compareAndSet(null, url)
+                    withContext(SourceCheckMode) {
+                        checkSource(source, keyword, settings, stageStatuses) { url ->
+                            if (url.isNotBlank()) resolvedUrlRef.set(url)
+                        }
                     }
                 }
             }
@@ -365,10 +395,21 @@ class BookSourceCheckRepository(
             if (settings.writeSourceComment) source.addErrorComment(error)
             source.respondTime = settings.timeoutMillis + System.currentTimeMillis() - startedAt
         }
-        val saveResult = runCatching { bookSourceRepository.updateCheckResult(source) }
+        val current = bookSourceRepository.getBookSource(sourceId)
+        if (sourceId in removedDuringCheck || current == null) {
+            clearResults(setOf(sourceId))
+            return
+        }
+        if (current.behaviorFingerprint() != initialFingerprint) {
+            updateResult(sourceId, current.bookSourceName, BookSourceCheckStatus.Expired)
+            return
+        }
+        val saveResult = runCatching {
+            bookSourceRepository.updateCheckResult(source, initialGroup, initialComment)
+        }
         coroutineContext.ensureActive()
         val checkedAt = System.currentTimeMillis()
-        val fingerprint = source.behaviorFingerprint()
+        val fingerprint = initialFingerprint
         val stageSnapshot = stageStatuses.toMap()
         val resolvedUrl = resolvedUrlRef.get()
         when {
@@ -415,7 +456,7 @@ class BookSourceCheckRepository(
         val persisted = _state.value.results[sourceId]
         if (persisted != null && persisted.status.isTerminal) {
             withContext(NonCancellable + ioDispatcher) {
-                recordDao.upsert(
+                recordDao.saveCurrent(
                     persisted.toRecord(
                         source = source,
                         keyword = keyword,
@@ -441,6 +482,7 @@ class BookSourceCheckRepository(
     ) {
         stateGeneration.incrementAndGet()
         _state.update { state ->
+            if (id in removedDuringCheck) return@update state
             val previous = state.results[id]
             val completed = when {
                 previous?.status?.isTerminal == true -> state.completed
@@ -449,7 +491,7 @@ class BookSourceCheckRepository(
             }
             state.copy(
                 completed = completed,
-                currentSourceName = name.ifBlank { state.currentSourceName },
+                currentSourceName = if (status.isTerminal) name.ifBlank { state.currentSourceName } else state.currentSourceName,
                 results = state.results + (
                     id to BookSourceCheckResult(
                         status = status,
@@ -482,7 +524,7 @@ class BookSourceCheckRepository(
             checkBranchesConcurrently(source, keyword, settings, stageStatuses, onResolvedUrl)
         } else {
             checkSearchBranch(source, keyword, settings, stageStatuses, onResolvedUrl)
-            checkDiscoveryBranch(source, settings, stageStatuses, onResolvedUrl)
+            checkDiscoveryBranch(source, settings, stageStatuses)
         }
         source.getInvalidGroupNames().takeIf { it.isNotBlank() }
             ?.let { throw NoStackTraceException(it) }
@@ -506,7 +548,7 @@ class BookSourceCheckRepository(
             },
             async {
                 runCatching {
-                    checkDiscoveryBranch(source, settings, stageStatuses, onResolvedUrl)
+                    checkDiscoveryBranch(source, settings, stageStatuses)
                 }
             },
         ).awaitAll().firstNotNullOfOrNull { it.exceptionOrNull() }?.let { throw it }
@@ -591,7 +633,6 @@ class BookSourceCheckRepository(
         source: BookSource,
         settings: CheckSourceSettings,
         stageStatuses: MutableMap<BookSourceCheckStage, BookSourceCheckStatus>,
-        onResolvedUrl: (String) -> Unit,
     ) {
         if (!settings.checkDiscovery || source.exploreUrl.isNullOrBlank()) return
         val url = source.exploreKinds().firstOrNull { !it.url.isNullOrBlank() }?.url
@@ -608,7 +649,6 @@ class BookSourceCheckRepository(
                 bookSource = source,
                 url = url,
                 shouldBreak = { it > 0 },
-                onResponseUrl = onResolvedUrl,
             )
         } catch (error: Throwable) {
             stageStatuses[BookSourceCheckStage.Explore] = BookSourceCheckStatus.Failed
@@ -742,11 +782,27 @@ internal fun resolveProbePort(scheme: String?, port: Int): Int =
  * 单个书源校验失败后的分组判定。`null` 表示不额外标记分组
  * （`NoStackTraceException` 已经携带具体失效分组）。
  */
-internal fun checkFailureGroup(error: Throwable): String? = when (error) {
+internal fun checkFailureGroup(error: Throwable): String? = when (val cause = error.unwrapRhino()) {
     is TimeoutCancellationException -> GROUP_TIMEOUT
+    is NoStackTraceException -> null
     is ScriptException, is WrappedException -> GROUP_JS_INVALID
-    !is NoStackTraceException -> GROUP_SITE_INVALID
-    else -> null
+    else -> GROUP_SITE_INVALID
+}
+
+/**
+ * Rhino 会把 JS 里抛出的 Java 异常再包一层 [WrappedException]（[ScriptException] 还可能再包一层）。
+ * 只还原明确的业务信号，避免普通 JS 运行错误或网络异常被改判；否则校验时跳过人工验证等
+ * [NoStackTraceException] 会被误标成「js失效」。
+ */
+private fun Throwable.unwrapRhino(): Throwable {
+    if (this !is WrappedException && this !is ScriptException) return this
+    val wrapped = when (this) {
+        is WrappedException -> this
+        is ScriptException -> cause as? WrappedException
+        else -> null
+    } ?: return this
+    val inner = wrapped.wrappedException
+    return if (inner is NoStackTraceException || inner is TimeoutCancellationException) inner else this
 }
 
 /**

@@ -4,11 +4,25 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Transaction
+import io.legado.app.data.entities.BookSource
+import io.legado.app.domain.usecase.behaviorFingerprint
 import io.legado.app.data.entities.BookSourceCheckRecord
 import kotlinx.coroutines.flow.Flow
 
 @Dao
 interface BookSourceCheckRecordDao {
+    @Query("SELECT * FROM book_sources WHERE bookSourceUrl = :url")
+    suspend fun currentSource(url: String): BookSource?
+
+    @Transaction
+    suspend fun saveCurrent(record: BookSourceCheckRecord): Boolean {
+        val source = currentSource(record.sourceUrl) ?: return false
+        if (source.behaviorFingerprint() != record.sourceFingerprint) return false
+        upsert(record)
+        return true
+    }
+
     @Query("select * from book_source_check_records")
     fun flowAll(): Flow<List<BookSourceCheckRecord>>
 

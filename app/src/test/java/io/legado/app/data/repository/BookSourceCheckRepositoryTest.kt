@@ -61,6 +61,48 @@ class BookSourceCheckRepositoryTest {
         bookSourceRepository = BookSourceRepository(db.bookSourceDao)
     }
 
+    @Test
+    fun removalCancelsOnlyTheDeletedSource() = runBlocking {
+        val a = "https://a.example.com"
+        val b = "https://b.example.com"
+        db.bookSourceDao.insert(sampleSource(a), sampleSource(b))
+        val started = CompletableDeferred<Unit>()
+        val repository = BookSourceCheckRepository(
+            bookSourceRepository, FakeCheckSettingsGateway(), db.bookSourceCheckRecordDao,
+            observeSourceChanges = false,
+            sourceChecker = { source, _, _, _, _ ->
+                if (source.bookSourceUrl == a) {
+                    started.complete(Unit)
+                    kotlinx.coroutines.awaitCancellation()
+                }
+            },
+        )
+        withTimeout(10_000) {
+            val check = launch { repository.check(setOf(a, b), "test") }
+            started.await()
+            db.bookSourceDao.delete(a)
+            repository.clearResults(setOf(a))
+            check.join()
+        }
+        assertEquals(setOf(b), repository.state.value.results.keys)
+        assertEquals(1, repository.state.value.total)
+        assertEquals(1, repository.state.value.completed)
+    }
+
+    @Test
+    fun `deleting during validation never resurrects a result`() = runBlocking {
+        val url = "https://removed.example.com"
+        db.bookSourceDao.insert(sampleSource(url))
+        val repository = BookSourceCheckRepository(
+            bookSourceRepository, FakeCheckSettingsGateway(), db.bookSourceCheckRecordDao,
+            observeSourceChanges = false,
+            sourceChecker = { _, _, _, _, _ -> db.bookSourceDao.delete(url) },
+        )
+        repository.check(setOf(url), "test")
+        assertFalse(url in repository.state.value.results)
+        org.junit.Assert.assertNull(db.bookSourceCheckRecordDao.get(url))
+    }
+
     @After
     fun tearDown() {
         fixture.close()
