@@ -50,6 +50,9 @@ interface BookDao {
     @Query("SELECT * FROM books WHERE origin = :origin ORDER BY name COLLATE LOCALIZED, author COLLATE LOCALIZED")
     fun getByOrigin(origin: String): List<Book>
 
+    @Query("UPDATE books SET origin = :target, originName = :name WHERE origin = :old")
+    fun renameBookSource(old: String, target: String, name: String)
+
     @Query("UPDATE books SET disableReadRecord = :disabled WHERE bookUrl = :bookUrl")
     fun setReadRecordDisabled(bookUrl: String, disabled: Boolean)
 
