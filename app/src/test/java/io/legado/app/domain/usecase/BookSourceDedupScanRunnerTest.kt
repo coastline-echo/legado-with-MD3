@@ -50,6 +50,24 @@ class BookSourceDedupScanRunnerTest {
         runner = BookSourceDedupScanRunner(useCase, scanRepository)
     }
 
+    @Test
+    fun `cancel after checkpoint cannot relabel previous results`() = runBlocking {
+        val a = BookSource(bookSourceUrl = "https://a.org", bookSourceName = "a")
+        db.bookSourceDao.insert(a, a.copy(bookSourceUrl = "https://a.org/"))
+        runner.run(false)
+        db.bookSourceDao.update(a.copy(searchUrl = "/changed"))
+        try {
+            runner.run(false, onProgress = {
+                if (it.phase == BookSourceScanPhase.Finalizing) throw kotlinx.coroutines.CancellationException()
+            })
+            throw AssertionError("Expected cancellation")
+        } catch (_: kotlinx.coroutines.CancellationException) {
+            assertTrue(runner.loadPersisted()!!.hasCheckpoint)
+        }
+        runner.discardCheckpoint()
+        assertTrue(runner.loadPersisted()!!.isStale)
+    }
+
     @After
     fun tearDown() {
         fixture.close()
@@ -96,7 +114,9 @@ class BookSourceDedupScanRunnerTest {
         scanRepository.save(
             saved.copy(
                 status = BookSourceDedupScanRunner.STATUS_CANCELLED,
-                checkpointJson = """{"sourceSignature":"sig"}""",
+                checkpointJson = io.legado.app.data.repository.encodeBookSourceDedupScanJson {
+                    io.legado.app.utils.GSON.toJson(BookSourceScanCheckpoint("sig"), it)
+                },
             )
         )
         assertTrue(runner.loadPersisted()!!.hasCheckpoint)
@@ -113,7 +133,9 @@ class BookSourceDedupScanRunnerTest {
                 status = BookSourceDedupScanRunner.STATUS_CANCELLED,
                 algorithmVersion = SCAN_ALGORITHM_VERSION,
                 resultJson = null,
-                checkpointJson = """{"sourceSignature":"sig"}""",
+                checkpointJson = io.legado.app.data.repository.encodeBookSourceDedupScanJson {
+                    io.legado.app.utils.GSON.toJson(BookSourceScanCheckpoint("sig"), it)
+                },
             )
         )
         runner.discardCheckpoint()
@@ -136,7 +158,7 @@ class BookSourceDedupScanRunnerTest {
         val groups = runner.run(resumeFromCheckpoint = false)
         assertEquals(1, groups.size)
         val rawRecord = scanRepository.get()!!
-        val decodedJson = io.legado.app.data.repository.decodeBookSourceDedupScanJson(rawRecord.resultJson!!)
+        val decodedJson = io.legado.app.data.repository.decodeBookSourceDedupScanJson(rawRecord.resultJson!!) { it.readText() }
         assertFalse(decodedJson.contains("veryLargeJsPayload"))
 
         val coordinator = BookSourceDedupScanCoordinator(runner)
@@ -191,9 +213,28 @@ class BookSourceDedupScanRunnerTest {
         assertEquals(1, runner.loadPersistedSnapshot()!!.groups.size)
 
         val record = scanRepository.get()!!
-        scanRepository.save(record.copy(algorithmVersion = record.algorithmVersion - 1))
+        val oldVersion = record.algorithmVersion - 1
+        val checkpoint = """{"sourceSignature":"${record.sourceSignature}","algorithmVersion":$oldVersion}"""
+        scanRepository.save(record.copy(algorithmVersion = oldVersion, checkpointJson = checkpoint))
 
-        assertNull(runner.loadPersistedSnapshot())
-        assertNull(runner.loadPersisted())
+        val snapshot = runner.loadPersistedSnapshot()!!
+        assertTrue(snapshot.algorithmOutdated)
+        assertTrue(snapshot.groups.isEmpty())
+        assertFalse(snapshot.hasCheckpoint)
+        assertFalse(runner.loadPersisted()!!.isStale)
+
+        try {
+            runner.run(resumeFromCheckpoint = true, onProgress = {
+                throw kotlinx.coroutines.CancellationException("stop rescan")
+            })
+            org.junit.Assert.fail("Expected cancellation")
+        } catch (_: kotlinx.coroutines.CancellationException) {
+            val cancelled = scanRepository.get()!!
+            assertEquals(BookSourceDedupScanRunner.STATUS_CANCELLED, cancelled.status)
+            assertNull(cancelled.resultJson)
+            assertFalse(cancelled.checkpointJson == checkpoint)
+        }
+        assertEquals(1, runner.run(resumeFromCheckpoint = false).size)
+        assertFalse(runner.loadPersistedSnapshot()!!.algorithmOutdated)
     }
 }

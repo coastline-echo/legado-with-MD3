@@ -1,6 +1,10 @@
 package io.legado.app.feature.booksource.delete
 
-import android.annotation.SuppressLint
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -13,37 +17,37 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.ExpandLess
-import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.Immutable
-import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.platform.LocalDensity
+import io.legado.app.domain.usecase.CredentialMigrationDecision
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import io.legado.app.R
-import io.legado.app.domain.usecase.BookSourceDeleteExecutionOutcome
-import io.legado.app.domain.usecase.BookSourceDeleteImpactSummary
 import io.legado.app.domain.usecase.CookieMigrationDecision
 import io.legado.app.ui.theme.LegadoTheme
 import io.legado.app.ui.widget.components.SearchBar
 import io.legado.app.ui.widget.components.alert.AppAlertDialog
 import io.legado.app.ui.widget.components.button.PrimaryButton
 import io.legado.app.ui.widget.components.button.SecondaryButton
-import io.legado.app.ui.widget.components.button.series.SmallPlainButton
 import io.legado.app.ui.widget.components.card.GlassCard
 import io.legado.app.ui.widget.components.checkBox.CheckboxItem
 import io.legado.app.ui.widget.components.icon.AppIcon
@@ -51,110 +55,34 @@ import io.legado.app.ui.widget.components.lazylist.FastScrollLazyColumn
 import io.legado.app.ui.widget.components.menu.AppChoiceDropdown
 import io.legado.app.ui.widget.components.menu.AppChoiceOption
 import io.legado.app.ui.widget.components.modalBottomSheet.AppModalBottomSheet
+import io.legado.app.ui.widget.components.modalBottomSheet.SheetAction
 import io.legado.app.ui.widget.components.progressIndicator.AppCircularProgressIndicator
+import io.legado.app.ui.widget.components.progressIndicator.AppLinearProgressIndicator
 import io.legado.app.ui.widget.components.text.AppText
 import kotlinx.collections.immutable.ImmutableList
-import kotlinx.collections.immutable.ImmutableMap
-import kotlinx.collections.immutable.ImmutableSet
 import kotlinx.collections.immutable.persistentListOf
-import kotlinx.collections.immutable.persistentMapOf
 import kotlinx.collections.immutable.toImmutableList
-
-@Immutable
-data class BookSourceDeleteImpactItemUi(
-    val sourceUrl: String,
-    val sourceName: String,
-    val referencedBookCount: Int,
-    val cookieCount: Int,
-    val sharedCookieSourceCount: Int,
-    val explicitCacheCount: Int,
-    val unknownCacheCount: Int,
-    val fileCacheCount: Int = 0,
-    val fileCacheBytes: Long = 0L,
-) {
-    val hasImpact: Boolean
-        get() = referencedBookCount > 0 || cookieCount > 0 || explicitCacheCount > 0 || unknownCacheCount > 0
-}
-
-@Immutable
-data class BookSourceDeleteTargetOptionUi(
-    val sourceUrl: String,
-    val sourceName: String,
-)
-
-@Immutable
-data class BookSourceDeleteOutcomeUi(
-    val sourceUrl: String,
-    val targetUrl: String?,
-    val migratedSucceeded: Boolean,
-    val deleted: Boolean,
-    val failureReason: String? = null,
-    val conflictKeys: ImmutableList<String> = persistentListOf(),
-)
-
-@Stable
-data class BookSourceDeletePreviewState(
-    val sourceUrls: ImmutableSet<String>,
-    val items: ImmutableList<BookSourceDeleteImpactItemUi> = persistentListOf(),
-    val targetOptions: ImmutableList<BookSourceDeleteTargetOptionUi> = persistentListOf(),
-    val targetsBySource: ImmutableMap<String, String?> = persistentMapOf(),
-    val cookieDecision: CookieMigrationDecision = CookieMigrationDecision.Keep,
-    val overwriteDataConflicts: Boolean = false,
-    val deleteUnknownCache: Boolean = false,
-    val loading: Boolean = true,
-    val executing: Boolean = false,
-    val outcomes: ImmutableList<BookSourceDeleteOutcomeUi> = persistentListOf(),
-) {
-    val requiresMigration: Boolean
-        get() = items.any { it.hasImpact }
-
-    val canConfirmMigrate: Boolean
-        get() = !loading && !executing && items.isNotEmpty() &&
-            targetOptions.isNotEmpty() &&
-            items.filter { it.hasImpact }.all { !targetsBySource[it.sourceUrl].isNullOrBlank() }
-}
-
-/** 将领域删除影响摘要转为 UI 模型。 */
-fun BookSourceDeleteImpactSummary.toDeleteImpactItemUi(
-    sourceName: String,
-): BookSourceDeleteImpactItemUi = BookSourceDeleteImpactItemUi(
-    sourceUrl = sourceUrl,
-    sourceName = sourceName.ifBlank { sourceUrl },
-    referencedBookCount = referencedBookCount,
-    cookieCount = cookieUrls.size,
-    sharedCookieSourceCount = sharedCookieSourceUrls.size,
-    explicitCacheCount = sourceDataItems.size,
-    unknownCacheCount = unknownSourceDataItems.size,
-    fileCacheCount = fileCacheItems.size,
-    fileCacheBytes = fileCacheItems.sumOf { it.sizeBytes },
-)
-
-/** 将领域删除执行结果转为不可变 UI 模型。 */
-fun BookSourceDeleteExecutionOutcome.toUi(): BookSourceDeleteOutcomeUi = BookSourceDeleteOutcomeUi(
-    sourceUrl = sourceUrl,
-    targetUrl = targetUrl,
-    migratedSucceeded = migratedSucceeded,
-    deleted = deleted,
-    failureReason = failureReason,
-    conflictKeys = conflictKeys.toImmutableList(),
-)
 
 private sealed interface DeleteTargetPickerRequest {
     data object ForAll : DeleteTargetPickerRequest
+    data class ForBook(val match: BookSourceBookMatchUi) : DeleteTargetPickerRequest
     data class ForSource(val sourceUrl: String, val sourceName: String) : DeleteTargetPickerRequest
 }
 
 /**
- * 书源管理页与去重页共用的删除影响预览与结果弹窗：
+ * 去重页删除影响预览与结果弹窗：
  * - 无关联数据时提供轻量直接确认弹窗；
  * - 有关联书籍/Cookie/变量缓存时使用底部表单 + `FastScrollLazyColumn`（带滚动条）+
- *   折叠 0 关联项 + 底部固定操作栏 + 可搜索虚拟化目标选择器。
+ *   无关联书源只读核验面板 + 底部固定操作栏 + 可搜索虚拟化目标选择器。
  */
 @OptIn(ExperimentalMaterial3Api::class)
-@SuppressLint("ConfigurationScreenWidthHeight")
 @Composable
 fun BookSourceDeleteImpactDialog(
     state: BookSourceDeletePreviewState?,
+    onMatchBooks: () -> Unit,
+    onCancelMatching: () -> Unit,
+    onSelectBookTarget: (String, String) -> Unit,
+    onSetCredentials: (CredentialMigrationDecision) -> Unit,
     onDismissRequest: () -> Unit,
     onSelectTarget: (sourceUrl: String, targetUrl: String) -> Unit,
     onSelectTargetForAll: (targetUrl: String) -> Unit,
@@ -166,17 +94,22 @@ fun BookSourceDeleteImpactDialog(
     onRetryFailedDeletes: (() -> Unit)? = null,
     onDismissOutcomes: () -> Unit,
 ) {
-    if (state == null) return
-    val maxDialogHeight = LocalConfiguration.current.screenHeightDp.dp * 0.48f
-    val maxSheetHeight = LocalConfiguration.current.screenHeightDp.dp * 0.85f
+    val windowHeight = with(LocalDensity.current) { LocalWindowInfo.current.containerSize.height.toDp() }
+    val maxDialogHeight = windowHeight * 0.48f
+    val maxSheetHeight = windowHeight * 0.85f
 
-    if (state.outcomes.isNotEmpty()) {
+    // 结果弹窗与预览互斥；执行期间不可关闭，全部跑完后由调用方决定何时清空 state
+    if (state != null && state.outcomes.isNotEmpty()) {
         val hasFailed = state.outcomes.any { !it.deleted }
         val namesByUrl = remember(state.items) { state.items.associate { it.sourceUrl to it.sourceName } }
+        val deleted = state.outcomes.count { it.deleted }
+        val failed = state.outcomes.filterNot { it.deleted }.mapTo(hashSetOf()) { it.sourceUrl }
+        val rematch = state.targetsBySource.isNotEmpty() &&
+            state.items.any { it.referencedBookCount > 0 && it.sourceUrl in failed }
         AppAlertDialog(
             show = true,
             onDismissRequest = onDismissOutcomes,
-            title = stringResource(R.string.book_source_delete_outcomes_title),
+            title = stringResource(R.string.governance_result, deleted, state.outcomes.size - deleted),
             contentMaxHeight = maxDialogHeight,
             fixedContentHeight = state.outcomes.size > 6,
             content = {
@@ -202,159 +135,372 @@ fun BookSourceDeleteImpactDialog(
             },
             confirmText = stringResource(R.string.ok),
             onConfirm = onDismissOutcomes,
-            dismissText = stringResource(R.string.retry),
+            dismissText = stringResource(if (rematch) R.string.governance_rematch else R.string.retry),
             onDismiss = if (hasFailed && onRetryFailedDeletes != null) onRetryFailedDeletes else null,
         )
-        return
     }
 
-    if (state.loading) {
-        AppAlertDialog(
-            show = true,
-            onDismissRequest = onDismissRequest,
-            title = stringResource(R.string.book_source_delete_preview_title),
-            dismissible = false,
-            content = {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 12.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    AppCircularProgressIndicator()
-                    AppText(stringResource(R.string.book_source_delete_preview_loading))
+    // 轻量弹窗：分析中 → 零影响确认 → 执行期进度共用同一个弹窗就地切换，避免「关一个弹一个」；
+    // 只有分析出关联数据时才切换到下方底部表单（有风险场景才付这一次容器切换的代价）。
+    val lightweightState = state?.takeIf { it.outcomes.isEmpty() && (it.loading || !it.requiresMigration) }
+    if (lightweightState != null) {
+        val loading = lightweightState.loading
+        val executing = lightweightState.executing
+        val contentSlot: (@Composable () -> Unit)? = when {
+            loading -> {
+                {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        AppCircularProgressIndicator()
+                        AppText(stringResource(R.string.book_source_delete_preview_loading))
+                    }
                 }
-            },
-            dismissText = stringResource(R.string.cancel),
-            onDismiss = onDismissRequest,
-        )
-        return
-    }
-
-    if (!state.requiresMigration) {
+            }
+            executing && lightweightState.hasProgress -> {
+                {
+                    AppLinearProgressIndicator(
+                        modifier = Modifier.fillMaxWidth(),
+                        progress = lightweightState.progressFraction,
+                    )
+                }
+            }
+            else -> null
+        }
         AppAlertDialog(
             show = true,
             onDismissRequest = onDismissRequest,
-            title = stringResource(R.string.delete),
-            text = if (state.executing) stringResource(R.string.book_source_delete_executing)
-            else stringResource(R.string.sure_del),
-            dismissible = !state.executing,
+            title = stringResource(
+                if (loading) R.string.book_source_delete_preview_title else R.string.delete
+            ),
+            text = when {
+                loading -> null
+                executing && lightweightState.hasProgress -> stringResource(
+                    R.string.book_source_delete_progress,
+                    lightweightState.progressCurrent,
+                    lightweightState.progressTotal,
+                    lightweightState.progressSourceName,
+                )
+                executing -> stringResource(R.string.book_source_delete_executing)
+                else -> stringResource(
+                    R.string.book_source_delete_confirm_count,
+                    lightweightState.sourceUrls.size,
+                )
+            },
+            content = contentSlot,
+            // 分析中与执行中都不允许点遮罩/按返回关闭；分析中仍保留取消按钮，执行期连取消也不给
+            dismissible = !loading && !executing,
             confirmText = stringResource(R.string.ok),
-            confirmEnabled = !state.executing,
+            confirmEnabled = !loading && !executing,
             onConfirm = onConfirmDirectDelete,
             dismissText = stringResource(R.string.cancel),
-            onDismiss = if (state.executing) null else onDismissRequest,
+            onDismiss = if (executing) null else onDismissRequest,
         )
-        return
     }
 
+    // 有关联数据时使用底部表单：用 nullable data 重载，保证 state 变为 null 或进入结果态时
+    // 先播退场动画再卸载，避免 Mochi / Miuix / COUI 面板残留在宿主窗口上吞掉触摸。
+    val sheetState = state?.takeIf { !it.loading && it.outcomes.isEmpty() && it.requiresMigration }
+    var showUnimpactedViewer by rememberSaveable(sheetState?.sourceUrls) { mutableStateOf(false) }
+    var targetPickerRequest by remember(sheetState?.sourceUrls) {
+        mutableStateOf<DeleteTargetPickerRequest?>(null)
+    }
+
+    val unimpactedItems = remember(sheetState?.items) {
+        sheetState?.items?.filterNot { it.hasImpact }.orEmpty().toImmutableList()
+    }
+    val viewing = showUnimpactedViewer && sheetState?.executing == false && unimpactedItems.size > 1
+    val previewListState = rememberLazyListState()
+    val closeViewer = { showUnimpactedViewer = false }
+    AppModalBottomSheet(
+        data = sheetState,
+        onDismissRequest = {
+            if (viewing) closeViewer() else if (sheetState?.executing != true) onDismissRequest()
+        },
+        modifier = Modifier.heightIn(max = maxSheetHeight),
+        title = if (viewing) {
+            stringResource(R.string.book_source_delete_unimpacted_sheet_title, unimpactedItems.size)
+        } else {
+            stringResource(R.string.book_source_delete_preview_title)
+        },
+        startSheetAction = if (viewing) SheetAction(
+            icon = Icons.AutoMirrored.Filled.ArrowBack,
+            contentDescription = stringResource(R.string.back),
+            onClick = closeViewer,
+        ) else null,
+    ) { sheet ->
+        if (viewing) {
+            BackHandler(onBack = closeViewer)
+            UnimpactedViewerContent(items = unimpactedItems, maxSheetHeight = maxSheetHeight)
+        } else {
+            DeleteImpactSheetContent(
+                state = sheet,
+                onMatchBooks = onMatchBooks,
+                onCancelMatching = onCancelMatching,
+                onSetCredentials = onSetCredentials,
+                listState = previewListState,
+                maxSheetHeight = maxSheetHeight,
+                onOpenUnimpactedViewer = { showUnimpactedViewer = true },
+                onPickTarget = { targetPickerRequest = it },
+                onCookieDecisionChange = onCookieDecisionChange,
+                onOverwriteConflictsChange = onOverwriteConflictsChange,
+                onDeleteUnknownCacheChange = onDeleteUnknownCacheChange,
+                onConfirmDirectDelete = onConfirmDirectDelete,
+                onConfirmMigrateAndDelete = onConfirmMigrateAndDelete,
+                onDismissRequest = onDismissRequest,
+            )
+        }
+    }
+
+    val pickerState = sheetState
+    val pickerRequest = targetPickerRequest
+    if (pickerState != null && pickerRequest != null) {
+        val impactedItems = pickerState.items.filter { it.hasImpact }
+        val selectedUrl = when (pickerRequest) {
+            DeleteTargetPickerRequest.ForAll -> impactedItems
+                .map { pickerState.targetsBySource[it.sourceUrl] }
+                .distinct()
+                .singleOrNull()
+
+            is DeleteTargetPickerRequest.ForBook -> pickerRequest.match.targetUrl
+            is DeleteTargetPickerRequest.ForSource ->
+                pickerState.targetsBySource[pickerRequest.sourceUrl]
+        }
+        val pickerTitle = when (pickerRequest) {
+            DeleteTargetPickerRequest.ForAll -> stringResource(R.string.book_source_delete_target_all_label)
+            is DeleteTargetPickerRequest.ForBook -> pickerRequest.match.name
+            is DeleteTargetPickerRequest.ForSource -> pickerRequest.sourceName
+        }
+        DeleteTargetPickerDialog(
+            title = pickerTitle,
+            options = pickerState.targetOptions,
+            selectedUrl = selectedUrl,
+            onDismissRequest = { targetPickerRequest = null },
+            onSelect = { targetUrl ->
+                when (pickerRequest) {
+                    DeleteTargetPickerRequest.ForAll -> onSelectTargetForAll(targetUrl)
+                    is DeleteTargetPickerRequest.ForBook -> onSelectBookTarget(pickerRequest.match.bookUrl, targetUrl)
+                    is DeleteTargetPickerRequest.ForSource ->
+                        onSelectTarget(pickerRequest.sourceUrl, targetUrl)
+                }
+                targetPickerRequest = null
+            },
+        )
+    }
+}
+
+@Composable
+private fun DeleteImpactSheetContent(
+    listState: LazyListState,
+    state: BookSourceDeletePreviewState,
+    onMatchBooks: () -> Unit,
+    onCancelMatching: () -> Unit,
+    onSetCredentials: (CredentialMigrationDecision) -> Unit,
+    maxSheetHeight: Dp,
+    onOpenUnimpactedViewer: () -> Unit,
+    onPickTarget: (DeleteTargetPickerRequest) -> Unit,
+    onCookieDecisionChange: (CookieMigrationDecision) -> Unit,
+    onOverwriteConflictsChange: (Boolean) -> Unit,
+    onDeleteUnknownCacheChange: (Boolean) -> Unit,
+    onConfirmDirectDelete: () -> Unit,
+    onConfirmMigrateAndDelete: () -> Unit,
+    onDismissRequest: () -> Unit,
+) {
     val namesByTarget = remember(state.targetOptions) {
         state.targetOptions.associate { it.sourceUrl to it.sourceName }
     }
     val impactedItems = remember(state.items) { state.items.filter { it.hasImpact } }
-    val unimpactedItems = remember(state.items) { state.items.filterNot { it.hasImpact } }
-    var expandUnimpacted by remember(state.sourceUrls) { mutableStateOf(false) }
-    var targetPickerRequest by remember(state.sourceUrls) { mutableStateOf<DeleteTargetPickerRequest?>(null) }
-    val listState = rememberLazyListState()
+    val unimpactedCount = state.items.size - impactedItems.size
+    val bySource = remember(state.matches) { state.matches.groupBy { it.sourceUrl } }
+    var expandedSource by rememberSaveable(state.sourceUrls) { mutableStateOf<String?>(null) }
 
-    AppModalBottomSheet(
-        show = true,
-        onDismissRequest = { if (!state.executing) onDismissRequest() },
-        modifier = Modifier.heightIn(max = maxSheetHeight),
-        title = stringResource(R.string.book_source_delete_preview_title),
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(max = maxSheetHeight * 0.88f)
+            .navigationBarsPadding(),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(max = maxSheetHeight * 0.88f)
-                .navigationBarsPadding(),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            // 顶部风险总览与统一目标选择器
+        if (state.executing || state.matching) {
             Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp),
+                modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                AppText(
-                    text = stringResource(
-                        R.string.book_source_delete_overview_summary,
-                        state.items.size,
-                        impactedItems.size,
-                        unimpactedItems.size,
-                    ),
-                    style = LegadoTheme.typography.bodySmall,
-                    color = LegadoTheme.colorScheme.onSurfaceVariant,
-                )
-
-                if (state.executing) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        AppCircularProgressIndicator()
-                        AppText(
-                            text = stringResource(R.string.book_source_delete_executing),
-                            style = LegadoTheme.typography.bodyMedium,
-                        )
-                    }
-                }
-
-                if (state.targetOptions.isEmpty()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    AppCircularProgressIndicator()
                     AppText(
-                        text = stringResource(R.string.book_source_delete_no_target_hint),
+                        text = if (state.hasProgress) {
+                            stringResource(
+                                if (state.matching) R.string.governance_match_progress else R.string.book_source_delete_progress,
+                                state.progressCurrent,
+                                state.progressTotal,
+                                state.progressSourceName,
+                            )
+                        } else {
+                            stringResource(if (state.matching) R.string.governance_matching else R.string.book_source_delete_executing)
+                        },
+                        style = LegadoTheme.typography.bodyMedium,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (state.hasProgress) {
+                    AppLinearProgressIndicator(
+                        modifier = Modifier.fillMaxWidth(),
+                        progress = state.progressFraction,
+                    )
+                }
+            }
+            if (state.matching) {
+                SecondaryButton(
+                    text = stringResource(R.string.cancel),
+                    onClick = onCancelMatching,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            return@Column
+        }
+        // 中部虚拟化可滚动区（带侧边快速滚动条）
+        FastScrollLazyColumn(
+            state = listState,
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f, fill = false),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            item(key = "overview") {
+                // 顶部风险总览与统一目标选择器
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    AppText(
+                        text = stringResource(
+                            R.string.book_source_delete_overview_summary,
+                            state.items.size,
+                            impactedItems.size,
+                        ),
                         style = LegadoTheme.typography.bodySmall,
                         color = LegadoTheme.colorScheme.onSurfaceVariant,
                     )
-                } else if (impactedItems.size > 1) {
-                    val commonTarget = impactedItems
-                        .map { state.targetsBySource[it.sourceUrl] }
-                        .distinct()
-                        .singleOrNull()
-                    val allLabel = commonTarget?.let { namesByTarget[it] ?: it }
-                        ?: stringResource(R.string.book_source_delete_target_unselected)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        AppText(
-                            text = stringResource(R.string.book_source_delete_target_all_label),
-                            style = LegadoTheme.typography.labelLarge,
-                        )
-                        AppText(
-                            text = allLabel,
-                            style = LegadoTheme.typography.labelMedium,
-                            color = LegadoTheme.colorScheme.primary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                    AppText(
+                        text = stringResource(R.string.governance_direct_hint),
+                        style = LegadoTheme.typography.bodySmall,
+                    )
+                    if (unimpactedCount > 1) {
+                        Row(
                             modifier = Modifier
+                                .fillMaxWidth()
                                 .minimumInteractiveComponentSize()
-                                .clickable(enabled = !state.executing) {
-                                    targetPickerRequest = DeleteTargetPickerRequest.ForAll
-                                }
-                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                                .clickable(enabled = !state.executing, role = Role.Button) { onOpenUnimpactedViewer() }
+                                .padding(vertical = 4.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            AppText(
+                                text = stringResource(
+                                    R.string.book_source_delete_unimpacted_entry,
+                                    unimpactedCount,
+                                ),
+                                style = LegadoTheme.typography.bodySmall,
+                                color = if (state.executing) {
+                                    LegadoTheme.colorScheme.onSurfaceVariant
+                                } else {
+                                    LegadoTheme.colorScheme.primary
+                                },
+                            )
+                            AppIcon(
+                                imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                                contentDescription = null,
+                            )
+                        }
+                    }
+
+                    if (state.targetOptions.isNotEmpty() && impactedItems.any { it.referencedBookCount > 0 }) {
+                        SecondaryButton(
+                            text = stringResource(R.string.governance_match),
+                            onClick = onMatchBooks,
+                            modifier = Modifier.fillMaxWidth(),
                         )
+                        AppText(
+                            text = stringResource(R.string.governance_match_hint),
+                            style = LegadoTheme.typography.bodySmall,
+                        )
+                    }
+                    if (state.targetOptions.isEmpty()) {
+                        AppText(
+                            text = stringResource(R.string.book_source_delete_no_target_hint),
+                            style = LegadoTheme.typography.bodySmall,
+                            color = LegadoTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else if (impactedItems.size > 1) {
+                        val commonTarget = impactedItems
+                            .map { state.targetsBySource[it.sourceUrl] }
+                            .distinct()
+                            .singleOrNull()
+                        val allLabel = commonTarget?.let { namesByTarget[it] ?: it }
+                            ?: stringResource(R.string.book_source_delete_target_unselected)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            AppText(
+                                text = stringResource(R.string.book_source_delete_target_all_label),
+                                style = LegadoTheme.typography.labelLarge,
+                            )
+                            AppText(
+                                text = allLabel,
+                                style = LegadoTheme.typography.labelMedium,
+                                color = LegadoTheme.colorScheme.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .clickable(enabled = !state.executing) {
+                                        onPickTarget(DeleteTargetPickerRequest.ForAll)
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                            )
+                        }
+                    }
+                }
+
+            }
+            if (unimpactedCount == 1) {
+                item(key = "single-unimpacted") {
+                    val source = state.items.first { !it.hasImpact }
+                    GlassCard(containerColor = LegadoTheme.colorScheme.onSheetContent) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            AppText(
+                                text = stringResource(R.string.book_source_delete_unimpacted_sheet_title, 1),
+                                style = LegadoTheme.typography.labelMedium,
+                                color = LegadoTheme.colorScheme.onSurfaceVariant,
+                            )
+                            AppText(text = source.sourceName, style = LegadoTheme.typography.bodyMedium)
+                            AppText(
+                                text = source.sourceUrl,
+                                style = LegadoTheme.typography.bodySmall,
+                                color = LegadoTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                     }
                 }
             }
-
-            // 中部虚拟化可滚动区（带侧边快速滚动条）
-            FastScrollLazyColumn(
-                state = listState,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f, fill = false),
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                items(
-                    items = impactedItems,
-                    key = { "impact:${it.sourceUrl}" },
-                ) { item ->
+            impactedItems.forEach { item ->
+                val books = bySource[item.sourceUrl].orEmpty()
+                item(key = "impact:${item.sourceUrl}") {
                     DeleteImpactItemCard(
                         item = item,
                         targetLabel = state.targetsBySource[item.sourceUrl]
@@ -363,207 +509,282 @@ fun BookSourceDeleteImpactDialog(
                         hasTargets = state.targetOptions.isNotEmpty(),
                         executing = state.executing,
                         onPickTarget = {
-                            targetPickerRequest = DeleteTargetPickerRequest.ForSource(
-                                sourceUrl = item.sourceUrl,
-                                sourceName = item.sourceName,
+                            onPickTarget(
+                                DeleteTargetPickerRequest.ForSource(
+                                    sourceUrl = item.sourceUrl,
+                                    sourceName = item.sourceName,
+                                )
                             )
                         },
                     )
-                }
-
-                if (unimpactedItems.isNotEmpty()) {
-                    item(key = "unimpacted-header") {
-                        GlassCard(
-                            containerColor = LegadoTheme.colorScheme.onSheetContent,
-                            onClick = { expandUnimpacted = !expandUnimpacted },
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                AppText(
-                                    text = stringResource(
-                                        R.string.book_source_delete_unimpacted_collapsed,
-                                        unimpactedItems.size,
-                                    ),
-                                    style = LegadoTheme.typography.bodySmall,
-                                    color = LegadoTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                AppIcon(
-                                    imageVector = if (expandUnimpacted) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                                    contentDescription = stringResource(
-                                        if (expandUnimpacted) R.string.collapse else R.string.expand
-                                    ),
-                                )
-                            }
-                        }
+                    if (books.isNotEmpty()) {
+                        val action = if (expandedSource == item.sourceUrl) R.string.governance_hide_books else R.string.governance_show_books
+                        AppText(
+                            text = stringResource(action, books.count { it.targetUrl != null }, books.size),
+                            modifier = Modifier.fillMaxWidth().clickable(role = Role.Button) {
+                                expandedSource = item.sourceUrl.takeUnless { it == expandedSource }
+                            }.padding(12.dp),
+                            color = LegadoTheme.colorScheme.primary,
+                        )
                     }
-                    if (expandUnimpacted) {
-                        items(
-                            items = unimpactedItems,
-                            key = { "plain:${it.sourceUrl}" },
-                        ) { item ->
-                            DeleteImpactItemCard(
-                                item = item,
-                                targetLabel = null,
-                                hasTargets = false,
-                                executing = state.executing,
-                                onPickTarget = {},
+                }
+                if (expandedSource == item.sourceUrl) {
+                    items(books, key = { "book:${it.bookUrl}" }) { book ->
+                        val target = book.targetUrl
+                        val label = when {
+                            target == null -> stringResource(R.string.governance_unmatched)
+                            book.verified -> stringResource(R.string.governance_verified)
+                            else -> stringResource(R.string.governance_manual)
+                        }
+                        Column(
+                            Modifier.fillMaxWidth().clickable(role = Role.Button) {
+                                onPickTarget(DeleteTargetPickerRequest.ForBook(book))
+                            }.padding(12.dp)
+                        ) {
+                            AppText(text = listOf(book.name, book.author).filter { it.isNotBlank() }.joinToString(" · "))
+                            AppText(
+                                text = listOfNotNull(label, target?.let { namesByTarget[it] ?: it }).joinToString(" · "),
+                                style = LegadoTheme.typography.bodySmall,
+                                color = if (target == null) LegadoTheme.colorScheme.error else LegadoTheme.colorScheme.primary,
                             )
                         }
                     }
                 }
-
-                if (state.items.any { it.cookieCount > 0 }) {
-                    item(key = "cookie-strategy") {
-                        val cookieOptions = persistentListOf(
-                            AppChoiceOption(
-                                id = CookieMigrationDecision.Keep.name,
-                                label = stringResource(R.string.book_source_delete_cookie_keep),
-                            ),
-                            AppChoiceOption(
-                                id = CookieMigrationDecision.Copy.name,
-                                label = stringResource(R.string.book_source_delete_cookie_copy),
-                            ),
-                            AppChoiceOption(
-                                id = CookieMigrationDecision.Delete.name,
-                                label = stringResource(R.string.book_source_delete_cookie_delete),
-                            ),
+            }
+            if (state.items.any { it.hasCredentials }) {
+                item(key = "credentials") {
+                    Column(Modifier.fillMaxWidth()) {
+                        AppText(text = stringResource(R.string.governance_credentials_warning))
+                        CheckboxItem(
+                            title = stringResource(R.string.governance_delete_credentials),
+                            checked = state.credentialDecision == CredentialMigrationDecision.Delete,
+                            onCheckedChange = {
+                                onSetCredentials(if (it) CredentialMigrationDecision.Delete else CredentialMigrationDecision.Unspecified)
+                            },
                         )
-                        val selectedCookieLabel = when (state.cookieDecision) {
-                            CookieMigrationDecision.Copy -> stringResource(R.string.book_source_delete_cookie_copy)
-                            CookieMigrationDecision.Delete -> stringResource(R.string.book_source_delete_cookie_delete)
-                            CookieMigrationDecision.Keep,
-                            CookieMigrationDecision.Confirm -> stringResource(R.string.book_source_delete_cookie_keep)
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
+                        CheckboxItem(
+                            title = stringResource(R.string.governance_move_credentials),
+                            checked = state.credentialDecision == CredentialMigrationDecision.Move,
+                            enabled = state.canMoveAllCredentials,
+                            onCheckedChange = {
+                                onSetCredentials(if (it) CredentialMigrationDecision.Move else CredentialMigrationDecision.Unspecified)
+                            },
+                        )
+                    }
+                }
+            }
+
+            if (state.items.any { it.cookieCount > 0 }) {
+                item(key = "cookie-strategy") {
+                    val cookieOptions = persistentListOf(
+                        AppChoiceOption(
+                            id = CookieMigrationDecision.Keep.name,
+                            label = stringResource(R.string.book_source_delete_cookie_keep),
+                        ),
+                        AppChoiceOption(
+                            id = CookieMigrationDecision.Copy.name,
+                            label = stringResource(R.string.book_source_delete_cookie_copy),
+                        ),
+                        AppChoiceOption(
+                            id = CookieMigrationDecision.Delete.name,
+                            label = stringResource(R.string.book_source_delete_cookie_delete),
+                        ),
+                    )
+                    val selectedCookieLabel = when (state.cookieDecision) {
+                        CookieMigrationDecision.Copy -> stringResource(R.string.book_source_delete_cookie_copy)
+                        CookieMigrationDecision.Delete -> stringResource(R.string.book_source_delete_cookie_delete)
+                        CookieMigrationDecision.Keep,
+                        CookieMigrationDecision.Confirm -> stringResource(R.string.book_source_delete_cookie_keep)
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        AppText(
+                            text = stringResource(R.string.book_source_delete_cookie_strategy_label),
+                            style = LegadoTheme.typography.labelLarge,
+                        )
+                        AppChoiceDropdown(
+                            options = cookieOptions,
+                            selectedId = state.cookieDecision.name,
+                            onSelect = { id ->
+                                val next = CookieMigrationDecision.entries.firstOrNull { it.name == id }
+                                    ?: CookieMigrationDecision.Keep
+                                onCookieDecisionChange(next)
+                            },
+                            title = stringResource(R.string.book_source_delete_cookie_strategy_label),
+                            compact = true,
+                            enabled = !state.executing,
                         ) {
                             AppText(
-                                text = stringResource(R.string.book_source_delete_cookie_strategy_label),
-                                style = LegadoTheme.typography.labelLarge,
+                                text = selectedCookieLabel,
+                                style = LegadoTheme.typography.labelMedium,
+                                color = LegadoTheme.colorScheme.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .padding(horizontal = 8.dp, vertical = 6.dp),
                             )
-                            AppChoiceDropdown(
-                                options = cookieOptions,
-                                selectedId = state.cookieDecision.name,
-                                onSelect = { id ->
-                                    val next = CookieMigrationDecision.entries.firstOrNull { it.name == id }
-                                        ?: CookieMigrationDecision.Keep
-                                    onCookieDecisionChange(next)
-                                },
-                                title = stringResource(R.string.book_source_delete_cookie_strategy_label),
-                                compact = true,
-                                enabled = !state.executing,
-                            ) {
-                                AppText(
-                                    text = selectedCookieLabel,
-                                    style = LegadoTheme.typography.labelMedium,
-                                    color = LegadoTheme.colorScheme.primary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier
-                                        .minimumInteractiveComponentSize()
-                                        .padding(horizontal = 8.dp, vertical = 6.dp),
-                                )
-                            }
                         }
                     }
                 }
+            }
 
-                if (state.items.any { it.explicitCacheCount > 0 }) {
-                    item(key = "overwrite-conflicts") {
-                        CheckboxItem(
-                            title = stringResource(R.string.book_source_delete_overwrite_conflicts),
-                            checked = state.overwriteDataConflicts,
-                            enabled = !state.executing,
-                            onCheckedChange = onOverwriteConflictsChange,
-                        )
-                    }
-                }
-
-                if (state.items.any { it.unknownCacheCount > 0 }) {
-                    item(key = "delete-unknown-cache") {
-                        CheckboxItem(
-                            title = stringResource(R.string.book_source_delete_unknown_cache),
-                            checked = state.deleteUnknownCache,
-                            enabled = !state.executing,
-                            onCheckedChange = onDeleteUnknownCacheChange,
-                        )
-                    }
+            if (state.items.any { it.explicitCacheCount > 0 }) {
+                item(key = "overwrite-conflicts") {
+                    CheckboxItem(
+                        title = stringResource(R.string.book_source_delete_overwrite_conflicts),
+                        checked = state.overwriteDataConflicts,
+                        enabled = !state.executing,
+                        onCheckedChange = onOverwriteConflictsChange,
+                    )
                 }
             }
 
-            // 底部固定常驻操作栏：取消 / 直接删除 / 迁移并删除 随时一键可达
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+            if (state.items.any { it.unknownCacheCount > 0 }) {
+                item(key = "delete-unknown-cache") {
+                    CheckboxItem(
+                        title = stringResource(R.string.book_source_delete_unknown_cache),
+                        checked = state.deleteUnknownCache,
+                        enabled = !state.executing,
+                        onCheckedChange = onDeleteUnknownCacheChange,
+                    )
+                }
+            }
+        }
+
+        // 底部固定常驻操作栏：取消 / 直接删除 / 迁移并删除 随时一键可达
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
             ) {
-                Row(
+                Button(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End,
+                    onClick = onConfirmDirectDelete,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = LegadoTheme.colorScheme.errorContainer,
+                        contentColor = LegadoTheme.colorScheme.onErrorContainer,
+                    ),
                 ) {
-                    SmallPlainButton(
+                    AppText(
                         text = stringResource(R.string.book_source_delete_direct_action),
-                        enabled = !state.executing,
-                        onClick = onConfirmDirectDelete,
-                    )
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    SecondaryButton(
-                        text = stringResource(R.string.cancel),
-                        enabled = !state.executing,
-                        modifier = Modifier.weight(1f),
-                        onClick = onDismissRequest,
-                    )
-                    PrimaryButton(
-                        text = stringResource(R.string.book_source_delete_migrate_action),
-                        enabled = state.canConfirmMigrate,
-                        modifier = Modifier.weight(1f),
-                        onClick = onConfirmMigrateAndDelete,
+                        color = LegadoTheme.colorScheme.onErrorContainer,
                     )
                 }
             }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                SecondaryButton(
+                    text = stringResource(R.string.cancel),
+                    enabled = !state.executing,
+                    modifier = Modifier.weight(1f),
+                    onClick = onDismissRequest,
+                )
+                PrimaryButton(
+                    text = stringResource(R.string.book_source_delete_migrate_action),
+                    enabled = state.canConfirmMigrate,
+                    modifier = Modifier.weight(1f),
+                    onClick = onConfirmMigrateAndDelete,
+                )
+            }
         }
-    }
-
-    targetPickerRequest?.let { request ->
-        val selectedUrl = when (request) {
-            DeleteTargetPickerRequest.ForAll -> impactedItems
-                .map { state.targetsBySource[it.sourceUrl] }
-                .distinct()
-                .singleOrNull()
-            is DeleteTargetPickerRequest.ForSource -> state.targetsBySource[request.sourceUrl]
-        }
-        val title = when (request) {
-            DeleteTargetPickerRequest.ForAll -> stringResource(R.string.book_source_delete_target_all_label)
-            is DeleteTargetPickerRequest.ForSource -> request.sourceName
-        }
-        DeleteTargetPickerDialog(
-            title = title,
-            options = state.targetOptions,
-            selectedUrl = selectedUrl,
-            onDismissRequest = { targetPickerRequest = null },
-            onSelect = { targetUrl ->
-                when (request) {
-                    DeleteTargetPickerRequest.ForAll -> onSelectTargetForAll(targetUrl)
-                    is DeleteTargetPickerRequest.ForSource -> onSelectTarget(request.sourceUrl, targetUrl)
-                }
-                targetPickerRequest = null
-            },
-        )
     }
 }
+/** 无关联条目的只读核验面板：仅按名称/地址搜索抽查，不提供任何删除或迁移操作。 */
+@Composable
+private fun UnimpactedViewerContent(
+    items: ImmutableList<BookSourceDeleteImpactItemUi>,
+    maxSheetHeight: Dp,
+) {
+    var query by rememberSaveable { mutableStateOf("") }
+    val filtered = remember(items, query) {
+        val trimmed = query.trim()
+        if (trimmed.isBlank()) {
+            items
+        } else {
+            items.filter {
+                it.sourceName.contains(trimmed, ignoreCase = true) ||
+                    it.sourceUrl.contains(trimmed, ignoreCase = true)
+            }
+        }
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(max = maxSheetHeight * 0.88f)
+            .navigationBarsPadding(),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        if (items.size > 5) {
+            SearchBar(
+                query = query,
+                onQueryChange = { query = it },
+                onClear = { query = "" },
+                placeholder = stringResource(R.string.book_source_delete_unimpacted_search_hint),
+                autoFocus = false,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp),
+            )
+        }
+        if (filtered.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(120.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                AppText(
+                    text = stringResource(R.string.not_available),
+                    style = LegadoTheme.typography.bodyMedium,
+                    color = LegadoTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        } else {
+            FastScrollLazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f, fill = false),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                items(items = filtered, key = { it.sourceUrl }) { item ->
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 8.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        AppText(
+                            text = item.sourceName,
+                            style = LegadoTheme.typography.bodyMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        AppText(
+                            text = item.sourceUrl,
+                            style = LegadoTheme.typography.bodySmall,
+                            color = LegadoTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
 
 @Composable
 private fun DeleteOutcomeCard(
@@ -649,6 +870,13 @@ private fun DeleteImpactItemCard(
                 style = LegadoTheme.typography.bodySmall,
                 color = LegadoTheme.colorScheme.onSurfaceVariant,
             )
+            if (item.hasCredentials) {
+                AppText(
+                    text = stringResource(R.string.governance_has_credentials),
+                    style = LegadoTheme.typography.bodySmall,
+                    color = LegadoTheme.colorScheme.error,
+                )
+            }
             if (item.fileCacheCount > 0) {
                 AppText(
                     text = stringResource(
@@ -701,16 +929,15 @@ private fun DeleteImpactItemCard(
  * 可搜索的虚拟化目标书源选择器：
  * 替代原本会一次性组合数千项导致卡顿的非虚拟化 `AppChoiceDropdown`。
  */
-@SuppressLint("ConfigurationScreenWidthHeight")
 @Composable
-private fun DeleteTargetPickerDialog(
+internal fun DeleteTargetPickerDialog(
     title: String,
     options: ImmutableList<BookSourceDeleteTargetOptionUi>,
     selectedUrl: String?,
     onDismissRequest: () -> Unit,
     onSelect: (String) -> Unit,
 ) {
-    var query by remember { mutableStateOf("") }
+    var query by rememberSaveable { mutableStateOf("") }
     val filteredOptions = remember(options, query, selectedUrl) {
         val trimmed = query.trim()
         val matched = if (trimmed.isBlank()) {
@@ -730,7 +957,7 @@ private fun DeleteTargetPickerDialog(
             matched
         }
     }
-    val pickerHeight = LocalConfiguration.current.screenHeightDp.dp * 0.56f
+    val pickerHeight = with(LocalDensity.current) { LocalWindowInfo.current.containerSize.height.toDp() } * 0.56f
 
     AppAlertDialog(
         show = true,
@@ -778,7 +1005,7 @@ private fun DeleteTargetPickerDialog(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clickable { onSelect(option.sourceUrl) }
+                                    .selectable(selected = isSelected, role = Role.RadioButton) { onSelect(option.sourceUrl) }
                                     .padding(horizontal = 8.dp, vertical = 10.dp),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically,
@@ -823,6 +1050,11 @@ private fun DeleteTargetPickerDialog(
 
 @Composable
 private fun formatDeleteFailureReason(reason: String?): String = when {
+    reason == "retained" -> stringResource(R.string.book_source_dedup_retained_protected)
+    reason == "credentials_pending" -> stringResource(R.string.governance_credentials_warning)
+    reason == "unsafe_credentials" -> stringResource(R.string.governance_unsafe)
+    reason == "book_conflict" -> stringResource(R.string.governance_collision)
+    reason == "source_changed" -> stringResource(R.string.governance_changed)
     reason == null -> stringResource(R.string.unknown_error)
     reason == "missing_target" || reason == "invalid_target" ->
         stringResource(R.string.book_source_delete_missing_target)

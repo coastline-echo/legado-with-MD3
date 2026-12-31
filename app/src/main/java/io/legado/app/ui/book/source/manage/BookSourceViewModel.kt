@@ -3,20 +3,20 @@ package io.legado.app.ui.book.source.manage
 import android.app.Application
 import android.net.Uri
 import android.text.TextUtils
-import androidx.core.net.toUri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.google.gson.JsonParser
-import com.google.gson.Strictness
-import com.google.gson.stream.JsonReader
-import com.google.gson.stream.JsonToken
-import io.legado.app.constant.AppConst
-import io.legado.app.constant.AppPattern
 import io.legado.app.data.entities.BookSource
 import io.legado.app.data.entities.BookSourcePart
 import io.legado.app.data.repository.BookSourceGovernanceLocalState
 import io.legado.app.data.repository.BookSourceGovernancePreferencesRepository
-import io.legado.app.data.repository.BookSourceLocalReferenceRepository
+import io.legado.app.R
+import io.legado.app.utils.splitNotBlank
+import io.legado.app.data.repository.BookSourceImporter
+import io.legado.app.data.repository.ImportTargetChanged
+import io.legado.app.domain.usecase.BookSourceImportSession
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import io.legado.app.data.repository.BookSourceRepository
 import io.legado.app.data.repository.UploadRepository
 import io.legado.app.domain.gateway.BookSourceCheckFailure
@@ -26,36 +26,14 @@ import io.legado.app.domain.gateway.BookSourceCheckStatus
 import io.legado.app.domain.gateway.CheckSourceSettings
 import io.legado.app.domain.gateway.CheckSourceSettingsGateway
 import io.legado.app.domain.gateway.OtherSettingsGateway
-import io.legado.app.domain.usecase.BookSourceDeleteImpactUseCase
-import io.legado.app.domain.usecase.BookSourceImportDecision
 import io.legado.app.domain.usecase.BookSourceImportItemStatus
 import io.legado.app.domain.usecase.BookSourceSafeDeleteUseCase
-import io.legado.app.domain.usecase.CookieMigrationDecision
-import io.legado.app.domain.usecase.analyzeBookSourceImport
-import io.legado.app.feature.booksource.delete.BookSourceDeletePreviewState
-import io.legado.app.feature.booksource.delete.BookSourceDeleteTargetOptionUi
-import io.legado.app.feature.booksource.delete.toDeleteImpactItemUi
-import io.legado.app.feature.booksource.delete.toUi
-import io.legado.app.help.book.ContentProcessor
-import io.legado.app.help.http.decompressed
-import io.legado.app.help.http.newCallResponseBody
-import io.legado.app.help.http.okHttpClient
-import io.legado.app.help.source.SourceHelp
 import io.legado.app.service.hasPendingBookSourceCheckQueue
-import io.legado.app.ui.association.BOOK_SOURCE_IMPORT_CACHE_DIR
 import io.legado.app.utils.GSON
 import io.legado.app.utils.NetworkUtils
-import io.legado.app.utils.inputStream
-import io.legado.app.utils.isAbsUrl
-import io.legado.app.utils.isUri
-import io.legado.app.utils.splitNotBlank
-import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
-import java.io.Reader
-import java.io.StringReader
 import kotlinx.collections.immutable.toImmutableList
-import kotlinx.collections.immutable.toImmutableMap
 import kotlinx.collections.immutable.toImmutableSet
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -74,12 +52,11 @@ import kotlinx.coroutines.launch
 class BookSourceViewModel(
     private val application: Application,
     private val repository: BookSourceRepository,
-    private val localReferenceRepository: BookSourceLocalReferenceRepository,
+    private val importer: BookSourceImporter,
     private val uploadRepository: UploadRepository,
     private val otherSettingsGateway: OtherSettingsGateway,
     private val checkGateway: BookSourceCheckGateway,
     private val checkSettingsGateway: CheckSourceSettingsGateway,
-    private val deleteImpactUseCase: BookSourceDeleteImpactUseCase,
     private val safeDeleteUseCase: BookSourceSafeDeleteUseCase,
     private val governancePreferences: BookSourceGovernancePreferencesRepository? = null,
 ) : ViewModel() {
@@ -104,10 +81,12 @@ class BookSourceViewModel(
     private val enabledOverrides = MutableStateFlow<Map<String, Boolean>>(emptyMap())
     private val importState =
         MutableStateFlow<BookSourceImportUiState>(BookSourceImportUiState.Idle)
-    private val deletePreview = MutableStateFlow<BookSourceDeletePreviewState?>(null)
-    private var prepareDeleteJob: Job? = null
+    private val deleting = MutableStateFlow(false)
     private var importJob: Job? = null
-    private var saveImportJob: Job? = null
+    private var importSession: BookSourceImportSession? = null
+    private var importGeneration = 0L
+    private var externalInput: String? = null
+    private var pendingEdits = mutableMapOf<Int, BookSource>()
     private val _effects = MutableSharedFlow<BookSourceEffect>(extraBufferCapacity = 16)
     val effects = _effects.asSharedFlow()
 
@@ -243,7 +222,7 @@ class BookSourceViewModel(
         importState,
         checkGateway.state,
         checkSettingsGateway.settings,
-        deletePreview,
+        deleting,
     ) { state, importing, check, settings, deleteState ->
         state.copy(
             items = state.items.map { item ->
@@ -271,7 +250,7 @@ class BookSourceViewModel(
                 checkCategory = settings.checkCategory,
                 checkContent = settings.checkContent,
             ),
-            deletePreview = deleteState,
+            deleting = deleteState,
         )
     }
 
@@ -287,6 +266,7 @@ class BookSourceViewModel(
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), BookSourceUiState())
 
     fun onIntent(intent: BookSourceIntent) {
+        if ((importState.value as? BookSourceImportUiState.Success)?.saving == true) return
         when (intent) {
             is BookSourceIntent.SetSearchMode -> {
                 isSearchMode.value = intent.enabled
@@ -324,39 +304,7 @@ class BookSourceViewModel(
             }
 
             is BookSourceIntent.SetExploreEnabled -> updateExplore(intent.ids, intent.enabled)
-            is BookSourceIntent.PrepareDelete -> prepareDelete(intent.ids)
-            BookSourceIntent.CancelDelete -> {
-                if (deletePreview.value?.executing == true) return
-                prepareDeleteJob?.cancel()
-                prepareDeleteJob = null
-                deletePreview.value = null
-            }
-            is BookSourceIntent.SelectDeleteTarget -> deletePreview.update { state ->
-                state?.copy(
-                    targetsBySource = (state.targetsBySource + (intent.sourceUrl to intent.targetUrl))
-                        .toImmutableMap(),
-                )
-            }
-            is BookSourceIntent.SelectDeleteTargetForAll -> deletePreview.update { state ->
-                state?.copy(
-                    targetsBySource = state.items
-                        .associate { it.sourceUrl to intent.targetUrl }
-                        .toImmutableMap(),
-                )
-            }
-            is BookSourceIntent.SetDeleteCookieDecision -> deletePreview.update { state ->
-                state?.copy(cookieDecision = intent.decision)
-            }
-            is BookSourceIntent.SetDeleteOverwriteConflicts -> deletePreview.update { state ->
-                state?.copy(overwriteDataConflicts = intent.overwrite)
-            }
-            is BookSourceIntent.SetDeleteUnknownCache -> deletePreview.update { state ->
-                state?.copy(deleteUnknownCache = intent.delete)
-            }
-            BookSourceIntent.ConfirmDirectDelete -> executeDirectDelete()
-            BookSourceIntent.ConfirmMigrateAndDelete -> executeMigrateAndDelete()
-            BookSourceIntent.RetryFailedDeletes -> retryFailedDeletes()
-            BookSourceIntent.DismissDeleteOutcomes -> deletePreview.value = null
+            is BookSourceIntent.Delete -> deleteSources(intent.ids)
             is BookSourceIntent.MoveToEdge -> moveToEdge(intent.ids, intent.toTop)
             is BookSourceIntent.MoveItem -> moveItem(intent.from, intent.to)
             BookSourceIntent.SaveSortOrder -> saveSortOrder()
@@ -394,19 +342,29 @@ class BookSourceViewModel(
                     governancePreferences?.clearPendingCheckQueue()
                 }
             }
-            is BookSourceIntent.Import -> importSources(intent.input)
+            is BookSourceIntent.Import -> importSources(intent.input, intent.external)
+            is BookSourceIntent.EditImportItem -> {
+                val state = importState.value as? BookSourceImportUiState.Success ?: return
+                val item = state.items.firstOrNull { it.originalIndex == intent.originalIndex } ?: return
+                val source = pendingEdits[intent.originalIndex] ?: item.data.copySource()
+                importState.value = state.copy(editor = BookSourceImportEditor(intent.originalIndex, source))
+            }
+            BookSourceIntent.DiscardImportEdit -> {
+                val state = importState.value as? BookSourceImportUiState.Success ?: return
+                importState.value = state.copy(editor = null)
+            }
             is BookSourceIntent.Export -> exportSources(intent.uri, intent.ids)
             is BookSourceIntent.Upload -> uploadSources(intent.ids)
             is BookSourceIntent.ToggleImportItem -> updateImportItems { items ->
-                toggleBookSourceImportItem(items, intent.index)
+                toggleBookSourceImportItem(items, items.indexOfFirst { it.originalIndex == intent.index })
             }
 
             is BookSourceIntent.ToggleImportAll -> updateImportItems { items ->
-                toggleAllBookSourceImportItems(items, intent.selected)
+                toggleAllBookSourceImportItems(items, intent.selected, intent.filter, intent.query)
             }
 
             is BookSourceIntent.SetImportDecision -> updateImportItems { items ->
-                setBookSourceImportDecision(items, intent.index, intent.decision)
+                setBookSourceImportDecision(items, items.indexOfFirst { it.originalIndex == intent.index }, intent.decision)
             }
 
             is BookSourceIntent.SetImportDecisionForAll -> updateImportItems { items ->
@@ -436,110 +394,30 @@ class BookSourceViewModel(
                 )
             }
 
-            BookSourceIntent.CancelImport -> {
-                importJob?.cancel()
-                importJob = null
-                val previousSource = (importState.value as? BookSourceImportUiState.Success)?.source
-                deleteImportTempFileIfOwned(previousSource)
-                importState.value = BookSourceImportUiState.Idle
-            }
+            BookSourceIntent.CancelImport -> closeImport()
             BookSourceIntent.SaveImportedSources -> saveImportedSources()
         }
     }
 
-    private fun prepareDelete(ids: Set<String>) {
-        if (ids.isEmpty()) return
-        prepareDeleteJob?.cancel()
-        val sourceIds = ids.toImmutableSet()
-        deletePreview.value = BookSourceDeletePreviewState(sourceUrls = sourceIds, loading = true)
-        prepareDeleteJob = launch {
-            val namesByUrl = repository.getAllPart().associate { it.bookSourceUrl to it.bookSourceName }
-            val impacts = deleteImpactUseCase.analyze(sourceIds)
-            val targets = deleteImpactUseCase.listAvailableTargets(sourceIds)
-            val defaultTarget = targets.firstOrNull()?.bookSourceUrl
-            deletePreview.update { current ->
-                if (current == null || !current.loading || current.sourceUrls != sourceIds) {
-                    current
-                } else {
-                    BookSourceDeletePreviewState(
-                        sourceUrls = sourceIds,
-                        items = impacts.map { it.toDeleteImpactItemUi(namesByUrl[it.sourceUrl].orEmpty()) }
-                            .toImmutableList(),
-                        targetOptions = targets.map {
-                            BookSourceDeleteTargetOptionUi(it.bookSourceUrl, it.bookSourceName)
-                        }.toImmutableList(),
-                        targetsBySource = impacts.associate { it.sourceUrl to defaultTarget }.toImmutableMap(),
-                        loading = false,
-                    )
-                }
-            }
-        }
-    }
-
-    private fun executeDirectDelete() {
-        val state = deletePreview.value ?: return
-        if (state.executing) return
-        deletePreview.update { it?.copy(executing = true) }
+    private fun deleteSources(ids: Set<String>) {
+        if (ids.isEmpty() || !deleting.compareAndSet(false, true)) return
         launch {
             try {
-                val outcomes = safeDeleteUseCase.deleteDirect(state.sourceUrls)
-                val deleted = outcomes.filter { it.deleted }.mapTo(hashSetOf()) { it.sourceUrl }
+                val results = safeDeleteUseCase.deleteDirect(ids)
+                val deleted = results.filter { it.deleted }.mapTo(hashSetOf()) { it.sourceUrl }
+                val retained = results.count { it.failureReason == "retained" }
                 selectedIds.update { it - deleted }
-                if (outcomes.all { it.deleted }) {
-                    deletePreview.value = null
-                } else {
-                    deletePreview.update {
-                        it?.copy(executing = false, outcomes = outcomes.map { o -> o.toUi() }.toImmutableList())
-                    }
-                }
-            } catch (error: Throwable) {
-                deletePreview.update { it?.copy(executing = false) }
-                _effects.tryEmit(
-                    BookSourceEffect.ShowSnackbar(
-                        error.localizedMessage ?: application.getString(io.legado.app.R.string.error)
-                    )
-                )
+                _effects.emit(BookSourceEffect.ShowSnackbar(application.getString(
+                    io.legado.app.R.string.source_direct_delete_result, deleted.size, retained, ids.size - deleted.size - retained
+                )))
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                _effects.emit(BookSourceEffect.ShowSnackbar(error.localizedMessage ?: application.getString(io.legado.app.R.string.error)))
+            } finally {
+                deleting.value = false
             }
         }
-    }
-
-    private fun executeMigrateAndDelete() {
-        val state = deletePreview.value ?: return
-        if (state.executing) return
-        deletePreview.update { it?.copy(executing = true) }
-        launch {
-            try {
-                val outcomes = safeDeleteUseCase.migrateAndDelete(
-                    sourceUrls = state.sourceUrls,
-                    targetsBySource = state.targetsBySource,
-                    cookieDecision = state.cookieDecision,
-                    overwriteDataConflicts = state.overwriteDataConflicts,
-                    deleteUnknownCache = state.deleteUnknownCache,
-                )
-                val deleted = outcomes.filter { it.deleted }.mapTo(hashSetOf()) { it.sourceUrl }
-                selectedIds.update { it - deleted }
-                deletePreview.update {
-                    it?.copy(executing = false, outcomes = outcomes.map { o -> o.toUi() }.toImmutableList())
-                }
-            } catch (error: Throwable) {
-                deletePreview.update { it?.copy(executing = false) }
-                _effects.tryEmit(
-                    BookSourceEffect.ShowSnackbar(
-                        error.localizedMessage ?: application.getString(io.legado.app.R.string.error)
-                    )
-                )
-            }
-        }
-    }
-
-    private fun retryFailedDeletes() {
-        val preview = deletePreview.value ?: return
-        val failedUrls = preview.outcomes.filterNot { it.deleted }.mapTo(hashSetOf()) { it.sourceUrl }
-        if (failedUrls.isEmpty()) {
-            deletePreview.value = null
-            return
-        }
-        prepareDelete(failedUrls)
     }
 
     private fun launch(block: suspend () -> Unit) =
@@ -641,110 +519,57 @@ class BookSourceViewModel(
             items.subList(positions.min(), positions.max() + 1).map { it.id }.toSet()
     }
 
-    private fun importSources(input: String) {
+    private fun closeImport() {
+        importGeneration++
         importJob?.cancel()
-        importState.value = BookSourceImportUiState.Loading(BookSourceImportLoadingStage.Parsing)
-        importJob = launch {
-            runCatching {
-                val sources = when {
-                    input.isAbsUrl() -> {
-                        okHttpClient.newCallResponseBody {
-                            if (input.endsWith("#requestWithoutUA")) {
-                                url(input.substringBeforeLast("#requestWithoutUA"))
-                                header(AppConst.UA_NAME, "null")
-                            } else {
-                                url(input)
-                            }
-                        }.decompressed().byteStream().bufferedReader().use { reader ->
-                            parseImportSources(reader)
-                        }
-                    }
+        importJob = null
+        importSession = null
+        pendingEdits.clear()
+        importState.value = if (externalInput != null) {
+            BookSourceImportUiState.Finished
+        } else BookSourceImportUiState.Idle
+    }
 
-                    input.isUri() -> {
-                        input.toUri().inputStream(application).getOrThrow()
-                            .bufferedReader()
-                            .use { reader ->
-                                parseImportSources(reader)
-                            }
-                    }
-
-                    else -> StringReader(input).use { reader ->
-                        parseImportSources(reader)
-                    }
+    private fun importSources(input: String, external: Boolean) {
+        if (external && externalInput == input) return
+        externalInput = if (external) input else null
+        importJob?.cancel()
+        importSession = null
+        pendingEdits.clear()
+        val generation = ++importGeneration
+        importState.value = BookSourceImportUiState.Loading()
+        importJob = viewModelScope.launch {
+            try {
+                val sources = try {
+                    importer.read(input)
+                } finally {
+                    // 解析后会话独立持有数据，取消或读取失败时也释放本次关联入口的私有副本。
+                    withContext(NonCancellable) { importer.cleanUp(input) }
                 }
+                if (generation != importGeneration) return@launch
                 importState.value = BookSourceImportUiState.Loading(BookSourceImportLoadingStage.Analyzing)
-                val existingSources = repository.getAll()
-                val localReferences = localReferenceRepository.loadReferenceSummaries(
-                    existingSources.map { it.bookSourceUrl }
-                )
-                val analysis = analyzeBookSourceImport(
-                    incoming = sources,
-                    existingSources = existingSources,
-                    localReferences = localReferences,
-                )
+                val session = importer.open(sources)
+                val items = withContext(Dispatchers.Default) { buildBookSourceImportWrappers(session.analysis()) }
+                if (generation != importGeneration) return@launch
                 val settings = otherSettingsGateway.currentSettings
-                BookSourceImportUiState.Success(
+                importSession = session
+                importState.value = BookSourceImportUiState.Success(
                     source = input,
-                    items = buildBookSourceImportWrappers(analysis),
+                    sessionId = generation,
+                    items = items,
                     keepOriginalName = settings.importKeepName,
                     keepOriginalGroup = settings.importKeepGroup,
                     keepOriginalEnable = settings.importKeepEnable,
                 )
-            }.onSuccess { importState.value = it }
-                .onFailure { error ->
-                    deleteImportTempFileIfOwned(input)
-                    importState.value = BookSourceImportUiState.Error(
-                        formatBookSourceImportError(application, error)
-                    )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                if (generation == importGeneration) {
+                    importState.value = BookSourceImportUiState.Error(formatBookSourceImportError(application, error))
                 }
-        }
-    }
-
-    private fun deleteImportTempFileIfOwned(input: String?) {
-        if (input.isNullOrBlank() || !input.startsWith("file://")) return
-        runCatching {
-            val file = File(input.toUri().path ?: return@runCatching)
-            val cacheDir = File(application.cacheDir, BOOK_SOURCE_IMPORT_CACHE_DIR).canonicalFile
-            val targetFile = file.canonicalFile
-            if (targetFile.parentFile == cacheDir && targetFile.isFile) {
-                targetFile.delete()
             }
         }
     }
-
-    /**
-     * 读取一份导入数据。`reader` 由调用方负责关闭；`sourceUrls` 清单会继续远程拉取并递归解析。
-     */
-    private suspend fun parseImportSources(reader: Reader): List<BookSource> {
-        val document = try {
-            parseBookSourceImport(reader)
-        } catch (e: BookSourceImportFormatException) {
-            // 解析异常来自 Gson，原文是英文；统一换成可本地化的格式错误提示。
-            throw IllegalStateException(
-                application.getString(io.legado.app.R.string.invalid_format), e
-            )
-        }
-        val sources = when (document) {
-            is BookSourceImportDocument.Sources -> document.sources
-            is BookSourceImportDocument.RemoteUrls -> document.urls.flatMap { readRemoteSources(it) }
-        }
-        require(sources.isNotEmpty()) {
-            application.getString(io.legado.app.R.string.book_source_invalid_source)
-        }
-        return sources
-    }
-
-    private suspend fun readRemoteSources(sourceUrl: String): List<BookSource> =
-        okHttpClient.newCallResponseBody {
-            if (sourceUrl.endsWith("#requestWithoutUA")) {
-                url(sourceUrl.substringBeforeLast("#requestWithoutUA"))
-                header(AppConst.UA_NAME, "null")
-            } else {
-                url(sourceUrl)
-            }
-        }.decompressed().byteStream().bufferedReader().use { streamReader ->
-            parseImportSources(streamReader)
-        }
 
     private fun updateImportItems(
         transform: (List<BookSourceImportItemUi>) -> kotlinx.collections.immutable.ImmutableList<BookSourceImportItemUi>,
@@ -757,48 +582,53 @@ class BookSourceViewModel(
         )
     }
 
+    /** 返回列表立即关闭编辑器；同一会话内串行增量计算，避免过期结果覆盖后续输入。 */
     private fun updateAndReanalyzeImportItem(index: Int, updatedSource: BookSource) {
         val state = importState.value as? BookSourceImportUiState.Success ?: return
-        val editedOriginalIndex = state.items.getOrNull(index)?.originalIndex ?: return
-        importJob?.cancel()
-        importJob = launch {
-            val previousByOrig = state.items.associateBy { it.originalIndex }
-            val incomingInOriginalOrder = state.items
-                .sortedBy { it.originalIndex }
-                .map { item ->
-                    if (item.originalIndex == editedOriginalIndex) updatedSource else item.data
-                }
-            val existingSources = repository.getAll()
-            val localReferences = localReferenceRepository.loadReferenceSummaries(
-                existingSources.map { it.bookSourceUrl }
-            )
-            val analysis = analyzeBookSourceImport(
-                incoming = incomingInOriginalOrder,
-                existingSources = existingSources,
-                localReferences = localReferences,
-            )
-            val reanalyzed = buildBookSourceImportWrappers(analysis).map { fresh ->
-                if (fresh.originalIndex == editedOriginalIndex || !fresh.isSelectable) {
-                    fresh
-                } else {
-                    val prev = previousByOrig[fresh.originalIndex]
-                    if (prev != null && prev.status == fresh.status) {
-                        fresh.copy(isSelected = prev.isSelected, decision = prev.decision)
-                    } else {
-                        fresh
+        val session = importSession ?: return
+        if (state.editor?.originalIndex != index) return
+        importState.value = state.copy(editor = null, reanalyzing = true, inlineError = null)
+        pendingEdits[index] = updatedSource
+        if (importJob?.isActive == true) return
+        importJob = viewModelScope.launch {
+            while (pendingEdits.isNotEmpty() && importSession === session) {
+                val (id, source) = pendingEdits.entries.first()
+                try {
+                    val analysis = withContext(Dispatchers.Default) {
+                        session.edit(id, source)
+                        session.analysis()
                     }
-                }
-            }.toImmutableList()
-            importState.update { current ->
-                val live = current as? BookSourceImportUiState.Success
-                if (live == null || live.source != state.source) {
-                    current
-                } else {
-                    live.copy(
-                        items = reanalyzed,
-                        version = live.version + 1,
-                        inlineError = null,
-                    )
+                    // 计算期间仍可操作列表。若用户改了选择，基于最新选择重新合并。
+                    while (importSession === session) {
+                        val before = importState.value as? BookSourceImportUiState.Success ?: return@launch
+                        val items = withContext(Dispatchers.Default) { reconcileImportItems(analysis, before.items, id) }
+                        val current = importState.value as? BookSourceImportUiState.Success ?: return@launch
+                        if (current.items !== before.items) continue
+                        if (pendingEdits[id] === source) pendingEdits.remove(id)
+                        importState.value = current.copy(
+                            items = items,
+                            version = current.version + 1,
+                            reanalyzing = pendingEdits.isNotEmpty(),
+                        )
+                        break
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    val current = importState.value as? BookSourceImportUiState.Success ?: return@launch
+                    if (importSession === session) {
+                        // 恢复已展示的条目，避免失败的编辑留在会话索引中或阻塞后续保存。
+                        val previous = current.items.first { it.originalIndex == id }.data.copySource()
+                        withContext(Dispatchers.Default) { session.edit(id, previous) }
+                        if (importSession !== session) return@launch
+                        val latest = importState.value as? BookSourceImportUiState.Success ?: return@launch
+                        if (pendingEdits[id] === source) pendingEdits.remove(id)
+                        importState.value = latest.copy(
+                            reanalyzing = pendingEdits.isNotEmpty(),
+                            inlineError = formatBookSourceImportError(application, error),
+                            editor = latest.editor ?: BookSourceImportEditor(id, pendingEdits[id] ?: source),
+                        )
+                    }
                 }
             }
         }
@@ -834,58 +664,66 @@ class BookSourceViewModel(
 
     private fun saveImportedSources() {
         val state = importState.value as? BookSourceImportUiState.Success ?: return
-        if (saveImportJob?.isActive == true) return
-        saveImportJob = launch {
-            when (val plan = prepareBookSourcesForSave(state)) {
-                is BookSourceSavePlan.DuplicateTargetUrls -> {
-                    importState.update { current ->
-                        (current as? BookSourceImportUiState.Success)?.copy(
-                            inlineError = application.getString(
-                                io.legado.app.R.string.import_conflict_duplicate_target
-                            )
-                        ) ?: current
-                    }
-                }
-
-                BookSourceSavePlan.InvalidTargetUrls -> {
-                    importState.update { current ->
-                        (current as? BookSourceImportUiState.Success)?.copy(
-                            inlineError = application.getString(
-                                io.legado.app.R.string.import_status_invalid_url
-                            )
-                        ) ?: current
-                    }
-                }
-
-                is BookSourceSavePlan.Ready -> {
-                    runCatching {
-                        SourceHelp.insertBookSource(*plan.sources.toTypedArray())
-                        ContentProcessor.upReplaceRules()
-                        checkGateway.refreshExpiration(plan.sources.mapTo(hashSetOf()) { it.bookSourceUrl })
-                    }.onSuccess {
-                        deleteImportTempFileIfOwned(state.source)
-                        importState.value = BookSourceImportUiState.Idle
-                        _effects.tryEmit(BookSourceEffect.ImportFinished)
-                        _effects.tryEmit(
-                            BookSourceEffect.ShowSnackbar(
-                                application.getString(
-                                    io.legado.app.R.string.book_source_import_summary,
-                                    plan.newCount,
-                                    plan.updateCount,
-                                    plan.keepBothCount,
-                                    plan.skippedCount,
-                                )
-                            )
+        val session = importSession ?: return
+        if (state.reanalyzing || state.saving || state.editor != null || pendingEdits.isNotEmpty()) return
+        importState.value = state.copy(saving = true, inlineError = null)
+        viewModelScope.launch {
+            try {
+                when (val plan = withContext(Dispatchers.Default) { prepareBookSourcesForSave(state) }) {
+                    is BookSourceSavePlan.DuplicateTargetUrls -> importState.value = state.copy(
+                        inlineError = application.getString(R.string.import_conflict_duplicate_target),
+                    )
+                    BookSourceSavePlan.InvalidTargetUrls -> importState.value = state.copy(
+                        inlineError = application.getString(R.string.import_status_invalid_url),
+                    )
+                    is BookSourceSavePlan.Ready -> {
+                        val receipt = importer.save(session, plan.sources)
+                        val rejected = plan.sources.size - receipt.saved.size
+                        val kept = plan.keepBothUrls.count { it in receipt.saved }
+                        val updates = receipt.saved.count { session.containsLocal(it) }
+                        val summary = application.getString(
+                            R.string.book_source_import_summary,
+                            receipt.saved.size - updates - kept, updates, kept, plan.skippedCount + rejected,
                         )
-                    }.onFailure { error ->
-                        importState.update { current ->
-                            (current as? BookSourceImportUiState.Success)?.copy(
-                                inlineError = error.localizedMessage
-                                    ?: application.getString(io.legado.app.R.string.book_source_import_failed)
-                            ) ?: current
+                        val message = buildString {
+                            append(summary)
+                            if (rejected > 0) appendLine().append(
+                                application.getString(R.string.book_source_import_rejected, rejected)
+                            )
+                            if (receipt.refreshFailed) appendLine().append(
+                                application.getString(R.string.book_source_import_refresh_failed)
+                            )
                         }
+                        if (receipt.saved.isEmpty()) {
+                            importState.value = state.copy(inlineError = message)
+                            return@launch
+                        }
+                        closeImport()
+                        _effects.tryEmit(BookSourceEffect.ShowSnackbar(message))
                     }
                 }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: ImportTargetChanged) {
+                try {
+                    val incoming = state.items.sortedBy { it.originalIndex }.map { it.data.copySource() }
+                    val refreshed = importer.open(incoming)
+                    val items = withContext(Dispatchers.Default) {
+                        buildBookSourceImportWrappers(refreshed.analysis())
+                    }
+                    importSession = refreshed
+                    importState.value = state.copy(
+                        items = items,
+                        version = state.version + 1,
+                        inlineError = application.getString(R.string.book_source_import_targets_changed),
+                    )
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    importState.value = state.copy(inlineError = formatBookSourceImportError(application, error))
+                }
+            } catch (error: Exception) {
+                importState.value = state.copy(inlineError = formatBookSourceImportError(application, error))
             }
         }
     }
@@ -952,76 +790,6 @@ internal fun formatBookSourceImportError(application: Application, error: Throwa
     is IOException -> application.getString(io.legado.app.R.string.book_source_import_error_io)
     else -> error.localizedMessage?.takeIf(String::isNotBlank)
         ?: application.getString(io.legado.app.R.string.book_source_import_failed)
-}
-
-/** 导入数据的顶层形态。 */
-internal sealed interface BookSourceImportDocument {
-    /** 顶层就是书源数据：书源数组，或单个书源对象。 */
-    data class Sources(val sources: List<BookSource>) : BookSourceImportDocument
-
-    /** 顶层对象只声明了要远程拉取的地址清单。 */
-    data class RemoteUrls(val urls: List<String>) : BookSourceImportDocument
-}
-
-/** 导入数据不是可识别的书源 JSON，调用方负责翻译成本地化文案。 */
-internal class BookSourceImportFormatException(cause: Throwable? = null) :
-    Exception(cause?.message, cause)
-
-/**
- * 流式读取一份导入 JSON。
- *
- * 顶层数组逐元素反序列化：既不保留整份文本，也不建整棵 JsonElement 树，只留下解析出的书源对象。
- * 顶层对象（单个书源 / `sourceUrls` 清单）体积很小，直接建树判断形态。
- */
-internal fun parseBookSourceImport(reader: Reader): BookSourceImportDocument {
-    val jsonReader = JsonReader(reader).apply {
-        strictness = Strictness.LENIENT
-    }
-    return try {
-        when (jsonReader.peek()) {
-            JsonToken.BEGIN_ARRAY -> BookSourceImportDocument.Sources(
-                readSourceArray(jsonReader)
-            )
-
-            JsonToken.BEGIN_OBJECT -> readSourceObject(jsonReader)
-            else -> throw BookSourceImportFormatException()
-        }
-    } catch (e: BookSourceImportFormatException) {
-        throw e
-    } catch (e: Exception) {
-        // EOF、语法错误、字段类型不符都属于「文件本身不可用」。
-        throw BookSourceImportFormatException(e)
-    }
-}
-
-private fun readSourceArray(jsonReader: JsonReader): List<BookSource> {
-    val sources = ArrayList<BookSource>()
-    jsonReader.beginArray()
-    while (jsonReader.hasNext()) {
-        // reader 版的 fromJson 只消费一个值，不校验其后的文档内容；
-        // 数组后面残留其他内容会被忽略，用于兼容手工拼接的导入文件。
-        val source: BookSource? = GSON.fromJson(jsonReader, BookSource::class.java)
-        if (source != null) sources.add(source)
-    }
-    jsonReader.endArray()
-    return sources
-}
-
-private fun readSourceObject(jsonReader: JsonReader): BookSourceImportDocument {
-    val objectValue = JsonParser.parseReader(jsonReader).asJsonObject
-    val sourceUrls = objectValue.get("sourceUrls")
-    if (sourceUrls == null) {
-        return BookSourceImportDocument.Sources(
-            listOfNotNull(GSON.fromJson(objectValue, BookSource::class.java))
-        )
-    }
-    if (!sourceUrls.isJsonArray) throw BookSourceImportFormatException()
-    return BookSourceImportDocument.RemoteUrls(
-        sourceUrls.asJsonArray.map { element ->
-            if (!element.isJsonPrimitive) throw BookSourceImportFormatException()
-            element.asString
-        }
-    )
 }
 
 internal fun reorderBookSources(

@@ -8,6 +8,8 @@ import io.legado.app.domain.usecase.BookSourceMatchLevel
 import io.legado.app.domain.usecase.BookSourceMatchType
 import io.legado.app.domain.usecase.BookSourceScanPhase
 import io.legado.app.domain.usecase.CookieMigrationDecision
+import io.legado.app.domain.usecase.CredentialMigrationDecision
+import io.legado.app.feature.booksource.delete.BookSourceDeleteTargetOptionUi
 import io.legado.app.feature.booksource.delete.BookSourceDeletePreviewState
 import io.legado.app.ui.book.source.manage.BookSourceCheckOptionsUi
 import kotlinx.collections.immutable.ImmutableList
@@ -15,6 +17,10 @@ import kotlinx.collections.immutable.ImmutableSet
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.persistentSetOf
 import kotlinx.collections.immutable.toImmutableList
+
+internal enum class DedupEmptyReason {
+    NotScanned, NoDuplicates, Filtered, Incomplete, AlgorithmOutdated,
+}
 
 enum class BookSourceDedupSort {
     DuplicateCount,
@@ -72,7 +78,11 @@ data class BookSourceDedupUiState(
     val scanCheckpointAvailable: Boolean = false,
     val scanIncomplete: Boolean = false,
     val pendingCheckQueue: Boolean = false,
+    val hasScanRecord: Boolean = false,
+    val scanAlgorithmOutdated: Boolean = false,
     val resultsStale: Boolean = false,
+    val verifying: Boolean = false,
+    val inspectOptions: ImmutableList<BookSourceDeleteTargetOptionUi>? = null,
     val showRescanPrompt: Boolean = false,
     val searchQuery: String = "",
     val searchVisible: Boolean = false,
@@ -87,6 +97,25 @@ data class BookSourceDedupUiState(
     val checkSourceUrls: ImmutableSet<String>? = null,
     val deletePreview: BookSourceDeletePreviewState? = null,
 ) {
+    val canUseRecommendations: Boolean
+        get() = hasScanRecord && !initialLoading && !scanning && !verifying && !resultsStale && !scanAlgorithmOutdated
+
+    internal val emptyReason: DedupEmptyReason
+        get() = when {
+            scanAlgorithmOutdated -> DedupEmptyReason.AlgorithmOutdated
+            groups.isNotEmpty() -> DedupEmptyReason.Filtered
+            scanIncomplete || scanCheckpointAvailable -> DedupEmptyReason.Incomplete
+            !hasScanRecord -> DedupEmptyReason.NotScanned
+            else -> DedupEmptyReason.NoDuplicates
+        }
+
+    fun withClearedFilters() = copy(
+        searchQuery = "",
+        filter = null,
+        enabledFilter = BookSourceEnabledFilter.All,
+        showIgnored = groups.isNotEmpty() && groups.all { it.isIgnored },
+    )
+
     val visibleGroups: ImmutableList<BookSourceDedupGroupUi>
         get() = filterAndSortDedupGroups(
             groups = groups,
@@ -102,7 +131,7 @@ data class BookSourceDedupUiState(
 fun stableCandidateGroupId(
     type: BookSourceMatchType,
     sourceUrls: Collection<String>,
-): String = type.name + ":" + sourceUrls.sorted().joinToString("|")
+): String = type.name + ":" + sourceUrls.sorted().joinToString("") { "${it.length}:$it" }
 
 /** 过滤并排序去重分组；退出选择模式后筛选条件完整保留。 */
 fun filterAndSortDedupGroups(
@@ -175,7 +204,32 @@ fun partitionRetainedForDelete(
     )
 }
 
+/**
+ * 按「每组只保留推荐项」策略收集冗余源：
+ * - 只统计传入的分组（调用方应传当前筛选结果），不触碰未展示的分组；
+ * - 跳过推荐保留项与受「保留保护锁」保护的源；
+ * - 组内没有可勾选冗余源时不产出任何地址。
+ */
+fun selectRedundantKeepingRecommended(
+    groups: List<BookSourceDedupGroupUi>,
+): Set<String> {
+    val redundant = LinkedHashSet<String>()
+    groups.forEach { group ->
+        group.sources.forEach { source ->
+            if (!source.isRecommended && !source.isRetained) {
+                redundant += source.sourceUrl
+            }
+        }
+    }
+    groups.forEach { group ->
+        redundant.remove(group.recommendedUrl)
+        group.sources.forEach { if (it.isRetained || it.isRecommended) redundant.remove(it.sourceUrl) }
+    }
+    return redundant
+}
+
 sealed interface BookSourceDedupIntent {
+    data object ClearFilters : BookSourceDedupIntent
     data object Scan : BookSourceDedupIntent
     data object ConfirmRescan : BookSourceDedupIntent
     data object DismissRescanPrompt : BookSourceDedupIntent
@@ -196,6 +250,7 @@ sealed interface BookSourceDedupIntent {
     data object SelectFiltered : BookSourceDedupIntent
     data object SelectAll : BookSourceDedupIntent
     data object InvertSelection : BookSourceDedupIntent
+    data object SelectRedundantKeepingRecommended : BookSourceDedupIntent
     data object ExitSelectionMode : BookSourceDedupIntent
 
     data class ToggleRetained(val sourceUrl: String) : BookSourceDedupIntent
@@ -216,6 +271,12 @@ sealed interface BookSourceDedupIntent {
     ) : BookSourceDedupIntent
     data object CancelCheck : BookSourceDedupIntent
 
+    data object InspectSources : BookSourceDedupIntent
+    data object DismissInspect : BookSourceDedupIntent
+    data object MatchBooks : BookSourceDedupIntent
+    data object CancelMatching : BookSourceDedupIntent
+    data class SelectBookTarget(val bookUrl: String, val targetUrl: String) : BookSourceDedupIntent
+    data class SetCredentials(val decision: CredentialMigrationDecision) : BookSourceDedupIntent
     data class PrepareDelete(val sourceUrl: String) : BookSourceDedupIntent
     data class PrepareDeleteBatch(val sourceUrls: Set<String>) : BookSourceDedupIntent
     data object CancelDelete : BookSourceDedupIntent

@@ -34,7 +34,7 @@ class BookSourceDedupAnalyzerTest {
         val a = makeSource("https://api.example.com/books", "起点书站")
         val b = makeSource("https://api.example.com/books/", "起点小说")
         val c = makeSource("http://api.example.com/other", "全网小说库")
-        val d = makeSource("https://another-domain.example.org/lib", "全网小说库")
+        val d = makeSource("https://another-domain.example.org/lib", "全网小说库").copy(ruleToc = null, ruleContent = null, ruleSearch = null)
 
         val groups = BookSourceDedupAnalyzer.analyze(
             inputs = listOf(
@@ -116,7 +116,7 @@ class BookSourceDedupAnalyzerTest {
     fun `similar name preserves evidence types detects rename in signature and crosses bucket boundaries`() = runBlocking {
         // 长度 7 与 8 跨过 length/4 分桶边界，应仍能命中 SimilarName 且保留 evidenceTypes
         val s1 = makeSource("https://n1.example.com", "超级小说网一二")
-        val s2 = makeSource("https://n2.example.com", "超级小说网一二三")
+        val s2 = makeSource("https://n2.example.com", "超级小说网一二三").copy(ruleToc = null, ruleContent = null, ruleSearch = null)
         val sigBefore = BookSourceDedupAnalyzer.computeSourceSignature(listOf(s1, s2))
         val sigRenamed = BookSourceDedupAnalyzer.computeSourceSignature(
             listOf(s1.copy(bookSourceName = "完全改名"), s2)
@@ -158,6 +158,32 @@ class BookSourceDedupAnalyzerTest {
     }
 
     @Test
+    fun `groups sources that differ only by marker fragment as same base address weak hint`() = runBlocking {
+        val markerA = makeSource("https://www.missevan.com#活力宝", "活力宝")
+        val markerB = makeSource("https://www.missevan.com # pb1025", "pb1025")
+        val doubleMarker = makeSource("https://www.missevan.com##", "无标注")
+
+        val groups = BookSourceDedupAnalyzer.analyze(
+            inputs = listOf(
+                BookSourceDedupSourceInput(markerA),
+                BookSourceDedupSourceInput(markerB),
+                BookSourceDedupSourceInput(doubleMarker),
+            )
+        )
+
+        val group = groups.first { g -> g.sources.any { it.source.bookSourceUrl == markerA.bookSourceUrl } }
+        assertEquals(BookSourceMatchType.SameBaseAddress, group.matchType)
+        assertEquals(BookSourceMatchLevel.WeakHint, group.level)
+        assertEquals(BookSourceRelationNote.BaseAddressMarkerOnlyDifferent, group.relationNote)
+        assertEquals(3, group.sources.size)
+        assertNotEquals(BookSourceMatchLevel.Determined, group.level)
+
+        // 每个书源最多出现一次，且不会被更弱的同站点关系重复收纳
+        val urls = groups.flatMap { g -> g.sources.map { it.source.bookSourceUrl } }
+        assertEquals(urls.size, urls.distinct().size)
+    }
+
+    @Test
     fun `computeSourceSignature is stable lowercase sha256 hex`() {
         val s1 = makeSource("https://a.example.com", "A")
         val s2 = makeSource("https://b.example.com", "B")
@@ -166,5 +192,17 @@ class BookSourceDedupAnalyzerTest {
         assertEquals(sig1, sig2)
         assertEquals(64, sig1.length)
         assertTrue(sig1.all { it in '0'..'9' || it in 'a'..'f' })
+    }
+
+    @Test
+    fun `removing a higher priority anchor cannot join unrelated neighbors`() = runBlocking {
+        val sources = listOf(
+            BookSource(bookSourceUrl = "https://a.org", bookSourceName = "xycdefghij"),
+            BookSource(bookSourceUrl = "https://b.org/b", bookSourceName = "abcdefghij"),
+            BookSource(bookSourceUrl = "https://b.org/d", bookSourceName = "other"),
+            BookSource(bookSourceUrl = "https://c.org", bookSourceName = "abcdefghuv"),
+        )
+        val groups = BookSourceDedupAnalyzer.analyze(sources.map { BookSourceDedupSourceInput(it) })
+        assertEquals(listOf(BookSourceMatchType.SameAccessSite), groups.map { it.matchType })
     }
 }

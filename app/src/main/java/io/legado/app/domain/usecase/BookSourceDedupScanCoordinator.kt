@@ -2,6 +2,7 @@ package io.legado.app.domain.usecase
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -26,7 +27,6 @@ enum class BookSourceDedupScanOutcome {
 data class BookSourceDedupScanCoordinatorState(
     val isScanning: Boolean = false,
     val progress: BookSourceScanProgress? = null,
-    val partialGroups: List<PersistedBookSourceDedupGroup> = emptyList(),
     val completedGroups: List<PersistedBookSourceDedupGroup>? = null,
     val lastOutcome: BookSourceDedupScanOutcome? = null,
     val version: Long = 0L,
@@ -51,7 +51,7 @@ class BookSourceDedupScanCoordinator(
     private var scanJob: Job? = null
 
     fun startScan(resumeFromCheckpoint: Boolean = true) {
-        scope.launch {
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
             coordinatorMutex.withLock {
                 if (scanJob?.isActive == true) return@withLock
                 scanJob?.cancelAndJoin()
@@ -60,7 +60,6 @@ class BookSourceDedupScanCoordinator(
                     it.copy(
                         isScanning = true,
                         progress = BookSourceScanProgress(BookSourceScanPhase.Indexing, 0, 0),
-                        partialGroups = emptyList(),
                     )
                 }
                 scanJob = scope.launch {
@@ -72,11 +71,6 @@ class BookSourceDedupScanCoordinator(
                                     _state.update { it.copy(progress = progress) }
                                 }
                             },
-                            onPartialGroups = { partial ->
-                                if (runIdCounter.get() == runId) {
-                                    _state.update { it.copy(partialGroups = partial) }
-                                }
-                            },
                         )
                     }.onSuccess { slimGroups ->
                         if (runIdCounter.get() == runId) {
@@ -84,7 +78,6 @@ class BookSourceDedupScanCoordinator(
                                 it.copy(
                                     isScanning = false,
                                     progress = null,
-                                    partialGroups = emptyList(),
                                     completedGroups = slimGroups,
                                     lastOutcome = BookSourceDedupScanOutcome.Completed,
                                     version = it.version + 1,
@@ -98,7 +91,6 @@ class BookSourceDedupScanCoordinator(
                                 it.copy(
                                     isScanning = false,
                                     progress = null,
-                                    partialGroups = emptyList(),
                                     completedGroups = null,
                                     lastOutcome = BookSourceDedupScanOutcome.Cancelled,
                                     version = it.version + 1,
@@ -109,7 +101,6 @@ class BookSourceDedupScanCoordinator(
                                 it.copy(
                                     isScanning = false,
                                     progress = null,
-                                    partialGroups = emptyList(),
                                     completedGroups = null,
                                     lastOutcome = BookSourceDedupScanOutcome.Failed,
                                     version = it.version + 1,
@@ -124,11 +115,16 @@ class BookSourceDedupScanCoordinator(
     }
 
     fun cancelScan() {
-        val currentJob = scanJob
-        currentJob?.cancel()
-        scope.launch {
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
             coordinatorMutex.withLock {
-                currentJob?.join()
+                scanJob?.cancelAndJoin()
+                // 任务在调度前即取消时，任务体中的 onFailure 不会运行。
+                if (_state.value.isScanning) {
+                    _state.update {
+                        it.copy(isScanning = false, progress = null, completedGroups = null,
+                            lastOutcome = BookSourceDedupScanOutcome.Cancelled, version = it.version + 1)
+                    }
+                }
             }
         }
     }
@@ -139,6 +135,9 @@ class BookSourceDedupScanCoordinator(
             runner.discardCheckpoint()
             _state.update {
                 it.copy(
+                    isScanning = false,
+                    progress = null,
+                    completedGroups = null,
                     lastOutcome = BookSourceDedupScanOutcome.Discarded,
                     version = it.version + 1,
                 )

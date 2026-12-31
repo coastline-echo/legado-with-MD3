@@ -23,29 +23,18 @@ class BookSourceDedupUseCase(
     private val localReferenceRepository: BookSourceLocalReferenceRepository,
 ) {
     suspend fun computeSignature(): String = withContext(Dispatchers.Default) {
-        BookSourceDedupAnalyzer.computeSourceSignature(bookSourceRepository.getAll())
+        BookSourceDedupAnalyzer.computeInputSignature(loadInputs())
     }
 
-    suspend fun scanWithSignature(
-        checkpoint: BookSourceScanCheckpoint? = null,
-        onCheckpoint: suspend (BookSourceScanCheckpoint) -> Unit = {},
-        onPartialGroups: suspend (List<BookSourceCandidateGroup>) -> Unit = {},
-        onProgress: suspend (BookSourceScanProgress) -> Unit = {},
-    ): BookSourceDedupScanResult {
+    private suspend fun loadInputs(): List<BookSourceDedupSourceInput> {
         val sources = withContext(Dispatchers.IO) { bookSourceRepository.getAll() }
-        if (sources.isEmpty()) {
-            val emptySignature = withContext(Dispatchers.Default) {
-                BookSourceDedupAnalyzer.computeSourceSignatureFromFingerprints(emptyMap())
-            }
-            return BookSourceDedupScanResult(groups = emptyList(), sourceSignature = emptySignature)
-        }
         val recordsByUrl = withContext(Dispatchers.IO) {
             checkRecordDao.getAll().associateBy { it.sourceUrl }
         }
         val referencesByUrl = localReferenceRepository.loadReferenceSummaries(
             sources.map { it.bookSourceUrl }
         )
-        val inputs = sources.map { source ->
+        return sources.map { source ->
             val ref = referencesByUrl[source.bookSourceUrl]
             BookSourceDedupSourceInput(
                 source = source,
@@ -55,13 +44,20 @@ class BookSourceDedupUseCase(
                 hasVariablesOrCache = ref?.hasVariablesOrCache == true,
             )
         }
+    }
+
+    suspend fun scanWithSignature(
+        checkpoint: BookSourceScanCheckpoint? = null,
+        onCheckpoint: suspend (BookSourceScanCheckpoint) -> Unit = {},
+        onProgress: suspend (BookSourceScanProgress) -> Unit = {},
+    ): BookSourceDedupScanResult {
+        val inputs = loadInputs()
         var computedSignature = ""
         val groups = withContext(Dispatchers.Default) {
             BookSourceDedupAnalyzer.analyze(
                 inputs = inputs,
                 checkpoint = checkpoint,
                 onCheckpoint = onCheckpoint,
-                onPartialGroups = onPartialGroups,
                 onProgress = onProgress,
                 onSignatureComputed = { computedSignature = it },
             )
@@ -72,12 +68,10 @@ class BookSourceDedupUseCase(
     suspend fun scan(
         checkpoint: BookSourceScanCheckpoint? = null,
         onCheckpoint: suspend (BookSourceScanCheckpoint) -> Unit = {},
-        onPartialGroups: suspend (List<BookSourceCandidateGroup>) -> Unit = {},
         onProgress: suspend (BookSourceScanProgress) -> Unit = {},
     ): List<BookSourceCandidateGroup> = scanWithSignature(
         checkpoint = checkpoint,
         onCheckpoint = onCheckpoint,
-        onPartialGroups = onPartialGroups,
         onProgress = onProgress,
     ).groups
 }

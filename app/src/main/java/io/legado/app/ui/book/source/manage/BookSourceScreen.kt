@@ -1,6 +1,7 @@
 package io.legado.app.ui.book.source.manage
 
 import android.content.ClipData
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -59,10 +60,8 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import io.legado.app.R
-import io.legado.app.data.entities.BookSource
 import io.legado.app.domain.usecase.BookSourceImportDecision
 import io.legado.app.domain.usecase.BookSourceImportItemStatus
-import io.legado.app.feature.booksource.delete.BookSourceDeleteImpactDialog
 import io.legado.app.service.BookSourceCheckService
 import io.legado.app.ui.qrcode.QrCodeResult
 import io.legado.app.ui.theme.LegadoTheme
@@ -118,9 +117,12 @@ fun BookSourceRouteScreen(
     onOpenDedup: () -> Unit = {},
 ) {
     LaunchedEffect(initialImportUrl) {
-        initialImportUrl?.let { viewModel.onIntent(BookSourceIntent.Import(it)) }
+        initialImportUrl?.let { viewModel.onIntent(BookSourceIntent.Import(it, external = true)) }
     }
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    LaunchedEffect(state.importState == BookSourceImportUiState.Finished) {
+        if (closeAfterImport && state.importState == BookSourceImportUiState.Finished) onImportClosed()
+    }
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val snackbarHostState = remember { SnackbarHostState() }
@@ -140,10 +142,6 @@ fun BookSourceRouteScreen(
 
                     BookSourceEffect.CancelCheck -> BookSourceCheckService.stop(context)
                     BookSourceEffect.ResumeCheckQueue -> BookSourceCheckService.resume(context)
-
-                    BookSourceEffect.ImportFinished -> {
-                        if (closeAfterImport) onImportClosed()
-                    }
 
                     is BookSourceEffect.ShowSnackbar -> {
                         launch {
@@ -167,9 +165,6 @@ fun BookSourceRouteScreen(
         state = state,
         onIntent = viewModel::onIntent,
         snackbarHostState = snackbarHostState,
-        onImportDismissed = {
-            if (closeAfterImport) onImportClosed()
-        },
         onBackClick = onBackClick,
         onAddSource = onAddSource,
         onEditSource = onEditSource,
@@ -186,7 +181,6 @@ fun BookSourceScreen(
     state: BookSourceUiState,
     onIntent: (BookSourceIntent) -> Unit,
     snackbarHostState: SnackbarHostState,
-    onImportDismissed: () -> Unit = {},
     onBackClick: () -> Unit,
     onAddSource: () -> Unit,
     onEditSource: (String) -> Unit,
@@ -195,6 +189,11 @@ fun BookSourceScreen(
     onDebugSource: (String) -> Unit,
     onOpenDedup: () -> Unit = {},
 ) {
+    // 删除执行期禁止退出页面：批量删除无事务、无断点，离开会留下不可回滚的半完成状态
+    var singleDelete by remember { mutableStateOf<String?>(null) }
+    val deleteExecuting = state.deleting
+    BackHandler(enabled = deleteExecuting) { }
+
     val rules = state.items
     val selectedIds = state.selectedIds
     val context = LocalContext.current
@@ -258,7 +257,7 @@ fun BookSourceScreen(
         }
     val qrCodeImport =
         rememberLauncherForActivityResult(QrCodeResult()) { result ->
-            result?.let { onIntent(BookSourceIntent.Import(it)) }
+            result?.let { onIntent(BookSourceIntent.Import(it, external = true)) }
         }
     val exportDocument =
         rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
@@ -293,11 +292,14 @@ fun BookSourceScreen(
         importState = state.importState,
         onDismissRequest = {
             onIntent(BookSourceIntent.CancelImport)
-            onImportDismissed()
         },
         onConfirm = { onIntent(BookSourceIntent.SaveImportedSources) },
         onToggleItem = { onIntent(BookSourceIntent.ToggleImportItem(it)) },
-        onToggleAll = { onIntent(BookSourceIntent.ToggleImportAll(it)) },
+        onToggleAll = { selected, filter, query ->
+            onIntent(BookSourceIntent.ToggleImportAll(selected, filter, query))
+        },
+        onEditItem = { onIntent(BookSourceIntent.EditImportItem(it)) },
+        onDiscardEdit = { onIntent(BookSourceIntent.DiscardImportEdit) },
         onUpdateItem = { index, source ->
             onIntent(
                 BookSourceIntent.UpdateImportItem(
@@ -483,35 +485,25 @@ fun BookSourceScreen(
         onDeleteGroup = { onIntent(BookSourceIntent.DeleteGroup(it)) },
         onDeleteGroups = { onIntent(BookSourceIntent.DeleteGroups(it)) }
     )
-    BookSourceDeleteImpactDialog(
-        state = state.deletePreview,
-        onDismissRequest = { onIntent(BookSourceIntent.CancelDelete) },
-        onSelectTarget = { sourceUrl, targetUrl ->
-            onIntent(BookSourceIntent.SelectDeleteTarget(sourceUrl, targetUrl))
+    AppAlertDialog(
+        show = singleDelete != null,
+        onDismissRequest = { singleDelete = null },
+        title = stringResource(R.string.delete),
+        text = stringResource(R.string.source_direct_delete_hint, 1),
+        confirmText = stringResource(R.string.delete),
+        onConfirm = {
+            singleDelete?.let { onIntent(BookSourceIntent.Delete(setOf(it))) }
+            singleDelete = null
         },
-        onSelectTargetForAll = { targetUrl ->
-            onIntent(BookSourceIntent.SelectDeleteTargetForAll(targetUrl))
-        },
-        onCookieDecisionChange = { decision ->
-            onIntent(BookSourceIntent.SetDeleteCookieDecision(decision))
-        },
-        onOverwriteConflictsChange = { overwrite ->
-            onIntent(BookSourceIntent.SetDeleteOverwriteConflicts(overwrite))
-        },
-        onDeleteUnknownCacheChange = { delete ->
-            onIntent(BookSourceIntent.SetDeleteUnknownCache(delete))
-        },
-        onConfirmDirectDelete = { onIntent(BookSourceIntent.ConfirmDirectDelete) },
-        onConfirmMigrateAndDelete = { onIntent(BookSourceIntent.ConfirmMigrateAndDelete) },
-        onRetryFailedDeletes = { onIntent(BookSourceIntent.RetryFailedDeletes) },
-        onDismissOutcomes = { onIntent(BookSourceIntent.DismissDeleteOutcomes) },
+        dismissText = stringResource(R.string.cancel),
+        onDismiss = { singleDelete = null },
     )
 
     RuleListScaffold(
         title = stringResource(R.string.book_source),
         subtitle = state.groupFilterName ?: stringResource(R.string.all),
         state = state,
-        onBackClick = onBackClick,
+        onBackClick = { if (!deleteExecuting) onBackClick() },
         onSearchToggle = { onIntent(BookSourceIntent.SetSearchMode(it)) },
         onSearchQueryChange = { onIntent(BookSourceIntent.SetSearchQuery(it)) },
         searchPlaceholder = stringResource(R.string.search_book_source),
@@ -601,9 +593,10 @@ fun BookSourceScreen(
                 showExportSheet = true
             },
         ),
+        deleteConfirmationText = stringResource(R.string.source_direct_delete_hint, selectedIds.size),
         onDeleteSelected = {
             @Suppress("UNCHECKED_CAST")
-            onIntent(BookSourceIntent.PrepareDelete(it as Set<String>))
+            onIntent(BookSourceIntent.Delete(it as Set<String>))
         },
         menuGroups = persistentListOf(
             AppActionGroup(
@@ -850,7 +843,7 @@ fun BookSourceScreen(
                                     onLogin = { onLoginSource(item.id) },
                                     onSearch = { onSearchSource(item.name, item.id) },
                                     onDebug = { onDebugSource(item.id) },
-                                    onDelete = { onIntent(BookSourceIntent.PrepareDelete(setOf(item.id))) },
+                                    onDelete = { singleDelete = item.id },
                                     onSetExploreEnabled = { enabled ->
                                         onIntent(
                                             BookSourceIntent.SetExploreEnabled(
@@ -900,8 +893,8 @@ private fun formatBookSourceImportSubtitle(item: BookSourceImportItemUi): String
                 )
             }
         }
-        if (item.duplicatePeers.size > 1 && item.status != BookSourceImportItemStatus.InternalDuplicate) {
-            add(stringResource(R.string.import_detail_duplicate_peers, item.duplicatePeers.size))
+        if (item.duplicateCount > 1 && item.status != BookSourceImportItemStatus.InternalDuplicate) {
+            add(stringResource(R.string.import_detail_duplicate_peers, item.duplicateCount))
         }
     }
     return parts.joinToString("\n")
@@ -957,17 +950,17 @@ private fun formatBookSourceImportDetail(item: BookSourceImportItemUi): String {
             detailText.appendLine(stringResource(R.string.import_detail_keep_both_unavailable))
         }
     }
-    if (item.duplicatePeers.size > 1) {
-        detailText.appendLine(stringResource(R.string.import_detail_duplicate_peers, item.duplicatePeers.size))
+    if (item.duplicateCount > 1) {
+        detailText.appendLine(stringResource(R.string.import_detail_duplicate_peers, item.duplicateCount))
     }
     if (item.isSelectable) {
         val ruleStates = listOf(
-            stringResource(R.string.source_tab_search) to (source.ruleSearch != null),
-            stringResource(R.string.source_tab_find) to (source.ruleExplore != null),
-            stringResource(R.string.source_tab_info) to (source.ruleBookInfo != null),
-            stringResource(R.string.source_tab_toc) to (source.ruleToc != null),
-            stringResource(R.string.source_tab_content) to (source.ruleContent != null),
-            stringResource(R.string.login) to (!source.loginUrl.isNullOrBlank()),
+            stringResource(R.string.source_tab_search) to source.hasSearch,
+            stringResource(R.string.source_tab_find) to source.hasExplore,
+            stringResource(R.string.source_tab_info) to source.hasInfo,
+            stringResource(R.string.source_tab_toc) to source.hasToc,
+            stringResource(R.string.source_tab_content) to source.hasContent,
+            stringResource(R.string.login) to source.hasLogin,
         )
         val missingRules = ruleStates.filterNot { it.second }.map { it.first }
         detailText.appendLine()

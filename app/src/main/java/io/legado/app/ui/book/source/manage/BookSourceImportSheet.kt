@@ -7,12 +7,16 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -29,6 +33,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -37,6 +42,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -47,18 +54,26 @@ import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import io.legado.app.R
 import io.legado.app.data.entities.BookSource
 import io.legado.app.domain.usecase.BookSourceImportDecision
 import io.legado.app.domain.usecase.BookSourceImportItemStatus
 import io.legado.app.ui.theme.LegadoTheme
 import io.legado.app.ui.theme.LocalAppUiConfiguration
+import io.legado.app.ui.widget.components.SearchBar
 import io.legado.app.ui.widget.components.alert.AppAlertDialog
+import io.legado.app.ui.widget.components.alert.DisableEInkDialogWindowEffects
+import io.legado.app.ui.widget.components.button.PrimaryButton
+import io.legado.app.ui.widget.components.button.SecondaryButton
+import io.legado.app.ui.widget.components.button.ToggleChip
 import io.legado.app.ui.widget.components.button.series.SmallPlainButton
 import io.legado.app.ui.widget.components.card.GlassCard
 import io.legado.app.ui.widget.components.checkBox.AppCheckbox
 import io.legado.app.ui.widget.components.icon.AppIcon
 import io.legado.app.ui.widget.components.importComponents.BatchImportJsonEditContent
+import io.legado.app.ui.widget.components.importComponents.ImportJsonDraft
 import io.legado.app.ui.widget.components.modalBottomSheet.AppModalBottomSheet
 import io.legado.app.ui.widget.components.modalBottomSheet.SheetAction
 import io.legado.app.ui.widget.components.progressIndicator.AppCircularProgressIndicator
@@ -72,7 +87,7 @@ private val ImportWarningDarkColor = Color(0xFFFFB74D)
 /**
  * 书源专属批量导入预览弹窗：
  * - 独立于通用 `BatchImportDialog`，承载书源冲突分级、本地引用警告与同批次重复容器分组；
- * - 详情页「编辑」复用完整 `BookSourceEditScreen`（内存草稿模式，不写库）；
+ * - 详情页「编辑」使用逐字段 JSON 编辑器（内存草稿模式，不写库）；
  * - 提升 `LazyListState` 保留编辑/设置/详情返回后的滚动位置。
  */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -83,14 +98,16 @@ fun BookSourceImportSheet(
     title: String,
     onDismissRequest: () -> Unit,
     onToggleItem: (Int) -> Unit,
-    onToggleAll: (Boolean) -> Unit,
+    onToggleAll: (Boolean, BookSourceImportStatusFilter, String) -> Unit,
+    onEditItem: (Int) -> Unit,
+    onDiscardEdit: () -> Unit,
     onUpdateItem: (Int, BookSource) -> Unit,
     onSetDecision: (Int, BookSourceImportDecision) -> Unit,
     onConfirm: () -> Unit,
     onBlockedClick: (BookSourceImportItemUi) -> Unit,
     configContent: (@Composable () -> Unit)? = null,
-    itemTitle: (BookSource) -> String = { it.bookSourceName },
-    itemSubtitle: (BookSource) -> String = { it.bookSourceUrl },
+    itemTitle: (BookSourceImportSnapshot) -> String = { it.bookSourceName },
+    itemSubtitle: (BookSourceImportSnapshot) -> String = { it.bookSourceUrl },
     itemConflictSubtitle: @Composable (BookSourceImportItemUi) -> String? = { null },
     itemDetailText: @Composable (BookSourceImportItemUi) -> String? = { null },
 ) {
@@ -141,46 +158,42 @@ fun BookSourceImportSheet(
         cachedState = importState
     }
 
-    var editingIndex by remember { mutableStateOf<Int?>(null) }
-    var infoIndex by remember { mutableStateOf<Int?>(null) }
-    var showConfig by remember { mutableStateOf(false) }
-    var expandedDuplicateGroups by remember { mutableStateOf(emptySet<String>()) }
-    val listState = rememberLazyListState()
-
-    val currentSourceKey = (importState as? BookSourceImportUiState.Success)?.source
-    LaunchedEffect(show, currentSourceKey) {
-        editingIndex = null
-        infoIndex = null
-        showConfig = false
-        expandedDuplicateGroups = emptySet()
-        if (show) {
-            listState.scrollToItem(0)
-        } else {
-            cachedState = null
-        }
-    }
-
-    if (!show && cachedState == null) return
     val currentState = cachedState ?: return
-
-    val editingItem = editingIndex?.let { currentState.items.getOrNull(it) }
+    val session = currentState.sessionId
+    var infoIndex by rememberSaveable(session) { mutableStateOf<Int?>(null) }
+    var showConfig by rememberSaveable(session) { mutableStateOf(false) }
+    var expandedDuplicateGroups by remember(session) { mutableStateOf(emptySet<String>()) }
+    var statusFilter by rememberSaveable(session) { mutableStateOf(BookSourceImportStatusFilter.All) }
+    var searchQuery by rememberSaveable(session) { mutableStateOf("") }
+    val listState = androidx.compose.runtime.key(session) { rememberLazyListState() }
+    LaunchedEffect(show) { if (!show) cachedState = null }
+    val editor = currentState.editor
+    val editingItem = editor?.let { edit -> currentState.items.find { it.originalIndex == edit.originalIndex } }
     val showConfigPage = showConfig && configContent != null
-    // 编辑页在内存草稿上改，返回时一次性回写并重新分析，避免每次按键都触发全量冲突分析。
-    var draftSource by remember(editingIndex, currentState.version) { mutableStateOf(editingItem?.data) }
-    var draftDirty by remember(editingIndex, currentState.version) { mutableStateOf(false) }
+    val draft = editor?.draft
+    var showInvalidFields by remember(draft) { mutableStateOf(false) }
     val applyDraftEdit: () -> Unit = {
-        val index = editingIndex
-        val updated = draftSource
-        val dirty = draftDirty
-        editingIndex = null
-        if (index != null && updated != null && dirty) {
-            onUpdateItem(index, updated)
+        when {
+            draft != null && draft.errors.isNotEmpty() -> showInvalidFields = true
+            draft != null && draft.inputs.isNotEmpty() -> onUpdateItem(editor.originalIndex, draft.value)
+            else -> onDiscardEdit()
         }
     }
     val selectedCount = currentState.items.count { it.isSelected && it.isSelectable }
-    val selectableItems = currentState.items.filter { it.isSelectable }
-    val allSelected = selectableItems.isNotEmpty() && selectableItems.all { item ->
-        item.isSelected || item.status == BookSourceImportItemStatus.InternalDuplicate
+    val density = LocalDensity.current
+    val insets = WindowInsets.safeDrawing
+    val availableHeight = with(density) {
+        (LocalWindowInfo.current.containerSize.height - insets.getTop(this) - insets.getBottom(this))
+            .coerceAtLeast(0).toDp()
+    }
+    val selectableItems = remember(currentState.items, statusFilter, searchQuery) {
+        currentState.items.filter {
+            it.isSelectable && matchesBookSourceImportFilter(it, statusFilter) &&
+                matchesBookSourceImportQuery(it, searchQuery)
+        }
+    }
+    val allSelected = remember(currentState.items, statusFilter, searchQuery) {
+        isImportSelectionComplete(currentState.items, statusFilter, searchQuery)
     }
 
     val sheetTitle = when {
@@ -190,16 +203,18 @@ fun BookSourceImportSheet(
         else -> title
     }
 
-    if (editingItem != null || showConfigPage) {
-        BackHandler(enabled = true) {
-            if (editingItem != null) applyDraftEdit() else showConfig = false
+    val navigateBack: () -> Unit = {
+        when {
+            editingItem != null -> applyDraftEdit()
+            showConfigPage -> showConfig = false
+            else -> onDismissRequest()
         }
     }
 
     AppModalBottomSheet(
         show = show,
-        onDismissRequest = onDismissRequest,
-        modifier = Modifier.heightIn(max = LocalConfiguration.current.screenHeightDp.dp * 0.85f),
+        onDismissRequest = navigateBack,
+        modifier = Modifier.height(availableHeight * 0.75f),
         title = sheetTitle,
         startSheetAction = when {
             editingItem != null -> SheetAction(
@@ -225,8 +240,8 @@ fun BookSourceImportSheet(
                         contentDescription = stringResource(R.string.setting),
                     )
                 },
-                SheetAction(
-                    onClick = { onToggleAll(!allSelected) },
+                if (selectableItems.isEmpty()) null else SheetAction(
+                    onClick = { onToggleAll(!allSelected, statusFilter, searchQuery) },
                     icon = Icons.Default.SelectAll,
                     contentDescription = stringResource(
                         if (allSelected) R.string.deselect_all else R.string.select_all
@@ -234,7 +249,7 @@ fun BookSourceImportSheet(
                 ),
             ).toImmutableList()
         },
-        endSheetAction = if (editingItem == null && !showConfigPage && selectedCount > 0) {
+        endSheetAction = if (editingItem == null && !showConfigPage && selectedCount > 0 && !currentState.reanalyzing && !currentState.saving) {
             SheetAction(
                 onClick = onConfirm,
                 icon = Icons.Default.FileDownload,
@@ -244,21 +259,41 @@ fun BookSourceImportSheet(
             null
         },
     ) {
-        if (editingItem != null) {
-            // 与 main 一致的竖排全字段编辑：核心字段置顶并显示中文标签，长 URL / 规则可换行查看。
-            BatchImportJsonEditContent(
-                data = draftSource ?: editingItem.data,
-                version = currentState.version,
-                onDataChange = { updated ->
-                    draftSource = updated
-                    draftDirty = true
-                },
-                priorityKeys = BookSourceImportCoreFieldKeys,
-                fieldLabel = { key ->
+        if (currentState.saving || currentState.reanalyzing) {
+            androidx.compose.material3.LinearProgressIndicator(Modifier.fillMaxWidth())
+        }
+        if (editingItem != null && draft != null) {
+            BackHandler(onBack = applyDraftEdit)
+            run {
+                currentState.inlineError?.let {
+                    AppText(text = it, color = LegadoTheme.colorScheme.error)
+                }
+                BatchImportJsonEditContent(
+                    draft = draft,
+                    priorityKeys = BookSourceImportCoreFieldKeys,
+                    scrollToError = showInvalidFields,
+                    fieldLabel = { key ->
+                        bookSourceImportFieldLabelRes(key)?.let { stringResource(it) } ?: key
+                    },
+                )
+            }
+            if (showInvalidFields) {
+                val labels = draft.errors.keys.map { key ->
                     bookSourceImportFieldLabelRes(key)?.let { stringResource(it) } ?: key
-                },
-            )
+                }
+                AppAlertDialog(
+                    show = true,
+                    onDismissRequest = { showInvalidFields = false },
+                    title = stringResource(R.string.edit),
+                    text = stringResource(R.string.book_source_import_invalid_fields, labels.joinToString()),
+                    onConfirm = { showInvalidFields = false },
+                    confirmText = stringResource(R.string.back),
+                    dismissText = stringResource(R.string.book_source_import_discard_edits),
+                    onDismiss = onDiscardEdit,
+                )
+            }
         } else if (showConfigPage) {
+            BackHandler(onBack = navigateBack)
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -272,6 +307,10 @@ fun BookSourceImportSheet(
                 state = currentState,
                 listState = listState,
                 expandedDuplicateGroups = expandedDuplicateGroups,
+                statusFilter = statusFilter,
+                onStatusFilterChange = { statusFilter = it },
+                searchQuery = searchQuery,
+                onSearchQueryChange = { searchQuery = it },
                 onToggleExpandGroup = { key ->
                     expandedDuplicateGroups = if (key in expandedDuplicateGroups) {
                         expandedDuplicateGroups - key
@@ -280,9 +319,9 @@ fun BookSourceImportSheet(
                     }
                 },
                 onToggleItem = onToggleItem,
-                onNextDecision = { index, item ->
+                onNextDecision = { item ->
                     val next = nextBookSourceImportDecision(item, item.decision)
-                    onSetDecision(index, next)
+                    onSetDecision(item.originalIndex, next)
                 },
                 onBlockedClick = onBlockedClick,
                 onOpenInfo = { index -> infoIndex = index },
@@ -293,22 +332,28 @@ fun BookSourceImportSheet(
         }
     }
 
-    val infoItem = infoIndex?.let { currentState.items.getOrNull(it) }
-    val infoDialogMaxHeight = LocalConfiguration.current.screenHeightDp.dp * 0.48f
-    AppAlertDialog(
-        data = infoItem,
+    val infoItem = infoIndex?.let { id -> currentState.items.find { it.originalIndex == id } }
+    if (infoItem == null) return
+    val item = infoItem
+    val infoTitle = stringResource(R.string.details)
+    Dialog(
         onDismissRequest = { infoIndex = null },
-        title = stringResource(R.string.details),
-        contentMaxHeight = infoDialogMaxHeight,
-        onConfirm = { infoIndex = null },
-        dismissText = stringResource(R.string.edit),
-        onDismiss = {
-            editingIndex = infoIndex
-            infoIndex = null
-        },
-        content = { item ->
+        properties = DialogProperties(windowTitle = infoTitle),
+    ) {
+        DisableEInkDialogWindowEffects()
+        GlassCard(
+            modifier = Modifier.fillMaxWidth().height(availableHeight * 0.5f),
+            containerColor = LegadoTheme.colorScheme.surfaceContainer,
+        ) {
+            AppText(
+                text = infoTitle,
+                style = LegadoTheme.typography.titleLarge,
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
+            )
             Column(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().weight(1f)
+                    .padding(horizontal = 20.dp)
+                    .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 itemDetailText(item)?.takeIf { it.isNotBlank() }?.let { detail ->
@@ -336,8 +381,26 @@ fun BookSourceImportSheet(
                     }
                 }
             }
-        },
-    )
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(12.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                SecondaryButton(
+                    text = stringResource(R.string.edit),
+                    modifier = Modifier.weight(1f),
+                    onClick = {
+                        onEditItem(item.originalIndex)
+                        infoIndex = null
+                    },
+                )
+                PrimaryButton(
+                    text = stringResource(R.string.ok),
+                    modifier = Modifier.weight(1f),
+                    onClick = { infoIndex = null },
+                )
+            }
+        }
+    }
 }
 
 /** 导入编辑页置顶的核心字段（其余字段保持原始 JSON key 顺序）。 */
@@ -364,27 +427,32 @@ private fun BookSourceImportListContent(
     state: BookSourceImportUiState.Success,
     listState: LazyListState,
     expandedDuplicateGroups: Set<String>,
+    statusFilter: BookSourceImportStatusFilter,
+    onStatusFilterChange: (BookSourceImportStatusFilter) -> Unit,
+    searchQuery: String,
+    onSearchQueryChange: (String) -> Unit,
     onToggleExpandGroup: (String) -> Unit,
     onToggleItem: (Int) -> Unit,
-    onNextDecision: (Int, BookSourceImportItemUi) -> Unit,
+    onNextDecision: (BookSourceImportItemUi) -> Unit,
     onBlockedClick: (BookSourceImportItemUi) -> Unit,
     onOpenInfo: (Int) -> Unit,
-    itemTitle: (BookSource) -> String,
-    itemSubtitle: (BookSource) -> String,
+    itemTitle: (BookSourceImportSnapshot) -> String,
+    itemSubtitle: (BookSourceImportSnapshot) -> String,
     itemConflictSubtitle: @Composable (BookSourceImportItemUi) -> String?,
 ) {
-    val indexedItems = remember(state.items, state.version) {
-        state.items.mapIndexed { idx, item -> idx to item }
+    // 过滤只裁剪可见下标，回调仍按原始下标回传，避免与 ViewModel 列表错位
+    val visibleItems = remember(state.items, state.version, statusFilter, searchQuery) {
+        filterBookSourceImportItems(state.items, statusFilter, searchQuery)
     }
-    val groupsByKey = remember(indexedItems) {
-        indexedItems
-            .filter { (_, item) -> item.duplicateGroupKey != null }
-            .groupBy { (_, item) -> item.duplicateGroupKey!! }
+    val groupsByKey = remember(visibleItems) {
+        visibleItems
+            .filter { item -> item.duplicateGroupKey != null }
+            .groupBy { item -> item.duplicateGroupKey!! }
     }
-    val renderedEntries = remember(indexedItems, groupsByKey, expandedDuplicateGroups) {
+    val innerEntries = remember(visibleItems, groupsByKey, expandedDuplicateGroups) {
         val emittedGroups = hashSetOf<String>()
         buildList<ImportRenderEntry> {
-            indexedItems.forEach { (idx, item) ->
+            visibleItems.forEach { item ->
                 val groupKey = item.duplicateGroupKey
                 val groupMembers = groupKey?.let { groupsByKey[it] }.orEmpty()
                 if (groupKey != null && groupMembers.size > 1) {
@@ -398,8 +466,30 @@ private fun BookSourceImportListContent(
                         )
                     }
                 } else {
-                    add(ImportRenderEntry.Row(idx, item))
+                    add(ImportRenderEntry.Row(item))
                 }
+            }
+        }
+    }
+    // 仅把「相邻且同一地址（忽略标注 fragment）」的条目包一层只读提示分组，不重排、不改状态与决策
+    val renderedEntries = remember(innerEntries) {
+        buildList<ImportRenderEntry> {
+            var index = 0
+            while (index < innerEntries.size) {
+                val siteKey = innerEntries[index].siteGroupKey
+                if (siteKey == null) {
+                    add(innerEntries[index])
+                    index++
+                    continue
+                }
+                var end = index + 1
+                while (end < innerEntries.size && innerEntries[end].siteGroupKey == siteKey) end++
+                if (end - index > 1) {
+                    add(ImportRenderEntry.SiteGroup(siteKey, innerEntries.subList(index, end).toList()))
+                } else {
+                    add(innerEntries[index])
+                }
+                index = end
             }
         }
     }
@@ -410,7 +500,13 @@ private fun BookSourceImportListContent(
             .navigationBarsPadding(),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        BookSourceImportSummaryBar(items = state.items)
+        BookSourceImportFilterBar(
+            allItems = state.items,
+            statusFilter = statusFilter,
+            onStatusFilterChange = onStatusFilterChange,
+            searchQuery = searchQuery,
+            onSearchQueryChange = onSearchQueryChange,
+        )
 
         state.inlineError?.takeIf { it.isNotBlank() }?.let { err ->
             GlassCard(containerColor = LegadoTheme.colorScheme.errorContainer) {
@@ -425,6 +521,17 @@ private fun BookSourceImportListContent(
             }
         }
 
+        if (renderedEntries.isEmpty()) {
+            AppText(
+                text = stringResource(R.string.book_source_import_filter_empty),
+                style = LegadoTheme.typography.bodyMedium,
+                color = LegadoTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 24.dp),
+            )
+        }
+
         LazyColumn(
             state = listState,
             modifier = Modifier
@@ -437,115 +544,223 @@ private fun BookSourceImportListContent(
                 items = renderedEntries,
                 key = { entry ->
                     when (entry) {
+                        is ImportRenderEntry.SiteGroup -> "site:${entry.firstMemberId}"
                         is ImportRenderEntry.DuplicateGroup -> "dup:${entry.groupKey}"
                         is ImportRenderEntry.Row -> entry.item.entryId
                     }
                 },
             ) { entry ->
-                when (entry) {
-                    is ImportRenderEntry.DuplicateGroup -> {
-                        // 将同批次重复标题与组内条目包裹在同一个外层分组卡片中，与独立书源明确区分边界
-                        GlassCard(
-                            modifier = Modifier.fillMaxWidth(),
-                            containerColor = LegadoTheme.colorScheme.surfaceContainerHigh,
-                        ) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                DuplicateGroupHeaderRow(
-                                    count = entry.members.size,
-                                    expanded = entry.expanded,
-                                    onToggle = { onToggleExpandGroup(entry.groupKey) },
-                                )
-                                val visibleMembers = if (entry.expanded) {
-                                    entry.members
-                                } else {
-                                    listOf(
-                                        entry.members.firstOrNull { (_, m) -> m.isSelected }
-                                            ?: entry.members.first()
-                                    )
-                                }
-                                visibleMembers.forEach { (memberIdx, member) ->
-                                    BookSourceImportItemRow(
-                                        item = member,
-                                        title = itemTitle(member.data),
-                                        subtitle = itemConflictSubtitle(member) ?: itemSubtitle(member.data),
-                                        onToggle = {
-                                            if (member.isSelectable) onToggleItem(memberIdx)
-                                            else onBlockedClick(member)
-                                        },
-                                        onNextDecision = { onNextDecision(memberIdx, member) },
-                                        onInfoClick = { onOpenInfo(memberIdx) },
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    is ImportRenderEntry.Row -> {
-                        BookSourceImportItemRow(
-                            item = entry.item,
-                            title = itemTitle(entry.item.data),
-                            subtitle = itemConflictSubtitle(entry.item) ?: itemSubtitle(entry.item.data),
-                            onToggle = {
-                                if (entry.item.isSelectable) onToggleItem(entry.index)
-                                else onBlockedClick(entry.item)
-                            },
-                            onNextDecision = { onNextDecision(entry.index, entry.item) },
-                            onInfoClick = { onOpenInfo(entry.index) },
-                        )
-                    }
-                }
+                ImportRenderEntryContent(
+                    entry = entry,
+                    onToggleExpandGroup = onToggleExpandGroup,
+                    onToggleItem = onToggleItem,
+                    onNextDecision = onNextDecision,
+                    onBlockedClick = onBlockedClick,
+                    onOpenInfo = onOpenInfo,
+                    itemTitle = itemTitle,
+                    itemSubtitle = itemSubtitle,
+                    itemConflictSubtitle = itemConflictSubtitle,
+                )
             }
         }
     }
 }
 
+@Composable
+private fun ImportRenderEntryContent(
+    entry: ImportRenderEntry,
+    onToggleExpandGroup: (String) -> Unit,
+    onToggleItem: (Int) -> Unit,
+    onNextDecision: (BookSourceImportItemUi) -> Unit,
+    onBlockedClick: (BookSourceImportItemUi) -> Unit,
+    onOpenInfo: (Int) -> Unit,
+    itemTitle: (BookSourceImportSnapshot) -> String,
+    itemSubtitle: (BookSourceImportSnapshot) -> String,
+    itemConflictSubtitle: @Composable (BookSourceImportItemUi) -> String?,
+) {
+    when (entry) {
+        is ImportRenderEntry.SiteGroup -> {
+            // 只读提示分组：同一地址、仅标注 fragment 不同；不提供整组操作，避免误删不同主键的书源
+            GlassCard(
+                modifier = Modifier.fillMaxWidth(),
+                containerColor = LegadoTheme.colorScheme.surfaceContainerHigh,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    AppText(
+                        text = stringResource(
+                            R.string.book_source_import_site_group,
+                            entry.itemCount,
+                        ),
+                        style = LegadoTheme.typography.labelMedium,
+                        color = LegadoTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    entry.entries.forEach { inner ->
+                        ImportRenderEntryContent(
+                            entry = inner,
+                            onToggleExpandGroup = onToggleExpandGroup,
+                            onToggleItem = onToggleItem,
+                            onNextDecision = onNextDecision,
+                            onBlockedClick = onBlockedClick,
+                            onOpenInfo = onOpenInfo,
+                            itemTitle = itemTitle,
+                            itemSubtitle = itemSubtitle,
+                            itemConflictSubtitle = itemConflictSubtitle,
+                        )
+                    }
+                }
+            }
+        }
+
+        is ImportRenderEntry.DuplicateGroup -> {
+            // 将同批次重复标题与组内条目包裹在同一个外层分组卡片中，与独立书源明确区分边界
+            GlassCard(
+                modifier = Modifier.fillMaxWidth(),
+                containerColor = LegadoTheme.colorScheme.surfaceContainerHigh,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    DuplicateGroupHeaderRow(
+                        count = entry.members.size,
+                        expanded = entry.expanded,
+                        onToggle = { onToggleExpandGroup(entry.groupKey) },
+                    )
+                    val visibleMembers = if (entry.expanded) {
+                        entry.members
+                    } else {
+                        listOf(
+                            entry.members.firstOrNull { m -> m.isSelected }
+                                ?: entry.members.first()
+                        )
+                    }
+                    visibleMembers.forEach { member ->
+                        BookSourceImportItemRow(
+                            item = member,
+                            title = itemTitle(member.data),
+                            subtitle = itemConflictSubtitle(member) ?: itemSubtitle(member.data),
+                            onToggle = {
+                                if (member.isSelectable) onToggleItem(member.originalIndex)
+                                else onBlockedClick(member)
+                            },
+                            onNextDecision = { onNextDecision(member) },
+                            onInfoClick = { onOpenInfo(member.originalIndex) },
+                        )
+                    }
+                }
+            }
+        }
+
+        is ImportRenderEntry.Row -> {
+            BookSourceImportItemRow(
+                item = entry.item,
+                title = itemTitle(entry.item.data),
+                subtitle = itemConflictSubtitle(entry.item) ?: itemSubtitle(entry.item.data),
+                onToggle = {
+                    if (entry.item.isSelectable) onToggleItem(entry.item.originalIndex)
+                    else onBlockedClick(entry.item)
+                },
+                onNextDecision = { onNextDecision(entry.item) },
+                onInfoClick = { onOpenInfo(entry.item.originalIndex) },
+            )
+        }
+    }
+}
+
 private sealed interface ImportRenderEntry {
+    /** 相邻且同一地址（忽略标注 fragment）的只读提示分组。 */
+    data class SiteGroup(
+        val siteKey: String,
+        val entries: List<ImportRenderEntry>,
+    ) : ImportRenderEntry {
+        val itemCount: Int
+            get() = entries.sumOf { entry ->
+                when (entry) {
+                    is SiteGroup -> entry.itemCount
+                    is DuplicateGroup -> entry.members.size
+                    is Row -> 1
+                }
+            }
+    }
+
     data class DuplicateGroup(
         val groupKey: String,
-        val members: List<Pair<Int, BookSourceImportItemUi>>,
+        val members: List<BookSourceImportItemUi>,
         val expanded: Boolean,
     ) : ImportRenderEntry
 
     data class Row(
-        val index: Int,
         val item: BookSourceImportItemUi,
     ) : ImportRenderEntry
 }
 
-@Composable
-private fun BookSourceImportSummaryBar(
-    items: List<BookSourceImportItemUi>,
-) {
-    val newCount = items.count { it.status == BookSourceImportItemStatus.New }
-    val updateCount = items.count { it.status == BookSourceImportItemStatus.Update }
-    val conflictCount = items.count {
-        it.status == BookSourceImportItemStatus.NormalizedConflict ||
-            it.status == BookSourceImportItemStatus.RawSourceKeyConflict ||
-            it.status == BookSourceImportItemStatus.HostConflict ||
-            it.status == BookSourceImportItemStatus.IncompleteImport ||
-            it.status == BookSourceImportItemStatus.IncompleteLocal
+private val ImportRenderEntry.firstMemberId: String
+    get() = when (this) {
+        is ImportRenderEntry.SiteGroup -> entries.first().firstMemberId
+        is ImportRenderEntry.DuplicateGroup -> members.first().entryId
+        is ImportRenderEntry.Row -> item.entryId
     }
-    val selectedCount = items.count { it.isSelected && it.isSelectable }
-    AppText(
-        text = stringResource(
-            R.string.book_source_import_preview_summary,
-            items.size,
-            newCount,
-            updateCount,
-            conflictCount,
-            selectedCount,
-        ),
-        style = LegadoTheme.typography.labelMedium,
-        color = LegadoTheme.colorScheme.onSurfaceVariant,
+
+private val ImportRenderEntry.siteGroupKey: String?
+    get() = when (this) {
+        is ImportRenderEntry.SiteGroup -> null
+        is ImportRenderEntry.DuplicateGroup -> members.firstOrNull()?.siteGroupKey
+        is ImportRenderEntry.Row -> item.siteGroupKey
+    }
+
+@Composable
+private fun BookSourceImportFilterBar(
+    allItems: List<BookSourceImportItemUi>,
+    statusFilter: BookSourceImportStatusFilter,
+    onStatusFilterChange: (BookSourceImportStatusFilter) -> Unit,
+    searchQuery: String,
+    onSearchQueryChange: (String) -> Unit,
+) {
+    Column(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp),
-    )
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        // 状态筛选 Chip：点哪个分类就只看哪类，筛选不改动勾选与决策
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(BookSourceImportStatusFilter.entries, key = { it.name }) { filter ->
+                ToggleChip(
+                    label = "${bookSourceImportFilterLabel(filter)} ${countBookSourceImportFilter(allItems, filter)}",
+                    selected = statusFilter == filter,
+                    onToggle = { onStatusFilterChange(filter) },
+                )
+            }
+        }
+        SearchBar(
+            query = searchQuery,
+            onQueryChange = onSearchQueryChange,
+            onClear = { onSearchQueryChange("") },
+            placeholder = stringResource(R.string.book_source_import_search_hint),
+            autoFocus = false,
+            modifier = Modifier.fillMaxWidth(),
+        )
+    }
+}
+
+/** 筛选 Chip 的分类文案；冲突与无效使用聚合标签，其余复用既有状态文案。 */
+@Composable
+private fun bookSourceImportFilterLabel(filter: BookSourceImportStatusFilter): String = when (filter) {
+    BookSourceImportStatusFilter.All -> stringResource(R.string.all)
+    BookSourceImportStatusFilter.New -> stringResource(R.string.import_status_new)
+    BookSourceImportStatusFilter.Update -> stringResource(R.string.import_status_update)
+    BookSourceImportStatusFilter.Conflict -> stringResource(R.string.book_source_import_filter_conflict)
+    BookSourceImportStatusFilter.InternalDuplicate ->
+        stringResource(R.string.import_status_internal_duplicate)
+    BookSourceImportStatusFilter.Invalid -> stringResource(R.string.book_source_import_filter_invalid)
 }
 
 @Composable

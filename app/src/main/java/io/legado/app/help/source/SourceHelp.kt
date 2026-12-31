@@ -8,7 +8,6 @@ import io.legado.app.data.entities.BookSourcePart
 import io.legado.app.data.entities.RssSource
 import io.legado.app.help.AppCacheManager
 import io.legado.app.help.config.SourceConfig
-import io.legado.app.help.coroutine.Coroutine
 import io.legado.app.model.AudioPlay
 import io.legado.app.model.ReadBook
 import io.legado.app.utils.EncoderUtils
@@ -125,22 +124,7 @@ object SourceHelp {
         }
     }
 
-    fun insertBookSource(vararg bookSources: BookSource) {
-        val bookSourcesGroup = bookSources.groupBy {
-            is18Plus(it.bookSourceUrl)
-        }
-        bookSourcesGroup[true]?.forEach {
-            appCtx.toastOnUi("${it.bookSourceName}是18+网址,禁止导入.")
-        }
-        bookSourcesGroup[false]?.let {
-            appDb.bookSourceDao.insert(*it.toTypedArray())
-        }
-        Coroutine.async {
-            adjustSortNumber()
-        }
-    }
-
-    private fun is18Plus(url: String?): Boolean {
+    internal fun is18Plus(url: String?): Boolean {
         if (list18Plus.isEmpty()) {
             return false
         }

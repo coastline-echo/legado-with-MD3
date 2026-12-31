@@ -50,8 +50,18 @@ enum class BookSourceRelationNote {
     BaseAddressSearchUnknown,
     BaseAddressSearchRuntime,
     BaseAddressSearchInvalid,
+    /** 规范化地址相同、仅普通 fragment 标注不同（`#标注` / `##标注`）。 */
+    BaseAddressMarkerOnlyDifferent,
     SimilarStructureOnly,
 }
+
+/** 分组中间态：关系类型 + 可信级别 + 成员 + 是否仅标注 fragment 不同。 */
+private data class RawCandidateGroup(
+    val type: BookSourceMatchType,
+    val level: BookSourceMatchLevel,
+    val items: List<BookSourceValueProfile>,
+    val markerOnlyDifferent: Boolean = false,
+)
 
 data class BookSourceScanProgress(
     val phase: BookSourceScanPhase,
@@ -62,7 +72,6 @@ data class BookSourceScanProgress(
 
 data class BookSourceScanCheckpoint(
     val sourceSignature: String,
-    val sourceFingerprints: Map<String, String> = emptyMap(),
     val similarStructureGroups: List<List<String>> = emptyList(),
     val similarNameGroups: List<List<String>> = emptyList(),
     val structureProcessedUrls: List<String> = emptyList(),
@@ -173,13 +182,13 @@ internal const val SCAN_ALGORITHM_VERSION = 1
 object BookSourceDedupAnalyzer {
 
     /** 计算当前书源集合的去重签名（含名称与行为指纹），用于判定持久化结果或检查点是否可复用。 */
-    fun computeSourceSignature(sources: List<BookSource>): String {
-        val fingerprints = HashMap<String, String>(sources.size)
-        sources.forEach { source ->
-            fingerprints[source.bookSourceUrl] = source.dedupSignatureFingerprint()
-        }
-        return computeSourceSignatureFromFingerprints(fingerprints)
-    }
+    fun computeSourceSignature(sources: List<BookSource>): String =
+        computeInputSignature(sources.map { BookSourceDedupSourceInput(it) })
+
+    internal fun computeInputSignature(inputs: List<BookSourceDedupSourceInput>): String =
+        computeSourceSignatureFromFingerprints(inputs.associate {
+            it.source.bookSourceUrl to it.signature(it.source.behaviorFingerprint())
+        })
 
     /** 基于已计算的书源指纹映射流式生成去重签名，避免拼接超大字符串与重复哈希计算。 */
     fun computeSourceSignatureFromFingerprints(fingerprintsByUrl: Map<String, String>): String {
@@ -200,7 +209,6 @@ object BookSourceDedupAnalyzer {
         inputs: List<BookSourceDedupSourceInput>,
         checkpoint: BookSourceScanCheckpoint? = null,
         onCheckpoint: suspend (BookSourceScanCheckpoint) -> Unit = {},
-        onPartialGroups: suspend (List<BookSourceCandidateGroup>) -> Unit = {},
         onProgress: suspend (BookSourceScanProgress) -> Unit = {},
         onSignatureComputed: ((String) -> Unit)? = null,
     ): List<BookSourceCandidateGroup> {
@@ -212,7 +220,7 @@ object BookSourceDedupAnalyzer {
             coroutineContext.ensureActive()
             val source = input.source
             val behaviorFp = source.behaviorFingerprint()
-            dedupFingerprints[source.bookSourceUrl] = source.bookSourceName + "\u0001" + behaviorFp
+            dedupFingerprints[source.bookSourceUrl] = input.signature(behaviorFp)
             val effectiveCheckStatus = resolveEffectiveCheckStatus(
                 snapshot = input.checkSnapshot,
                 currentSourceFingerprint = behaviorFp,
@@ -263,13 +271,8 @@ object BookSourceDedupAnalyzer {
         yield()
 
         val profilesByUrl = profiles.associateBy { it.source.bookSourceUrl }
-        val currentUrls = profiles.mapTo(hashSetOf()) { it.source.bookSourceUrl }
         val reusableCheckpoint = checkpoint?.takeIf {
-            it.algorithmVersion == SCAN_ALGORITHM_VERSION &&
-                (it.sourceSignature == sourceSignature ||
-                    (it.sourceFingerprints.isNotEmpty() &&
-                        it.sourceFingerprints.keys == currentUrls &&
-                        it.sourceFingerprints.all { (url, fp) -> dedupFingerprints[url] == fp }))
+            it.algorithmVersion == SCAN_ALGORITHM_VERSION && it.sourceSignature == sourceSignature
         }
 
         val scanContext = coroutineContext
@@ -289,13 +292,11 @@ object BookSourceDedupAnalyzer {
                 onCheckpoint = { processed, edges ->
                     val partial = BookSourceScanCheckpoint(
                         sourceSignature = sourceSignature,
-                        sourceFingerprints = dedupFingerprints,
                         structureProcessedUrls = processed,
                         structureEdges = edges.mapValues { it.value.toList() },
                         algorithmVersion = SCAN_ALGORITHM_VERSION,
                     )
                     onCheckpoint(partial)
-                    onPartialGroups(partialGroups(profilesByUrl, partial))
                 },
                 onProgress = { completed, total ->
                     onProgress(BookSourceScanProgress(BookSourceScanPhase.Analyzing, completed, total))
@@ -303,13 +304,11 @@ object BookSourceDedupAnalyzer {
             ).also { groups ->
                 val completedCp = BookSourceScanCheckpoint(
                     sourceSignature = sourceSignature,
-                    sourceFingerprints = dedupFingerprints,
                     similarStructureGroups = groups.map { g -> g.map { it.source.bookSourceUrl } },
                     structureComplete = true,
                     algorithmVersion = SCAN_ALGORITHM_VERSION,
                 )
                 onCheckpoint(completedCp)
-                onPartialGroups(partialGroups(profilesByUrl, completedCp))
             }
         }
 
@@ -329,7 +328,6 @@ object BookSourceDedupAnalyzer {
                 onCheckpoint = { processed, edges ->
                     val partial = BookSourceScanCheckpoint(
                         sourceSignature = sourceSignature,
-                        sourceFingerprints = dedupFingerprints,
                         similarStructureGroups = similarStructureGroups.map { g -> g.map { it.source.bookSourceUrl } },
                         structureComplete = true,
                         nameProcessedUrls = processed,
@@ -338,7 +336,6 @@ object BookSourceDedupAnalyzer {
                         algorithmVersion = SCAN_ALGORITHM_VERSION,
                     )
                     onCheckpoint(partial)
-                    onPartialGroups(partialGroups(profilesByUrl, partial))
                 },
                 onProgress = { completed, total ->
                     onProgress(BookSourceScanProgress(BookSourceScanPhase.Analyzing, completed, total))
@@ -346,7 +343,6 @@ object BookSourceDedupAnalyzer {
             ).also { groups ->
                 val completedCp = BookSourceScanCheckpoint(
                     sourceSignature = sourceSignature,
-                    sourceFingerprints = dedupFingerprints,
                     similarStructureGroups = similarStructureGroups.map { g -> g.map { it.source.bookSourceUrl } },
                     structureComplete = true,
                     similarNameGroups = groups.map { g -> g.map { it.source.bookSourceUrl } },
@@ -354,7 +350,6 @@ object BookSourceDedupAnalyzer {
                     algorithmVersion = SCAN_ALGORITHM_VERSION,
                 )
                 onCheckpoint(completedCp)
-                onPartialGroups(partialGroups(profilesByUrl, completedCp))
             }
         }
 
@@ -396,27 +391,44 @@ object BookSourceDedupAnalyzer {
 
         // 按关系强度优先级分配唯一主分组，每个书源最多出现一次；绝不传递合并。
         val assigned = mutableSetOf<String>()
-        val rawGroups = buildList {
+        val rawGroups = buildList<RawCandidateGroup> {
             highConfidenceGroups.forEach { items ->
                 val available = items.filter { it.source.bookSourceUrl !in assigned }
                 if (available.size > 1) {
-                    add(Triple(BookSourceMatchType.SameBaseAddress, BookSourceMatchLevel.HighlySuspected, available))
+                    add(RawCandidateGroup(BookSourceMatchType.SameBaseAddress, BookSourceMatchLevel.HighlySuspected, available))
                     assigned += available.map { it.source.bookSourceUrl }
                 }
             }
             baseGroups.forEach { items ->
                 val available = items.filter { it.source.bookSourceUrl !in assigned }
                 if (available.size > 1) {
-                    add(Triple(BookSourceMatchType.SameBaseAddress, BookSourceMatchLevel.WeakHint, available))
+                    add(RawCandidateGroup(BookSourceMatchType.SameBaseAddress, BookSourceMatchLevel.WeakHint, available))
                     assigned += available.map { it.source.bookSourceUrl }
                 }
             }
+            // 同一地址、仅普通 fragment 标注不同：弱档同地址关系，优先于同站点/同主机等更弱关系
+            profilesWithEvidence
+                .mapNotNull { profile -> profile.identity?.siteUrl?.let { it to profile } }
+                .groupBy({ it.first }, { it.second }).values.forEach { items ->
+                    val available = items.filter { it.source.bookSourceUrl !in assigned }
+                    if (available.size > 1) {
+                        add(
+                            RawCandidateGroup(
+                                type = BookSourceMatchType.SameBaseAddress,
+                                level = BookSourceMatchLevel.WeakHint,
+                                items = available,
+                                markerOnlyDifferent = true,
+                            )
+                        )
+                        assigned += available.map { it.source.bookSourceUrl }
+                    }
+                }
             profilesWithEvidence
                 .mapNotNull { profile -> profile.resolvedIdentity?.canonicalUrl?.let { it to profile } }
                 .groupBy({ it.first }, { it.second }).values.forEach { items ->
                     val available = items.filter { it.source.bookSourceUrl !in assigned }
                     if (available.size > 1) {
-                        add(Triple(BookSourceMatchType.SameRedirectAddress, BookSourceMatchLevel.WeakHint, available))
+                        add(RawCandidateGroup(BookSourceMatchType.SameRedirectAddress, BookSourceMatchLevel.WeakHint, available))
                         assigned += available.map { it.source.bookSourceUrl }
                     }
                 }
@@ -430,7 +442,7 @@ object BookSourceDedupAnalyzer {
                 }.values.forEach { items ->
                     val available = items.filter { it.source.bookSourceUrl !in assigned }
                     if (available.size > 1) {
-                        add(Triple(BookSourceMatchType.SameSearchEntry, BookSourceMatchLevel.WeakHint, available))
+                        add(RawCandidateGroup(BookSourceMatchType.SameSearchEntry, BookSourceMatchLevel.WeakHint, available))
                         assigned += available.map { it.source.bookSourceUrl }
                     }
                 }
@@ -439,7 +451,7 @@ object BookSourceDedupAnalyzer {
                 .groupBy({ it.first }, { it.second }).values.forEach { items ->
                     val available = items.filter { it.source.bookSourceUrl !in assigned }
                     if (available.size > 1) {
-                        add(Triple(BookSourceMatchType.SameAccessSite, BookSourceMatchLevel.WeakHint, available))
+                        add(RawCandidateGroup(BookSourceMatchType.SameAccessSite, BookSourceMatchLevel.WeakHint, available))
                         assigned += available.map { it.source.bookSourceUrl }
                     }
                 }
@@ -450,31 +462,40 @@ object BookSourceDedupAnalyzer {
                 .forEach { items ->
                     val available = items.filter { it.source.bookSourceUrl !in assigned }
                     if (available.size > 1) {
-                        add(Triple(BookSourceMatchType.SameHostDifferentEndpoint, BookSourceMatchLevel.WeakHint, available))
+                        add(RawCandidateGroup(BookSourceMatchType.SameHostDifferentEndpoint, BookSourceMatchLevel.WeakHint, available))
                         assigned += available.map { it.source.bookSourceUrl }
                     }
                 }
-            similarNameGroups.forEach { rawItems ->
-                val available = rawItems
-                    .mapNotNull { profilesWithEvidenceByUrl[it.source.bookSourceUrl] }
-                    .filter { it.source.bookSourceUrl !in assigned }
-                if (available.size > 1) {
-                    add(Triple(BookSourceMatchType.SimilarName, BookSourceMatchLevel.WeakHint, available))
-                    assigned += available.map { it.source.bookSourceUrl }
+            // 先剔除强关系成员。原锚点被占用时须重新验证剩余成员之间的直接边。
+            suspend fun appendWeak(groups: List<List<BookSourceValueProfile>>, type: BookSourceMatchType) {
+                for (raw in groups) {
+                    coroutineContext.ensureActive()
+                    val available = raw.filter { it.source.bookSourceUrl !in assigned }
+                    if (available.size < 2) continue
+                    val regrouped = when {
+                        raw.first() === available.first() -> listOf(available)
+                        type == BookSourceMatchType.SimilarStructure -> similarStructureCandidateGroups(
+                            available, scanActive, emptySet(), emptyMap(), { _, _ -> }, { _, _ -> }
+                        )
+                        else -> similarNameCandidateGroups(
+                            available, scanActive, emptySet(), emptyMap(), { _, _ -> }, { _, _ -> }
+                        )
+                    }
+                    regrouped.forEach { members ->
+                        val items = members.map { profilesWithEvidenceByUrl.getValue(it.source.bookSourceUrl) }
+                        add(RawCandidateGroup(type, BookSourceMatchLevel.WeakHint, items))
+                        assigned += items.map { it.source.bookSourceUrl }
+                    }
                 }
             }
-            similarStructureGroups.forEach { rawItems ->
-                val available = rawItems
-                    .mapNotNull { profilesWithEvidenceByUrl[it.source.bookSourceUrl] }
-                    .filter { it.source.bookSourceUrl !in assigned }
-                if (available.size > 1) {
-                    add(Triple(BookSourceMatchType.SimilarStructure, BookSourceMatchLevel.WeakHint, available))
-                    assigned += available.map { it.source.bookSourceUrl }
-                }
-            }
+            appendWeak(similarStructureGroups, BookSourceMatchType.SimilarStructure)
+            appendWeak(similarNameGroups, BookSourceMatchType.SimilarName)
         }
 
-        val result = rawGroups.map { (type, level, items) ->
+        val result = rawGroups.map { raw ->
+            val type = raw.type
+            val level = raw.level
+            val items = raw.items
             val sorted = items.sortedWith(
                 compareByDescending<BookSourceValueProfile> { it.score }
                     .thenBy { it.responseTime }
@@ -482,6 +503,8 @@ object BookSourceDedupAnalyzer {
                     .thenBy { it.source.bookSourceUrl }
             )
             val relationNote = when {
+                raw.markerOnlyDifferent ->
+                    BookSourceRelationNote.BaseAddressMarkerOnlyDifferent
                 type == BookSourceMatchType.SameBaseAddress && level == BookSourceMatchLevel.HighlySuspected ->
                     BookSourceRelationNote.BaseAddressAndSearchSame
                 type == BookSourceMatchType.SameBaseAddress && level == BookSourceMatchLevel.WeakHint -> {
@@ -527,60 +550,6 @@ object BookSourceDedupAnalyzer {
         return result
     }
 
-    private fun partialGroups(
-        profilesByUrl: Map<String, BookSourceValueProfile>,
-        checkpoint: BookSourceScanCheckpoint,
-    ): List<BookSourceCandidateGroup> = buildList {
-        fun appendFromGroups(type: BookSourceMatchType, groups: List<List<String>>) {
-            groups.forEach { urls ->
-                val sorted = urls.mapNotNull(profilesByUrl::get)
-                    .sortedByDescending(BookSourceValueProfile::score)
-                if (sorted.size > 1) {
-                    val top = sorted.first()
-                    add(
-                        BookSourceCandidateGroup(
-                            matchType = type,
-                            sources = sorted,
-                            recommendation = BookSourceRecommendation(top.source.bookSourceUrl, top.score, top.reasons),
-                        )
-                    )
-                }
-            }
-        }
-        fun appendFromEdges(type: BookSourceMatchType, edges: Map<String, List<String>>) {
-            val profiles = edges.keys.mapNotNull(profilesByUrl::get)
-            val adjacency = profiles.associateWith { linkedSetOf<BookSourceValueProfile>() }
-            edges.forEach { (url, relatedUrls) ->
-                val profile = profilesByUrl[url] ?: return@forEach
-                relatedUrls.mapNotNull(profilesByUrl::get).forEach { related ->
-                    adjacency[profile]?.add(related)
-                    adjacency[related]?.add(profile)
-                }
-            }
-            directRelationGroups(profiles, adjacency).forEach { items ->
-                val sorted = items.sortedByDescending(BookSourceValueProfile::score)
-                val top = sorted.first()
-                add(
-                    BookSourceCandidateGroup(
-                        matchType = type,
-                        sources = sorted,
-                        recommendation = BookSourceRecommendation(top.source.bookSourceUrl, top.score, top.reasons),
-                    )
-                )
-            }
-        }
-        if (checkpoint.structureComplete && checkpoint.similarStructureGroups.isNotEmpty()) {
-            appendFromGroups(BookSourceMatchType.SimilarStructure, checkpoint.similarStructureGroups)
-        } else {
-            appendFromEdges(BookSourceMatchType.SimilarStructure, checkpoint.structureEdges)
-        }
-        if (checkpoint.nameComplete && checkpoint.similarNameGroups.isNotEmpty()) {
-            appendFromGroups(BookSourceMatchType.SimilarName, checkpoint.similarNameGroups)
-        } else {
-            appendFromEdges(BookSourceMatchType.SimilarName, checkpoint.nameEdges)
-        }
-    }
-
     private fun availabilityScore(profile: BookSourceValueProfile): Int = buildList {
         add(profile.rules.search.weight())
         add(profile.rules.explore.weight())
@@ -594,7 +563,7 @@ object BookSourceDedupAnalyzer {
             add(20)
         }
         if (profile.lastCheckStatus == BookSourceRuleStatus.ValidationSucceeded && profile.responseTime > 0) {
-            add((180_000L - profile.responseTime).coerceIn(0, 180_000L).toInt() / 1000)
+            add((10_000L - profile.responseTime).coerceIn(0, 10_000L).toInt() / 1000)
         }
     }.sum()
 
@@ -652,11 +621,22 @@ private fun buildRelationshipEvidence(
         profiles.mapNotNull { p -> p.identity?.canonicalUrl?.let { it to p } }
             .groupBy({ it.first }, { it.second }),
     )
+    // 仅当规范化地址不同、只有普通 fragment 标注不同时，补一条同地址证据
+    profiles.mapNotNull { p -> p.identity?.siteUrl?.let { it to p } }
+        .groupBy({ it.first }, { it.second }).forEach { (siteUrl, group) ->
+            val canonicalUrls = group.mapNotNull { it.identity?.canonicalUrl }.distinct()
+            if (group.size > 1 && canonicalUrls.size > 1) {
+                group.forEach { profile ->
+                    evidence.getOrPut(profile.source.bookSourceUrl) { mutableListOf() }
+                        .add(BookSourceRelationshipEvidence(BookSourceMatchType.SameBaseAddress, siteUrl))
+                }
+            }
+        }
     record(
         BookSourceMatchType.SameSearchEntry,
         profiles.mapNotNull { p ->
-            (p.searchIdentity ?: normalizeBookSourceSearchUrl(p.source.searchUrl, p.source.bookSourceUrl))
-                ?.let { it to p }
+            p.searchIdentity?.takeIf { p.searchResolution == BookSourceSearchResolution.Static }
+                ?.let { GSON.toJson(listOf(it, p.searchOptionsFingerprint)) to p }
         }.groupBy({ it.first }, { it.second }),
     )
     similarStructureGroups.forEach { group ->
@@ -725,8 +705,11 @@ private fun ruleShape(source: BookSource): Int {
     return shape
 }
 
-private fun BookSource.dedupSignatureFingerprint(): String =
-    bookSourceName + "\u0001" + behaviorFingerprint()
+private fun BookSourceDedupSourceInput.signature(behavior: String): String =
+    GSON.toJson(listOf(source.bookSourceName, behavior, source.respondTime, source.lastUpdateTime,
+        checkSnapshot?.status, checkSnapshot?.sourceFingerprint, checkSnapshot?.checkedAt,
+        checkSnapshot?.resolvedUrl, checkSnapshot?.stageStatuses?.toSortedMap(),
+        referencedBookCount, hasCookie, hasVariablesOrCache))
 
 private fun normalizeSourceName(value: String): String = value
     .filterNot { it.isWhitespace() || it.isISOControl() }
@@ -838,7 +821,11 @@ private suspend fun similarStructureCandidateGroups(
     onCheckpoint: suspend (List<String>, Map<String, Set<String>>) -> Unit,
     onProgress: suspend (Int, Int) -> Unit,
 ): List<List<BookSourceValueProfile>> {
-    val candidates = profiles.filter { ruleShape(it.source) != 0 }
+    val candidates = profiles.filter {
+        val source = it.source
+        listOf(source.ruleSearch?.bookList, source.ruleExplore?.bookList, source.ruleBookInfo?.name,
+            source.ruleToc?.chapterList, source.ruleContent?.content).count { rule -> !rule.isNullOrBlank() } >= 2
+    }
     if (candidates.size < 2) return emptyList()
 
     val fingerprints = candidates.associateWith { ruleFingerprint(it.source) }
@@ -923,23 +910,21 @@ private suspend fun similarStructureCandidateGroups(
 }
 
 /** 弱关系只允许与组锚点直接匹配，禁止传递合并。 */
-private fun directRelationGroups(
+private suspend fun directRelationGroups(
     profiles: List<BookSourceValueProfile>,
     adjacency: Map<BookSourceValueProfile, Set<BookSourceValueProfile>>,
 ): List<List<BookSourceValueProfile>> {
-    val remaining = profiles.sortedBy { it.source.bookSourceUrl }.toMutableSet()
+    val remaining = profiles.filterTo(hashSetOf()) { adjacency.getValue(it).isNotEmpty() }
+    // 按初始度数确定稳定锚点顺序，只遍历一次邻接表，避免每轮扫描全部孤点。
+    val anchors = remaining.sortedWith(compareByDescending<BookSourceValueProfile> {
+        adjacency.getValue(it).size
+    }.thenBy { it.source.bookSourceUrl })
     return buildList {
-        while (remaining.isNotEmpty()) {
-            val anchor = remaining.maxWithOrNull(
-                compareBy<BookSourceValueProfile> { adjacency.getValue(it).count(remaining::contains) }
-                    .thenByDescending { it.source.bookSourceUrl }
-            ) ?: break
-            val members = adjacency.getValue(anchor).filter(remaining::contains)
-            remaining.remove(anchor)
-            if (members.isNotEmpty()) {
-                remaining.removeAll(members.toSet())
-                add(listOf(anchor) + members.sortedBy { it.source.bookSourceUrl })
-            }
+        for (anchor in anchors) {
+            coroutineContext.ensureActive()
+            if (!remaining.remove(anchor)) continue
+            val members = adjacency.getValue(anchor).filter(remaining::remove)
+            if (members.isNotEmpty()) add(listOf(anchor) + members.sortedBy { it.source.bookSourceUrl })
         }
     }
 }
@@ -990,7 +975,7 @@ private fun ruleWindowTokens(value: String): Set<String> {
 }
 
 private fun ruleFingerprint(source: BookSource): String = GSON.toJson(
-    listOf(source.ruleSearch, source.ruleExplore, source.ruleBookInfo, source.ruleToc, source.ruleContent)
+    listOf(source.bookSourceType, source.ruleSearch, source.ruleExplore, source.ruleBookInfo, source.ruleToc, source.ruleContent)
 )
 
 /** 纯带宽 Levenshtein 距离判定，复用双行缓冲避免大批量扫描触发 GC 抖动。 */

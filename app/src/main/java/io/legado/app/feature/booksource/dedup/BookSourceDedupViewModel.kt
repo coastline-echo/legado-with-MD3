@@ -30,7 +30,16 @@ import kotlinx.collections.immutable.persistentSetOf
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.collections.immutable.toImmutableMap
 import kotlinx.collections.immutable.toImmutableSet
+import io.legado.app.feature.booksource.delete.BookSourceBookMatchUi
+import io.legado.app.domain.usecase.CredentialMigrationDecision
+import io.legado.app.domain.usecase.behaviorFingerprint
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -71,43 +80,61 @@ class BookSourceDedupViewModel(
     private val persistedMeta = MutableStateFlow(PersistedScanMeta())
     private val initialLoaded = MutableStateFlow(false)
     private var prepareDeleteJob: Job? = null
+    private var matchingJob: Job? = null
     private var refreshPersistedJob: Job? = null
 
     private data class PersistedScanMeta(
         val checkpointAvailable: Boolean = false,
         val incomplete: Boolean = false,
+        val hasRecord: Boolean = false,
+        val algorithmOutdated: Boolean = false,
         val stale: Boolean = false,
+        val verifying: Boolean = false,
     )
 
     init {
-        refreshPersistedScan()
         observeReactiveSources()
+        refreshPersistedScan()
     }
 
     private fun refreshPersistedScan() {
         refreshPersistedJob?.cancel()
-        refreshPersistedJob = viewModelScope.launch(Dispatchers.IO) {
-            val snapshot = scanCoordinator.loadPersistedSnapshot()
-            if (snapshot != null) {
-                val runningInCoordinator = scanCoordinator.state.value.isScanning
-                persistedGroups.value = snapshot.groups
-                persistedMeta.value = persistedMeta.value.copy(
-                    checkpointAvailable = if (runningInCoordinator) false else snapshot.hasCheckpoint,
-                    incomplete = !runningInCoordinator && (
+        persistedMeta.update { it.copy(verifying = true) }
+        refreshPersistedJob = viewModelScope.launch {
+            try {
+                val snapshot = withContext(Dispatchers.IO) { scanCoordinator.loadPersistedSnapshot() }
+                ensureActive()
+                persistedGroups.value = snapshot?.groups.orEmpty()
+                val signature = snapshot?.sourceSignature.orEmpty()
+                persistedMeta.value = PersistedScanMeta(
+                    hasRecord = snapshot != null,
+                    algorithmOutdated = snapshot?.algorithmOutdated == true,
+                    checkpointAvailable = snapshot?.hasCheckpoint == true,
+                    incomplete = snapshot != null && !snapshot.algorithmOutdated && (
                         snapshot.status == BookSourceDedupScanRunner.STATUS_CANCELLED ||
                             snapshot.status == BookSourceDedupScanRunner.STATUS_FAILED ||
                             snapshot.status == BookSourceDedupScanRunner.STATUS_RUNNING
                         ),
+                    verifying = signature.isNotBlank(),
                 )
-            }
-            initialLoaded.value = true
-            if (snapshot != null && snapshot.sourceSignature.isNotBlank() && !scanCoordinator.state.value.isScanning) {
-                val stale = scanCoordinator.isSignatureStale(snapshot.sourceSignature)
-                persistedMeta.update { it.copy(stale = stale) }
-            } else if (snapshot == null) {
-                persistedMeta.value = PersistedScanMeta()
+                initialLoaded.value = true
+                if (signature.isNotBlank()) {
+                    val stale = scanCoordinator.isSignatureStale(signature)
+                    ensureActive()
+                    persistedMeta.update { it.copy(stale = stale, verifying = false) }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                initialLoaded.value = true
+                persistedMeta.update { it.copy(stale = true, verifying = false) }
+                showError(error)
             }
         }
+    }
+
+    private fun showError(error: Exception) {
+        _effects.tryEmit(BookSourceDedupEffect.ShowMessage(error.localizedMessage ?: application.getString(R.string.error)))
     }
 
     @OptIn(FlowPreview::class)
@@ -118,7 +145,7 @@ class BookSourceDedupViewModel(
             }
         }
         viewModelScope.launch {
-            var lastVersion = -1L
+            var lastVersion = scanCoordinator.state.value.version
             scanCoordinator.state.collectLatest { coord ->
                 if (coord.isScanning) {
                     persistedMeta.update { it.copy(checkpointAvailable = false, incomplete = false) }
@@ -129,19 +156,19 @@ class BookSourceDedupViewModel(
                     if (!coord.isScanning) {
                         if (coord.lastOutcome == BookSourceDedupScanOutcome.Completed && coord.completedGroups != null) {
                             // 扫描完成后立即同步内存结果与清空断点提示，消除异步读库导致的几秒闪现空窗。
-                            refreshPersistedJob?.cancel()
+                            persistedMeta.value = PersistedScanMeta(hasRecord = true, verifying = true)
                             persistedGroups.value = coord.completedGroups
-                            persistedMeta.value = PersistedScanMeta(
-                                checkpointAvailable = false,
-                                incomplete = false,
-                                stale = false,
-                            )
                             initialLoaded.value = true
-                        } else if (coord.lastOutcome != null) {
-                            refreshPersistedScan()
                         }
+                        // 重扫期间的变更也必须验签，内存结果仅用于即时展示。
+                        refreshPersistedScan()
                     }
                 }
+            }
+        }
+        viewModelScope.launch {
+            checkGateway.state.map { it.isRunning }.distinctUntilChanged().drop(1).collect { running ->
+                if (!running && !scanCoordinator.state.value.isScanning) refreshPersistedScan()
             }
         }
         // 编辑页保存或导入/恢复备份导致书源变动时，防抖后刷新过期横幅；批量删除执行期间跳过，完成后统一刷新一次。
@@ -185,7 +212,7 @@ class BookSourceDedupViewModel(
                 _uiState.update { current ->
                     val availableUrls = rendered.groups
                         .flatMapTo(hashSetOf()) { group -> group.sources.map { it.sourceUrl } }
-                    val remainingSelection = current.selectedSourceUrls
+                    val remainingSelection = if (rendered.scanning || (rendered.stale && !current.resultsStale)) persistentSetOf<String>() else current.selectedSourceUrls
                         .intersect(availableUrls)
                         .toImmutableSet()
                     current.copy(
@@ -196,7 +223,10 @@ class BookSourceDedupViewModel(
                         scanCheckpointAvailable = rendered.checkpointAvailable,
                         scanIncomplete = rendered.incomplete,
                         pendingCheckQueue = rendered.pendingCheckQueue,
+                        hasScanRecord = rendered.hasRecord,
+                        scanAlgorithmOutdated = rendered.algorithmOutdated,
                         resultsStale = rendered.stale,
+                        verifying = rendered.verifying,
                         checkProgress = rendered.checkProgress,
                         checkOptions = rendered.checkOptions,
                         selectedSourceUrls = remainingSelection,
@@ -223,7 +253,10 @@ class BookSourceDedupViewModel(
         val checkpointAvailable: Boolean,
         val incomplete: Boolean,
         val pendingCheckQueue: Boolean,
+        val hasRecord: Boolean,
+        val algorithmOutdated: Boolean,
         val stale: Boolean,
+        val verifying: Boolean,
         val checkProgress: String?,
         val checkOptions: BookSourceCheckOptionsUi,
     )
@@ -236,11 +269,8 @@ class BookSourceDedupViewModel(
         checkState: BookSourceCheckState,
         settings: CheckSourceSettings,
     ): RenderedDedupSnapshot {
-        val rawGroups = if (scan.coordinator.isScanning && scan.coordinator.partialGroups.isNotEmpty()) {
-            scan.coordinator.partialGroups
-        } else {
-            scan.persistedGroups
-        }
+        // 阶段性候选还未完成唯一分组，只展示上一次完整结果，禁用自动选择与删除。
+        val rawGroups = scan.persistedGroups
         val liveByUrl = scan.liveParts.associateBy { it.bookSourceUrl }
         val uiGroups = rawGroups.mapNotNull { group ->
             val liveMembers = group.sources.filter { it.sourceUrl in liveByUrl }
@@ -292,7 +322,10 @@ class BookSourceDedupViewModel(
             checkpointAvailable = scan.meta.checkpointAvailable && !scan.coordinator.isScanning,
             incomplete = scan.meta.incomplete && !scan.coordinator.isScanning,
             pendingCheckQueue = pendingCheckQueue,
+            hasRecord = scan.meta.hasRecord,
+            algorithmOutdated = scan.meta.algorithmOutdated,
             stale = scan.meta.stale,
+            verifying = scan.meta.verifying || checkState.isRunning,
             checkProgress = if (checkState.isRunning) {
                 application.getString(
                     R.string.progress_show,
@@ -330,7 +363,10 @@ class BookSourceDedupViewModel(
                 }
             }
 
+            BookSourceDedupIntent.ClearFilters -> _uiState.update { it.withClearedFilters() }
+
             BookSourceDedupIntent.ConfirmRescan -> {
+                if (_uiState.value.scanning || _uiState.value.initialLoading) return
                 _uiState.update { it.copy(showRescanPrompt = false) }
                 scanCoordinator.startScan(resumeFromCheckpoint = false)
             }
@@ -439,6 +475,16 @@ class BookSourceDedupViewModel(
                 )
             }
 
+            BookSourceDedupIntent.SelectRedundantKeepingRecommended -> _uiState.update { state ->
+                // 只勾选当前筛选结果中的冗余源，替换历史选择，避免与旧选择混合导致误删
+                if (!state.canUseRecommendations || scanCoordinator.state.value.isScanning) return@update state
+                val redundant = selectRedundantKeepingRecommended(state.visibleGroups)
+                state.copy(
+                    selectionMode = redundant.isNotEmpty(),
+                    selectedSourceUrls = redundant.toImmutableSet(),
+                )
+            }
+
             BookSourceDedupIntent.ExitSelectionMode -> _uiState.update { state ->
                 // 退出选择模式时保留筛选与搜索条件
                 state.copy(
@@ -529,209 +575,257 @@ class BookSourceDedupViewModel(
                 _effects.tryEmit(BookSourceDedupEffect.CancelCheck)
             }
 
-            is BookSourceDedupIntent.PrepareDelete -> prepareDelete(setOf(intent.sourceUrl), isSingle = true)
-            is BookSourceDedupIntent.PrepareDeleteBatch -> prepareDelete(intent.sourceUrls, isSingle = false)
-            BookSourceDedupIntent.CancelDelete -> {
-                if (_uiState.value.deletePreview?.executing == true) return
+            BookSourceDedupIntent.InspectSources -> {
+                if (scanCoordinator.state.value.isScanning) return
                 prepareDeleteJob?.cancel()
-                prepareDeleteJob = null
-                _uiState.update { it.copy(deletePreview = null) }
-            }
-            is BookSourceDedupIntent.SelectDeleteTarget -> _uiState.update { state ->
-                state.copy(
-                    deletePreview = state.deletePreview?.let { preview ->
-                        preview.copy(
-                            targetsBySource = (preview.targetsBySource + (intent.sourceUrl to intent.targetUrl))
-                                .toImmutableMap(),
-                        )
+                prepareDeleteJob = viewModelScope.launch {
+                    try {
+                        val options = bookSourceRepository.getAllPart().map {
+                            BookSourceDeleteTargetOptionUi(it.bookSourceUrl, it.bookSourceName)
+                        }.toImmutableList()
+                        ensureActive()
+                        _uiState.update { it.copy(inspectOptions = options) }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        showError(error)
                     }
-                )
-            }
-            is BookSourceDedupIntent.SelectDeleteTargetForAll -> _uiState.update { state ->
-                state.copy(
-                    deletePreview = state.deletePreview?.let { preview ->
-                        preview.copy(
-                            targetsBySource = preview.items
-                                .associate { it.sourceUrl to intent.targetUrl }
-                                .toImmutableMap(),
-                        )
-                    }
-                )
-            }
-            is BookSourceDedupIntent.SetDeleteCookieDecision -> _uiState.update { state ->
-                state.copy(
-                    deletePreview = state.deletePreview?.copy(cookieDecision = intent.decision)
-                )
-            }
-            is BookSourceDedupIntent.SetDeleteOverwriteConflicts -> _uiState.update { state ->
-                state.copy(
-                    deletePreview = state.deletePreview?.copy(overwriteDataConflicts = intent.overwrite)
-                )
-            }
-            is BookSourceDedupIntent.SetDeleteUnknownCache -> _uiState.update { state ->
-                state.copy(
-                    deletePreview = state.deletePreview?.copy(deleteUnknownCache = intent.delete)
-                )
-            }
-            BookSourceDedupIntent.ConfirmDirectDelete -> executeDirectDelete()
-            BookSourceDedupIntent.ConfirmMigrateAndDelete -> executeMigrateAndDelete()
-            BookSourceDedupIntent.RetryFailedDeletes -> retryFailedDeletes()
-            BookSourceDedupIntent.DismissDeleteOutcomes -> _uiState.update {
-                it.copy(deletePreview = null)
-            }
-        }
-    }
-
-    private fun prepareDelete(requestedUrls: Set<String>, isSingle: Boolean) {
-        if (requestedUrls.isEmpty()) return
-        val retainedUrls = _uiState.value.groups
-            .flatMap { it.sources }
-            .filter { it.isRetained }
-            .mapTo(hashSetOf()) { it.sourceUrl }
-        val partition = partitionRetainedForDelete(requestedUrls, retainedUrls)
-        if (partition.deletableUrls.isEmpty()) {
-            val msg = if (isSingle) {
-                application.getString(R.string.book_source_dedup_retained_protected)
-            } else {
-                application.getString(R.string.book_source_dedup_all_retained_skipped)
-            }
-            _effects.tryEmit(BookSourceDedupEffect.ShowMessage(msg))
-            return
-        }
-        if (partition.skippedRetainedUrls.isNotEmpty()) {
-            _effects.tryEmit(
-                BookSourceDedupEffect.ShowMessage(
-                    application.getString(
-                        R.string.book_source_dedup_retained_skipped_count,
-                        partition.skippedRetainedUrls.size,
-                    )
-                )
-            )
-        }
-
-        val targetIds = partition.deletableUrls.toImmutableSet()
-        prepareDeleteJob?.cancel()
-        _uiState.update {
-            it.copy(deletePreview = BookSourceDeletePreviewState(sourceUrls = targetIds, loading = true))
-        }
-        prepareDeleteJob = viewModelScope.launch {
-            val namesByUrl = bookSourceRepository.getAllPart()
-                .associate { it.bookSourceUrl to it.bookSourceName }
-            val impacts = deleteImpactUseCase.analyze(targetIds)
-            val targets = deleteImpactUseCase.listAvailableTargets(targetIds)
-            val fallbackTarget = targets.firstOrNull()?.bookSourceUrl
-            val currentGroups = _uiState.value.groups
-            val targetsBySource = impacts.associate { impact ->
-                val groupRecommended = currentGroups
-                    .firstOrNull { group -> group.sources.any { it.sourceUrl == impact.sourceUrl } }
-                    ?.recommendedUrl
-                    ?.takeIf { it !in targetIds }
-                impact.sourceUrl to (groupRecommended ?: fallbackTarget)
-            }.toImmutableMap()
-            _uiState.update { state ->
-                val current = state.deletePreview
-                if (current == null || !current.loading || current.sourceUrls != targetIds) {
-                    state
-                } else {
-                    state.copy(
-                        deletePreview = BookSourceDeletePreviewState(
-                            sourceUrls = targetIds,
-                            items = impacts.map { it.toDeleteImpactItemUi(namesByUrl[it.sourceUrl].orEmpty()) }
-                                .toImmutableList(),
-                            targetOptions = targets.map {
-                                BookSourceDeleteTargetOptionUi(it.bookSourceUrl, it.bookSourceName)
-                            }.toImmutableList(),
-                            targetsBySource = targetsBySource,
-                            loading = false,
-                        )
-                    )
                 }
             }
+            BookSourceDedupIntent.DismissInspect -> _uiState.update { it.copy(inspectOptions = null) }
+            is BookSourceDedupIntent.PrepareDelete -> prepareDelete(setOf(intent.sourceUrl))
+            is BookSourceDedupIntent.PrepareDeleteBatch -> prepareDelete(intent.sourceUrls)
+            BookSourceDedupIntent.CancelDelete, BookSourceDedupIntent.DismissDeleteOutcomes -> {
+                if (_uiState.value.deletePreview?.executing == true) return
+                prepareDeleteJob?.cancel()
+                matchingJob?.cancel()
+                _uiState.update { it.copy(deletePreview = null) }
+            }
+            is BookSourceDedupIntent.SelectDeleteTarget -> editPreview {
+                it.selectTarget(intent.sourceUrl, intent.targetUrl)
+            }
+            is BookSourceDedupIntent.SelectDeleteTargetForAll -> editPreview {
+                it.selectTarget(null, intent.targetUrl)
+            }
+            is BookSourceDedupIntent.SelectBookTarget -> editPreview { preview ->
+                val source = preview.matches.firstOrNull { it.bookUrl == intent.bookUrl } ?: return@editPreview preview
+                val targets = if (preview.targetsBySource[source.sourceUrl] == null) {
+                    (preview.targetsBySource + (source.sourceUrl to intent.targetUrl)).toImmutableMap()
+                } else preview.targetsBySource
+                preview.copy(
+                    targetsBySource = targets,
+                    matches = preview.matches.map {
+                        if (it.bookUrl == intent.bookUrl) it.copy(targetUrl = intent.targetUrl, verified = false) else it
+                    }.toImmutableList(),
+                    credentialDecision = CredentialMigrationDecision.Unspecified,
+                    overwriteDataConflicts = false,
+                )
+            }
+            BookSourceDedupIntent.MatchBooks -> matchBooks()
+            BookSourceDedupIntent.CancelMatching -> {
+                matchingJob?.cancel()
+                _uiState.update { it.copy(deletePreview = it.deletePreview?.copy(matching = false)) }
+            }
+            is BookSourceDedupIntent.SetCredentials -> editPreview { it.copy(credentialDecision = intent.decision) }
+            is BookSourceDedupIntent.SetDeleteCookieDecision -> editPreview { it.copy(cookieDecision = intent.decision) }
+            is BookSourceDedupIntent.SetDeleteOverwriteConflicts -> editPreview {
+                it.copy(overwriteDataConflicts = intent.overwrite)
+            }
+            is BookSourceDedupIntent.SetDeleteUnknownCache -> editPreview { it.copy(deleteUnknownCache = intent.delete) }
+            BookSourceDedupIntent.ConfirmDirectDelete -> executeDelete(migrate = false)
+            BookSourceDedupIntent.ConfirmMigrateAndDelete -> executeDelete(migrate = true)
+            BookSourceDedupIntent.RetryFailedDeletes -> {
+                val previous = _uiState.value.deletePreview ?: return
+                val failed = previous.outcomes.filterNot { it.deleted }.mapTo(hashSetOf()) { it.sourceUrl }
+                prepareDelete(failed, previous)
+            }
         }
     }
 
-    private fun executeDirectDelete() {
+    private fun editPreview(transform: (BookSourceDeletePreviewState) -> BookSourceDeletePreviewState) {
+        _uiState.update { state ->
+            val preview = state.deletePreview ?: return@update state
+            if (preview.loading || preview.executing || preview.matching || preview.outcomes.isNotEmpty()) state
+            else state.copy(deletePreview = transform(preview))
+        }
+    }
+
+    private fun prepareDelete(requestedUrls: Set<String>, retry: BookSourceDeletePreviewState? = null) {
+        if (requestedUrls.isEmpty() || scanCoordinator.state.value.isScanning) return
+        if (_uiState.value.deletePreview?.executing == true) return
+        prepareDeleteJob?.cancel()
+        matchingJob?.cancel()
+        _uiState.update {
+            it.copy(
+                inspectOptions = null,
+                deletePreview = BookSourceDeletePreviewState(sourceUrls = requestedUrls.toImmutableSet()),
+            )
+        }
+        prepareDeleteJob = viewModelScope.launch {
+            try {
+                // 检查入口也能选择非重复源，保护范围不能仅取自当前分组。
+                val retained = governancePreferences.state.first().retainedSourceUrls
+                val partition = partitionRetainedForDelete(requestedUrls, retained)
+                val targetIds = partition.deletableUrls.toImmutableSet()
+                if (partition.skippedRetainedUrls.isNotEmpty()) {
+                    val message = when {
+                        requestedUrls.size == 1 -> application.getString(R.string.book_source_dedup_retained_protected)
+                        targetIds.isEmpty() -> application.getString(R.string.book_source_dedup_all_retained_skipped)
+                        else -> application.getString(
+                            R.string.book_source_dedup_retained_skipped_count, partition.skippedRetainedUrls.size
+                        )
+                    }
+                    _effects.tryEmit(BookSourceDedupEffect.ShowMessage(message))
+                    if (targetIds.isEmpty()) {
+                        _uiState.update { it.copy(deletePreview = null) }
+                        return@launch
+                    }
+                }
+                val names = bookSourceRepository.getAllPart().associate { it.bookSourceUrl to it.bookSourceName }
+                val items = deleteImpactUseCase.analyze(targetIds).map {
+                    it.toDeleteImpactItemUi(names[it.sourceUrl].orEmpty())
+                }.toImmutableList()
+                val targets = if (items.any { it.hasImpact }) {
+                    withContext(Dispatchers.Default) {
+                        deleteImpactUseCase.listAvailableTargets(targetIds).map {
+                            BookSourceDeleteTargetOptionUi(it.bookSourceUrl, it.bookSourceName, it.behaviorFingerprint())
+                        }.toImmutableList()
+                    }
+                } else kotlinx.collections.immutable.persistentListOf()
+                val available = targets.mapTo(hashSetOf()) { it.sourceUrl }
+                val oldChoices = items.filter { it.hasImpact }.mapNotNull { item ->
+                    retry?.targetsBySource?.get(item.sourceUrl)?.takeIf { it in available }?.let { item.sourceUrl to it }
+                }.toMap().toImmutableMap()
+                ensureActive()
+                val preview = BookSourceDeletePreviewState(
+                    sourceUrls = targetIds,
+                    items = items,
+                    targetOptions = targets,
+                    targetsBySource = oldChoices,
+                    loading = false,
+                )
+                _uiState.update { it.copy(deletePreview = preview) }
+                if (retry != null && retry.targetsBySource.isNotEmpty() && items.any { it.referencedBookCount > 0 }) {
+                    matchBooks()
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                _uiState.update { it.copy(deletePreview = null) }
+                showError(error)
+            }
+        }
+    }
+
+    private fun matchBooks() {
+        val state = _uiState.value
+        val preview = state.deletePreview ?: return
+        if (preview.loading || preview.executing || preview.matching || preview.targetOptions.isEmpty()) return
+        val preferred = buildMap<String, String?> {
+            if (state.canUseRecommendations) {
+                state.groups.forEach { group ->
+                    if (group.recommendedUrl !in preview.sourceUrls) {
+                        group.sources.forEach { put(it.sourceUrl, group.recommendedUrl) }
+                    }
+                }
+            }
+            putAll(preview.targetsBySource)
+        }
+        matchingJob?.cancel()
+        _uiState.update { it.copy(deletePreview = preview.copy(matching = true, progressTotal = 0)) }
+        matchingJob = viewModelScope.launch {
+            try {
+                val matches = safeDeleteUseCase.smartMatch(preview.sourceUrls, preferred) { current, total, name ->
+                    ensureActive()
+                    updateProgress(current, total, name)
+                }.map { BookSourceBookMatchUi(it.sourceUrl, it.bookUrl, it.name, it.author, it.targetUrl) }
+                ensureActive()
+                // 书籍逐本选择。源级变量默认跟随匹配书籍最多的目标，仍需展示给用户确认。
+                val targets = preview.targetsBySource.toMutableMap()
+                matches.groupBy { it.sourceUrl }.forEach { (source, results) ->
+                    targets[source] = results.mapNotNull { it.targetUrl }.groupingBy { it }.eachCount()
+                        .maxByOrNull { it.value }?.key
+                }
+                _uiState.update {
+                    it.copy(deletePreview = preview.copy(
+                        matches = matches.toImmutableList(),
+                        targetsBySource = targets.toImmutableMap(),
+                        overwriteDataConflicts = false,
+                        credentialDecision = CredentialMigrationDecision.Unspecified,
+                        cookieDecision = io.legado.app.domain.usecase.CookieMigrationDecision.Keep,
+                    ))
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                _uiState.update { it.copy(deletePreview = preview) }
+                showError(error)
+            }
+        }
+    }
+
+    private fun updateProgress(current: Int, total: Int, name: String) {
+        _uiState.update { state ->
+            val preview = state.deletePreview ?: return@update state
+            if (!preview.executing && !preview.matching) return@update state
+            state.copy(deletePreview = preview.copy(
+                progressCurrent = current, progressTotal = total, progressSourceName = name,
+            ))
+        }
+    }
+
+    private fun executeDelete(migrate: Boolean) {
         val preview = _uiState.value.deletePreview ?: return
-        if (preview.executing) return
-        _uiState.update { it.copy(deletePreview = preview.copy(executing = true)) }
+        if (preview.loading || preview.executing || preview.matching || preview.outcomes.isNotEmpty()) return
+        if (migrate && !preview.canConfirmMigrate) return
+        _uiState.update {
+            it.copy(deletePreview = preview.copy(
+                executing = true, progressCurrent = 0, progressTotal = preview.sourceUrls.size, progressSourceName = "",
+            ))
+        }
+        val namesByUrl = preview.items.associate { it.sourceUrl to it.sourceName }
+        val revisions = preview.items.associate { it.sourceUrl to it.revision }
+        val progress = { current: Int, total: Int, url: String -> updateProgress(current, total, namesByUrl[url] ?: url) }
         viewModelScope.launch {
             try {
-                val outcomes = safeDeleteUseCase.deleteDirect(preview.sourceUrls)
+                val outcomes = if (migrate) {
+                    safeDeleteUseCase.migrateAndDelete(
+                        sourceUrls = preview.sourceUrls,
+                        targetsBySource = preview.targetsBySource,
+                        targetsByBook = preview.matches.associate { it.bookUrl to it.targetUrl },
+                        expectedRevisions = revisions,
+                        expectedTargetFingerprints = preview.targetOptions.associate { it.sourceUrl to it.fingerprint },
+                        credentialDecision = preview.credentialDecision,
+                        cookieDecision = preview.cookieDecision,
+                        overwriteDataConflicts = preview.overwriteDataConflicts,
+                        deleteUnknownCache = preview.deleteUnknownCache,
+                        onSourceProgress = progress,
+                    )
+                } else {
+                    safeDeleteUseCase.deleteDirect(
+                        sourceUrls = preview.sourceUrls, expectedRevisions = revisions, onSourceProgress = progress,
+                    )
+                }
                 val deleted = outcomes.filter { it.deleted }.mapTo(hashSetOf()) { it.sourceUrl }
                 _uiState.update { state ->
-                    val remainingSelection = (state.selectedSourceUrls - deleted).toImmutableSet()
+                    val remaining = (state.selectedSourceUrls - deleted).toImmutableSet()
                     state.copy(
-                        selectedSourceUrls = remainingSelection,
-                        selectionMode = remainingSelection.isNotEmpty(),
-                        deletePreview = if (outcomes.all { it.deleted }) null else {
-                            state.deletePreview?.copy(
-                                executing = false,
-                                outcomes = outcomes.map { it.toUi() }.toImmutableList(),
-                            )
+                        selectedSourceUrls = remaining,
+                        selectionMode = remaining.isNotEmpty(),
+                        deletePreview = if (!migrate && outcomes.all { it.deleted }) null else {
+                            preview.copy(outcomes = outcomes.map { it.toUi() }.toImmutableList())
                         },
                     )
                 }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                _uiState.update { it.copy(deletePreview = preview) }
+                showError(error)
+            } finally {
                 refreshPersistedScan()
-            } catch (error: Throwable) {
-                _uiState.update { state ->
-                    state.copy(deletePreview = state.deletePreview?.copy(executing = false))
-                }
-                _effects.tryEmit(
-                    BookSourceDedupEffect.ShowMessage(
-                        error.localizedMessage ?: application.getString(R.string.error)
-                    )
-                )
             }
         }
-    }
-
-    private fun executeMigrateAndDelete() {
-        val preview = _uiState.value.deletePreview ?: return
-        if (preview.executing) return
-        _uiState.update { it.copy(deletePreview = preview.copy(executing = true)) }
-        viewModelScope.launch {
-            try {
-                val outcomes = safeDeleteUseCase.migrateAndDelete(
-                    sourceUrls = preview.sourceUrls,
-                    targetsBySource = preview.targetsBySource,
-                    cookieDecision = preview.cookieDecision,
-                    overwriteDataConflicts = preview.overwriteDataConflicts,
-                    deleteUnknownCache = preview.deleteUnknownCache,
-                )
-                val deleted = outcomes.filter { it.deleted }.mapTo(hashSetOf()) { it.sourceUrl }
-                _uiState.update { state ->
-                    val remainingSelection = (state.selectedSourceUrls - deleted).toImmutableSet()
-                    state.copy(
-                        selectedSourceUrls = remainingSelection,
-                        selectionMode = remainingSelection.isNotEmpty(),
-                        deletePreview = state.deletePreview?.copy(
-                            executing = false,
-                            outcomes = outcomes.map { it.toUi() }.toImmutableList(),
-                        ),
-                    )
-                }
-                refreshPersistedScan()
-            } catch (error: Throwable) {
-                _uiState.update { state ->
-                    state.copy(deletePreview = state.deletePreview?.copy(executing = false))
-                }
-                _effects.tryEmit(
-                    BookSourceDedupEffect.ShowMessage(
-                        error.localizedMessage ?: application.getString(R.string.error)
-                    )
-                )
-            }
-        }
-    }
-
-    private fun retryFailedDeletes() {
-        val preview = _uiState.value.deletePreview ?: return
-        val failedUrls = preview.outcomes.filterNot { it.deleted }.mapTo(hashSetOf()) { it.sourceUrl }
-        if (failedUrls.isEmpty()) {
-            _uiState.update { it.copy(deletePreview = null) }
-            return
-        }
-        prepareDelete(failedUrls, isSingle = failedUrls.size == 1)
     }
 
     private fun BookSourceCheckOptionsUi.toSettings(): CheckSourceSettings = CheckSourceSettings(

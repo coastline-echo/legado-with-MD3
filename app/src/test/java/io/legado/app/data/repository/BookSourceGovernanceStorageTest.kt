@@ -72,7 +72,7 @@ class BookSourceGovernanceStorageTest {
     }
 
     @Test
-    fun `dedup scan storage compresses large json and stays compatible with plain json`() {
+    fun `dedup scan storage compresses large json and rejects invalid snapshots`() {
         val largeJson = buildString {
             append('[')
             repeat(500) { index ->
@@ -82,12 +82,21 @@ class BookSourceGovernanceStorageTest {
             append(']')
         }
 
-        val encoded = encodeBookSourceDedupScanJson(largeJson)
+        val encoded = encodeBookSourceDedupScanJson { it.write(largeJson) }
         assertTrue(encoded.startsWith("gz:"))
         assertTrue(encoded.length < largeJson.length)
-        assertEquals(largeJson, decodeBookSourceDedupScanJson(encoded))
+        assertEquals(largeJson, decodeBookSourceDedupScanJson(encoded) { it.readText() })
 
-        val legacyPlain = """[{"url":"https://legacy.example.com"}]"""
-        assertEquals(legacyPlain, decodeBookSourceDedupScanJson(legacyPlain))
+        listOf("[]", "gz:broken").forEach { invalid ->
+            assertTrue(runCatching { decodeBookSourceDedupScanJson(invalid) { it.readText() } }.isFailure)
+        }
+    }
+
+    @Test
+    fun `variable keys distinguish overlapping source and variable names`() {
+        val owners = setOf("a", "a_b")
+        assertEquals(null, io.legado.app.data.entities.migratedVariableKey("v_a_b_token", owners))
+        assertEquals("v2_1_a_token", io.legado.app.data.entities.migratedVariableKey("v_a_token", owners))
+        assertEquals("v2_3_a_b_token", io.legado.app.data.entities.sourceVariableKey("a_b", "token"))
     }
 }

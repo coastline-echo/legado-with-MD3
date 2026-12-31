@@ -21,7 +21,6 @@ data class PersistedBookSourceDedupMember(
     val hasCookie: Boolean = false,
     val hasVariablesOrCache: Boolean = false,
     val evidenceTypes: List<BookSourceMatchType> = emptyList(),
-    val relationshipEvidence: List<BookSourceRelationshipEvidence> = emptyList(),
     val reasons: List<BookSourceRecommendationReason> = emptyList(),
 )
 
@@ -41,6 +40,7 @@ data class PersistedBookSourceDedupScan(
     val hasCheckpoint: Boolean,
     val isStale: Boolean,
     val updatedAt: Long,
+    val algorithmOutdated: Boolean = false,
 )
 
 fun BookSourceCandidateGroup.toPersistedDto(): PersistedBookSourceDedupGroup =
@@ -58,7 +58,6 @@ fun BookSourceCandidateGroup.toPersistedDto(): PersistedBookSourceDedupGroup =
                 hasCookie = profile.hasCookie,
                 hasVariablesOrCache = profile.hasVariablesOrCache,
                 evidenceTypes = profile.evidenceTypes,
-                relationshipEvidence = profile.relationshipEvidence,
                 reasons = profile.reasons,
             )
         },
@@ -83,7 +82,17 @@ class BookSourceDedupScanRunner(
     suspend fun loadPersistedSnapshot(): PersistedBookSourceDedupScan? {
         val record = safeGetRecord() ?: return null
         // 分组算法升级后旧结果一律作废，避免展示缺少新分组类型的过期结论。
-        if (record.algorithmVersion != SCAN_ALGORITHM_VERSION) return null
+        if (record.algorithmVersion != SCAN_ALGORITHM_VERSION) {
+            return PersistedBookSourceDedupScan(
+                status = record.status,
+                sourceSignature = "",
+                groups = emptyList(),
+                hasCheckpoint = false,
+                isStale = false,
+                updatedAt = record.updatedAt,
+                algorithmOutdated = true,
+            )
+        }
         val groups = withContext(Dispatchers.Default) { decodeGroups(record.resultJson) }
         return PersistedBookSourceDedupScan(
             status = record.status,
@@ -128,15 +137,14 @@ class BookSourceDedupScanRunner(
     suspend fun run(
         resumeFromCheckpoint: Boolean,
         onProgress: (BookSourceScanProgress) -> Unit = {},
-        onPartialGroups: (List<PersistedBookSourceDedupGroup>) -> Unit = {},
     ): List<PersistedBookSourceDedupGroup> {
-        val existing = safeGetRecord()
+        val existing = safeGetRecord()?.takeIf { it.algorithmVersion == SCAN_ALGORITHM_VERSION }
         val preservedResultJson = existing?.resultJson
         var latestCheckpointJson = if (resumeFromCheckpoint) existing?.checkpointJson else null
         val initialCheckpoint = withContext(Dispatchers.Default) {
             if (resumeFromCheckpoint) decodeCheckpoint(latestCheckpointJson) else null
         }
-        var activeSignature = existing?.sourceSignature.orEmpty()
+        val completedSignature = existing?.sourceSignature.orEmpty()
         var lastPhase: String? = BookSourceScanPhase.Indexing.name
         var lastCompleted = 0
         var lastTotal = 0
@@ -148,7 +156,7 @@ class BookSourceDedupScanRunner(
                     phase = lastPhase,
                     completed = 0,
                     total = 0,
-                    sourceSignature = activeSignature,
+                    sourceSignature = completedSignature,
                     algorithmVersion = SCAN_ALGORITHM_VERSION,
                     resultJson = preservedResultJson,
                     checkpointJson = latestCheckpointJson,
@@ -161,9 +169,8 @@ class BookSourceDedupScanRunner(
             val scanResult = dedupUseCase.scanWithSignature(
                 checkpoint = initialCheckpoint,
                 onCheckpoint = { checkpoint ->
-                    activeSignature = checkpoint.sourceSignature
                     val encodedCp = withContext(Dispatchers.Default) {
-                        encodeBookSourceDedupScanJson(GSON.toJson(checkpoint))
+                        encodeBookSourceDedupScanJson { GSON.toJson(checkpoint, it) }
                     }
                     latestCheckpointJson = encodedCp
                     withContext(Dispatchers.IO) {
@@ -173,7 +180,7 @@ class BookSourceDedupScanRunner(
                                 phase = lastPhase,
                                 completed = lastCompleted,
                                 total = lastTotal,
-                                sourceSignature = activeSignature,
+                                sourceSignature = completedSignature,
                                 algorithmVersion = SCAN_ALGORITHM_VERSION,
                                 resultJson = preservedResultJson,
                                 checkpointJson = encodedCp,
@@ -182,9 +189,6 @@ class BookSourceDedupScanRunner(
                         )
                     }
                 },
-                onPartialGroups = { partial ->
-                    onPartialGroups(partial.map { it.toPersistedDto() })
-                },
                 onProgress = { progress ->
                     lastPhase = progress.phase.name
                     lastCompleted = progress.completed
@@ -192,10 +196,9 @@ class BookSourceDedupScanRunner(
                     onProgress(progress)
                 },
             )
-            activeSignature = scanResult.sourceSignature
             val slimGroups = scanResult.groups.map { it.toPersistedDto() }
             val encodedResult = withContext(Dispatchers.Default) {
-                encodeBookSourceDedupScanJson(GSON.toJson(slimGroups))
+                encodeBookSourceDedupScanJson { GSON.toJson(slimGroups, it) }
             }
             withContext(Dispatchers.IO) {
                 scanRepository.save(
@@ -204,7 +207,7 @@ class BookSourceDedupScanRunner(
                         phase = BookSourceScanPhase.Finalizing.name,
                         completed = lastTotal,
                         total = lastTotal,
-                        sourceSignature = activeSignature,
+                        sourceSignature = scanResult.sourceSignature,
                         algorithmVersion = SCAN_ALGORITHM_VERSION,
                         resultJson = encodedResult,
                         checkpointJson = null,
@@ -221,7 +224,7 @@ class BookSourceDedupScanRunner(
                         phase = lastPhase,
                         completed = lastCompleted,
                         total = lastTotal,
-                        sourceSignature = activeSignature,
+                        sourceSignature = completedSignature,
                         algorithmVersion = SCAN_ALGORITHM_VERSION,
                         resultJson = preservedResultJson,
                         checkpointJson = latestCheckpointJson,
@@ -238,7 +241,7 @@ class BookSourceDedupScanRunner(
                         phase = lastPhase,
                         completed = lastCompleted,
                         total = lastTotal,
-                        sourceSignature = activeSignature,
+                        sourceSignature = completedSignature,
                         algorithmVersion = SCAN_ALGORITHM_VERSION,
                         resultJson = preservedResultJson,
                         checkpointJson = latestCheckpointJson,
@@ -263,26 +266,17 @@ class BookSourceDedupScanRunner(
 
     private fun decodeGroups(raw: String?): List<PersistedBookSourceDedupGroup> {
         if (raw.isNullOrBlank()) return emptyList()
-        val json = decodeBookSourceDedupScanJson(raw)
-        val slim = runCatching {
-            GSON.fromJson(json, Array<PersistedBookSourceDedupGroup>::class.java)?.toList()
-        }.getOrNull()
-        if (slim != null && slim.all { !it.recommendedUrl.isNullOrBlank() && it.sources.isNotEmpty() }) {
-            return slim
+        val groups = decodeBookSourceDedupScanJson(raw) {
+            GSON.fromJson(it, Array<PersistedBookSourceDedupGroup>::class.java).toList()
         }
-        // 兼容旧版完整 BookSourceCandidateGroup 快照
-        return runCatching {
-            GSON.fromJson(json, Array<BookSourceCandidateGroup>::class.java)
-                ?.map { it.toPersistedDto() }
-                .orEmpty()
-        }.getOrDefault(emptyList())
+        require(groups.all { group -> group.sources.any { it.sourceUrl == group.recommendedUrl } })
+        return groups
     }
 
     private fun decodeCheckpoint(raw: String?): BookSourceScanCheckpoint? {
         if (raw.isNullOrBlank()) return null
-        val json = decodeBookSourceDedupScanJson(raw)
         return runCatching {
-            GSON.fromJson(json, BookSourceScanCheckpoint::class.java)
+            decodeBookSourceDedupScanJson(raw) { GSON.fromJson(it, BookSourceScanCheckpoint::class.java) }
         }.getOrNull()
     }
 }

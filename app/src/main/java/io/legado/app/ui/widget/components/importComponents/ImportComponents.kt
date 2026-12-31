@@ -30,6 +30,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -41,7 +42,6 @@ import androidx.compose.ui.unit.dp
 import com.google.gson.JsonElement
 import com.google.gson.JsonNull
 import com.google.gson.JsonObject
-import com.google.gson.JsonParser
 import com.google.gson.JsonPrimitive
 import io.legado.app.R
 import io.legado.app.ui.theme.LegadoTheme
@@ -57,6 +57,7 @@ import io.legado.app.ui.widget.components.progressIndicator.AppCircularProgressI
 import io.legado.app.ui.widget.components.settingItem.SwitchSettingItem
 import io.legado.app.ui.widget.components.text.AppText
 import io.legado.app.utils.GSON
+import io.legado.app.utils.GSONStrict
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
 
@@ -262,8 +263,9 @@ fun <T> BatchImportDialog(
     ) {
         if (isEditing) {
             BatchImportJsonEditContent(
-                data = editingItem.data,
-                version = currentState.version,
+                draft = remember(currentState.source, editingIndex, currentState.version) {
+                    ImportJsonDraft(editingItem.data)
+                },
                 onDataChange = { data ->
                     editingIndex?.let { onUpdateItem(it, data) }
                 }
@@ -320,13 +322,13 @@ fun <T> BatchImportDialog(
 @SuppressLint("ConfigurationScreenWidthHeight")
 @Composable
 internal fun <T> BatchImportJsonEditContent(
-    data: T,
-    version: Int,
-    onDataChange: (T) -> Unit,
+    draft: ImportJsonDraft<T>,
+    onDataChange: (T) -> Unit = {},
     priorityKeys: List<String> = emptyList(),
+    scrollToError: Boolean = false,
     fieldLabel: @Composable (String) -> String = { it },
 ) {
-    val jsonObject = remember(data, version) { data.toImportJsonObject() }
+    val jsonObject = draft.original
 
     if (jsonObject == null) {
         AppText(stringResource(R.string.edit_not_supported))
@@ -343,7 +345,15 @@ internal fun <T> BatchImportJsonEditContent(
         }
     }
 
+    val listState = androidx.compose.foundation.lazy.rememberLazyListState()
+    LaunchedEffect(scrollToError) {
+        if (scrollToError) {
+            val first = entries.indexOfFirst { it.key in draft.errors }
+            if (first >= 0) listState.scrollToItem(first)
+        }
+    }
     LazyColumn(
+        state = listState,
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(max = LocalConfiguration.current.screenHeightDp.dp * 0.58f),
@@ -358,10 +368,9 @@ internal fun <T> BatchImportJsonEditContent(
                 name = entry.key,
                 label = fieldLabel(entry.key),
                 value = entry.value,
-                onValueChange = { value ->
-                    val updatedJsonObject = data.toImportJsonObject() ?: return@BatchImportJsonField
-                    updatedJsonObject.add(entry.key, value)
-                    updatedJsonObject.toImportDataLike(data)?.let(onDataChange)
+                text = draft.inputs[entry.key] ?: entry.value.toImportEditText(),
+                onValueChange = { input ->
+                    if (draft.change(entry.key, input)) onDataChange(draft.value)
                 }
             )
         }
@@ -372,7 +381,8 @@ internal fun <T> BatchImportJsonEditContent(
 private fun BatchImportJsonField(
     name: String,
     value: JsonElement,
-    onValueChange: (JsonElement) -> Unit,
+    text: String,
+    onValueChange: (String) -> Unit,
     label: String = name,
 ) {
     val primitive = value.takeIf { it.isJsonPrimitive }?.asJsonPrimitive
@@ -382,8 +392,8 @@ private fun BatchImportJsonField(
         ) {
             SwitchSettingItem(
                 title = label,
-                checked = primitive.asBoolean,
-                onCheckedChange = { onValueChange(JsonPrimitive(it)) }
+                checked = text.toBoolean(),
+                onCheckedChange = { onValueChange(it.toString()) }
             )
         }
 
@@ -391,15 +401,10 @@ private fun BatchImportJsonField(
     }
 
     val isJsonText = value.isJsonObject || value.isJsonArray
-    val initialText = value.toImportEditText()
-    var text by remember(name, initialText) { mutableStateOf(initialText) }
 
     AppTextField(
         value = text,
-        onValueChange = { newText ->
-            text = newText
-            newText.toImportJsonElement(value)?.let(onValueChange)
-        },
+        onValueChange = onValueChange,
         label = label,
         modifier = Modifier.fillMaxWidth(),
         // 长 URL / 长规则允许换行展示，避免单行截断看不全
@@ -436,7 +441,7 @@ fun ImportItemRow(
                 style = LegadoTheme.typography.labelMedium,
                 color = when (status) {
                     ImportStatus.New -> LegadoTheme.colorScheme.primary
-                    ImportStatus.Update -> LegadoTheme.colorScheme.secondary
+                    ImportStatus.Update -> LegadoTheme.colorScheme.onSurfaceVariant
                     ImportStatus.Error -> LegadoTheme.colorScheme.error
                     else -> LegadoTheme.colorScheme.outline
                 },
@@ -450,6 +455,36 @@ fun ImportItemRow(
             )
         }
     )
+}
+
+// 以字段为单位保留原始输入，避免 URL 相同的书源被 equals 合并，也保留暂时无法解析的文本。
+internal class ImportJsonDraft<T>(source: T) {
+    val original = source.toImportJsonObject()
+    private val fields = original?.deepCopy()
+    val inputs = mutableStateMapOf<String, String>()
+    val errors = mutableStateMapOf<String, Unit>()
+    var value: T = source
+        private set
+
+    fun change(key: String, text: String): Boolean {
+        val template = original?.get(key) ?: return false
+        val current = fields ?: return false
+        inputs[key] = text
+        val parsed = text.toImportJsonElement(template)
+        val previous = current.get(key)
+        val updated = parsed?.let {
+            current.add(key, it)
+            current.toImportDataLike(value)
+        }
+        if (updated == null) {
+            current.add(key, previous)
+            errors[key] = Unit
+            return false
+        }
+        errors.remove(key)
+        value = updated
+        return true
+    }
 }
 
 private fun Any?.toImportJsonObject(): JsonObject? {
@@ -479,13 +514,16 @@ private fun String.toImportJsonElement(oldValue: JsonElement): JsonElement? {
 
     if (oldValue.isJsonObject || oldValue.isJsonArray) {
         if (text.isEmpty()) return JsonNull.INSTANCE
-        return runCatching { JsonParser.parseString(this) }.getOrNull()
+        return runCatching { GSONStrict.fromJson(this, JsonElement::class.java) }.getOrNull()
+            ?.takeIf { it.isJsonNull || (it.isJsonObject && oldValue.isJsonObject) ||
+                (it.isJsonArray && oldValue.isJsonArray) }
     }
 
     if (!oldValue.isJsonPrimitive) return JsonPrimitive(this)
 
     val primitive = oldValue.asJsonPrimitive
     return when {
+        primitive.isBoolean -> text.toBooleanStrictOrNull()?.let { JsonPrimitive(it) }
         primitive.isNumber -> {
             if (text.isEmpty()) {
                 JsonNull.INSTANCE

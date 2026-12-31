@@ -58,6 +58,7 @@ fun <T> RuleListScaffold(
     onSelectInvert: () -> Unit,
     selectionSecondaryActions: List<ActionItem>,
     onDeleteSelected: (Set<Any>) -> Unit,
+    deleteConfirmationText: String? = null,
     onAddClick: (() -> Unit)? = null,
     floatingActionButton: @Composable () -> Unit = {
         onAddClick?.let { onClick ->
@@ -81,7 +82,7 @@ fun <T> RuleListScaffold(
         show = showDeleteConfirmDialog,
         onDismissRequest = { showDeleteConfirmDialog = false },
         title = stringResource(R.string.delete),
-        text = stringResource(R.string.sure_del),
+        text = deleteConfirmationText ?: stringResource(R.string.sure_del),
         confirmText = stringResource(R.string.ok),
         onConfirm = {
             onDeleteSelected(state.selectedIds)

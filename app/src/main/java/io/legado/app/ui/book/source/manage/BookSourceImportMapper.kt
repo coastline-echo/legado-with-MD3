@@ -5,6 +5,7 @@ import io.legado.app.data.entities.BookSource
 import io.legado.app.domain.usecase.BookSourceImportAnalysis
 import io.legado.app.domain.usecase.BookSourceImportDecision
 import io.legado.app.domain.usecase.BookSourceImportItemStatus
+import io.legado.app.utils.bookSourceImportDuplicateKey
 import io.legado.app.utils.isInvalidBookSourceImportPattern
 import io.legado.app.utils.splitNotBlank
 import kotlinx.collections.immutable.ImmutableList
@@ -16,9 +17,11 @@ internal sealed interface BookSourceSavePlan {
         val sources: List<BookSource>,
         val newCount: Int,
         val updateCount: Int,
-        val keepBothCount: Int,
+        val keepBothUrls: Set<String>,
         val skippedCount: Int,
-    ) : BookSourceSavePlan
+    ) : BookSourceSavePlan {
+        val keepBothCount: Int get() = keepBothUrls.size
+    }
 
     data class DuplicateTargetUrls(val urls: Set<String>) : BookSourceSavePlan
     data object InvalidTargetUrls : BookSourceSavePlan
@@ -33,6 +36,7 @@ internal fun BookSourceImportDecision?.selectsImport(): Boolean =
  */
 internal fun buildBookSourceImportWrappers(
     analysis: BookSourceImportAnalysis,
+    previous: Map<Int, BookSourceImportItemUi> = emptyMap(),
 ): ImmutableList<BookSourceImportItemUi> = analysis.candidates
     .sortedWith(
         compareBy<io.legado.app.domain.usecase.BookSourceImportCandidate> { it.displayGroupIndex }
@@ -40,9 +44,13 @@ internal fun buildBookSourceImportWrappers(
             .thenBy { it.originalIndex }
     )
     .map { candidate ->
+        val prior = previous[candidate.originalIndex]
         BookSourceImportItemUi(
-            data = candidate.source,
-            oldData = candidate.matchedLocal,
+            data = prior?.data?.takeIf { it.represents(candidate.source) }
+                ?: BookSourceImportSnapshot(candidate.source),
+            oldData = candidate.matchedLocal?.let { local ->
+                prior?.oldData?.takeIf { it.represents(local) } ?: BookSourceImportSnapshot(local)
+            },
             isSelected = candidate.selectable && candidate.defaultDecision.selectsImport(),
             status = candidate.status,
             underlyingLocalStatus = candidate.underlyingLocalStatus,
@@ -54,8 +62,9 @@ internal fun buildBookSourceImportWrappers(
             searchUrlHint = candidate.searchUrlHint,
             localReference = candidate.localReference,
             duplicateGroupKey = candidate.duplicateGroupKey,
+            siteGroupKey = candidate.siteGroupKey,
             displayGroupIndex = candidate.displayGroupIndex,
-            duplicatePeers = candidate.duplicatePeers.toImmutableList(),
+            duplicateCount = candidate.duplicatePeers.size,
             valueScore = candidate.valueScore,
             originalIndex = candidate.originalIndex,
         )
@@ -100,49 +109,94 @@ internal fun toggleBookSourceImportItem(
     }.toImmutableList()
 }
 
-/** 全选时按重复组仅选中每组推荐主项（最高分/最先出现），跳过非法项与次要重复项。 */
+/** 重新分析以原始行号恢复用户选择，优先保留未换地址的已选成员。 */
+internal fun reconcileImportItems(
+    analysis: BookSourceImportAnalysis,
+    items: List<BookSourceImportItemUi>,
+    editedIndex: Int,
+): ImmutableList<BookSourceImportItemUi> {
+    val previous = items.associateBy { it.originalIndex }
+    val occupied = hashSetOf<String>()
+    val restored = buildBookSourceImportWrappers(analysis, previous).map { item ->
+        val prior = previous[item.originalIndex]
+        if (prior == null || !item.isSelectable || !prior.isSelectable ||
+            prior.oldData?.bookSourceUrl != item.oldData?.bookSourceUrl ||
+            prior.data.bookSourceUrl != item.data.bookSourceUrl ||
+            prior.canKeepBoth != item.canKeepBoth
+        ) return@map item
+        if (prior.isSelected) item.duplicateGroupKey?.let(occupied::add)
+        item.copy(isSelected = prior.isSelected, decision = prior.decision)
+    }
+    return restored.map { item ->
+        val key = item.duplicateGroupKey
+        if (!item.isSelected || key == null) return@map item
+        val prior = previous[item.originalIndex]
+        val preserved = prior?.isSelected == true && (item.originalIndex != editedIndex ||
+            prior.data.bookSourceUrl == item.data.bookSourceUrl)
+        if (preserved || occupied.add(key)) item else item.deselected()
+    }.toImmutableList()
+}
+
+private fun BookSourceImportItemUi.deselected() = copy(
+    isSelected = false,
+    decision = if (oldData == null) BookSourceImportDecision.Skip else BookSourceImportDecision.KeepLocal,
+)
+
+private fun BookSourceImportItemUi.selected() = if (isSelected) this else copy(
+    isSelected = true,
+    decision = if (effectiveLocalStatus == BookSourceImportItemStatus.HostConflict && canKeepBoth) {
+        BookSourceImportDecision.KeepBoth
+    } else {
+        BookSourceImportDecision.UseImport
+    },
+)
+
+private fun importSelectionIndexes(
+    items: List<BookSourceImportItemUi>,
+    filter: BookSourceImportStatusFilter,
+    query: String,
+): Set<Int> {
+    val choices = hashMapOf<String, Int>()
+    val selected = hashSetOf<Int>()
+    items.forEachIndexed { index, item ->
+        if (!item.isSelectable || !matchesBookSourceImportFilter(item, filter) ||
+            !matchesBookSourceImportQuery(item, query)) return@forEachIndexed
+        val group = item.duplicateGroupKey
+        if (group == null) {
+            selected.add(index)
+        } else {
+            // 列表主项优先，若搜索只命中副项则选中该副项。手选成员始终优先。
+            if (item.isSelected || group !in choices) choices[group] = index
+        }
+    }
+    selected.addAll(choices.values)
+    return selected
+}
+
+internal fun isImportSelectionComplete(
+    items: List<BookSourceImportItemUi>,
+    filter: BookSourceImportStatusFilter,
+    query: String,
+): Boolean {
+    val indexes = importSelectionIndexes(items, filter, query)
+    return indexes.isNotEmpty() && items.indices.all { items[it].isSelected == (it in indexes) }
+}
+
+/** 全选替换整个批次的选择，取消全选只作用于当前范围。 */
 internal fun toggleAllBookSourceImportItems(
     items: List<BookSourceImportItemUi>,
     selected: Boolean,
+    filter: BookSourceImportStatusFilter = BookSourceImportStatusFilter.All,
+    query: String = "",
 ): ImmutableList<BookSourceImportItemUi> {
-    if (!selected) {
-        return items.map { item ->
-            if (!item.isSelectable) {
-                item
-            } else {
-                val fallback = if (item.oldData != null) {
-                    BookSourceImportDecision.KeepLocal
-                } else {
-                    BookSourceImportDecision.Skip
-                }
-                item.copy(isSelected = false, decision = fallback)
-            }
-        }.toImmutableList()
-    }
-    val recommendedByGroup = items
-        .filter { it.isSelectable && it.status != BookSourceImportItemStatus.InternalDuplicate }
-        .groupBy { it.duplicateGroupKey }
-        .mapValues { (_, group) ->
-            group.maxWithOrNull(
-                compareBy<BookSourceImportItemUi> { it.valueScore }
-                    .thenByDescending { -it.originalIndex }
-            )?.entryId
-        }
-    return items.map { item ->
-        if (!item.isSelectable) {
-            item
-        } else {
-            val isSecondaryDuplicate = item.status == BookSourceImportItemStatus.InternalDuplicate
-            val shouldSelect = !isSecondaryDuplicate &&
-                (item.duplicateGroupKey == null ||
-                    recommendedByGroup[item.duplicateGroupKey] == item.entryId)
-            val nextDecision = when {
-                !shouldSelect -> BookSourceImportDecision.Skip
-                item.effectiveLocalStatus == BookSourceImportItemStatus.HostConflict && item.canKeepBoth ->
-                    BookSourceImportDecision.KeepBoth
-                else -> BookSourceImportDecision.UseImport
-            }
-            item.copy(isSelected = shouldSelect, decision = nextDecision)
+    val indexes = if (selected) importSelectionIndexes(items, filter, query) else emptySet()
+    return items.mapIndexed { index, item ->
+        when {
+            index in indexes -> item.selected()
+            !item.isSelected -> item
+            selected || (matchesBookSourceImportFilter(item, filter) && matchesBookSourceImportQuery(item, query)) ->
+                item.deselected()
+            else -> item
         }
     }.toImmutableList()
 }
@@ -290,7 +344,7 @@ internal fun prepareBookSourcesForSave(
 ): BookSourceSavePlan {
     var newCount = 0
     var updateCount = 0
-    var keepBothCount = 0
+    val keepBothUrls = hashSetOf<String>()
     var skippedCount = 0
     val prepared = mutableListOf<BookSource>()
 
@@ -307,7 +361,7 @@ internal fun prepareBookSourcesForSave(
             wrapper.oldData != null &&
             wrapper.canKeepBoth
         val inheritsLocalTarget = !isKeepBoth && !isHostConflict && wrapper.oldData != null
-        val copy = wrapper.data.copy().apply {
+        val copy = wrapper.data.copySource().apply {
             if (inheritsLocalTarget) {
                 wrapper.oldData.let { old ->
                     if (effectiveStatus == BookSourceImportItemStatus.NormalizedConflict) {
@@ -338,7 +392,7 @@ internal fun prepareBookSourcesForSave(
         }
         prepared += copy
         when {
-            isKeepBoth || (isHostConflict && wrapper.oldData != null) -> keepBothCount++
+            isKeepBoth || (isHostConflict && wrapper.oldData != null) -> keepBothUrls.add(copy.bookSourceUrl)
             inheritsLocalTarget -> updateCount++
             else -> newCount++
         }
@@ -350,11 +404,14 @@ internal fun prepareBookSourcesForSave(
     if (duplicateTargets.isNotEmpty()) {
         return BookSourceSavePlan.DuplicateTargetUrls(duplicateTargets)
     }
+    val duplicateKeys = prepared.groupingBy { bookSourceImportDuplicateKey(it.bookSourceUrl) }
+        .eachCount().filterValues { it > 1 }.keys
+    if (duplicateKeys.isNotEmpty()) return BookSourceSavePlan.DuplicateTargetUrls(duplicateKeys)
     return BookSourceSavePlan.Ready(
         sources = prepared,
         newCount = newCount,
         updateCount = updateCount,
-        keepBothCount = keepBothCount,
+        keepBothUrls = keepBothUrls,
         skippedCount = skippedCount,
     )
 }

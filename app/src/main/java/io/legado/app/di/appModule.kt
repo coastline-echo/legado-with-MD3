@@ -42,6 +42,8 @@ import io.legado.app.data.repository.BookKnowledgeRepository
 import io.legado.app.data.repository.BookMarkingRepository
 import io.legado.app.data.repository.BookRepository
 import io.legado.app.data.repository.BookSourceCallbackRepository
+import io.legado.app.data.repository.BookSourceEditor
+import io.legado.app.data.repository.BookSourceImporter
 import io.legado.app.data.repository.BookSourceCheckRepository
 import io.legado.app.data.repository.BookSourceDedupScanRepository
 import io.legado.app.data.repository.BookSourceGovernancePreferencesRepository
@@ -429,7 +431,7 @@ val appModule = module {
     }
     single<OtherSettingsGateway> { OtherSettingsRepository() }
     single<CheckSourceSettingsGateway> { CheckSourceSettingsRepository() }
-    single { BookSourceCheckRepository(get(), get(), get()) }
+    single { BookSourceCheckRepository(get(), get(), get(), governancePreferences = get()) }
     single<BookSourceCheckGateway> { get<BookSourceCheckRepository>() }
     singleOf(::StartBookSourceCheckUseCase)
     single<DirectLinkSettingsGateway> { DirectLinkSettingsRepository() }
@@ -650,7 +652,9 @@ val appModule = module {
     singleOf(::BookSourceDedupScanRunner)
     single { BookSourceDedupScanCoordinator(get()) }
     single { BookSourceDeleteImpactUseCase(get(), get(), get(), get()) }
-    single { BookSourceSafeDeleteUseCase(get(), get(), get(), get(), get(), get(), get()) }
+    single { BookSourceSafeDeleteUseCase(get(), get(), get(), get(), get(), get(), get(), get()) }
+    singleOf(::BookSourceImporter)
+    singleOf(::BookSourceEditor)
     viewModelOf(::BookSourceViewModel)
     viewModelOf(::BookSourceDedupViewModel)
     viewModelOf(::BookSourceEditViewModel)

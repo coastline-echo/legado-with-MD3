@@ -5,6 +5,7 @@ import io.legado.app.data.entities.rule.BookInfoRule
 import io.legado.app.data.entities.rule.ContentRule
 import io.legado.app.data.entities.rule.SearchRule
 import io.legado.app.data.entities.rule.TocRule
+import io.legado.app.domain.usecase.BookSourceImportSession
 import io.legado.app.domain.usecase.BookSourceImportDecision
 import io.legado.app.domain.usecase.BookSourceImportItemStatus
 import io.legado.app.domain.usecase.analyzeBookSourceImport
@@ -15,6 +16,20 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class BookSourceImportFlowTest {
+
+    @Test
+    fun selectAllRespectsCategoryAndSearchInBothDirections() {
+        val items = listOf(
+            BookSourceImportItemUi(BookSourceImportSnapshot(fullSource("a", "match")), isSelected = false),
+            BookSourceImportItemUi(BookSourceImportSnapshot(fullSource("b", "other")), isSelected = false),
+            BookSourceImportItemUi(BookSourceImportSnapshot(fullSource("c", "match")), status = BookSourceImportItemStatus.Update),
+        )
+        val selected = toggleAllBookSourceImportItems(items, true, BookSourceImportStatusFilter.New, "match")
+        assertEquals(listOf(true, false, false), selected.map { it.isSelected })
+        val manuallySelected = toggleBookSourceImportItem(selected, 2)
+        val cleared = toggleAllBookSourceImportItems(manuallySelected, false, BookSourceImportStatusFilter.New, "match")
+        assertEquals(listOf(false, false, true), cleared.map { it.isSelected })
+    }
 
     private fun fullSource(
         url: String,
@@ -71,7 +86,7 @@ class BookSourceImportFlowTest {
     }
 
     @Test
-    fun `toggling internal duplicate peer deselects previous peer and select all keeps one primary per group`() {
+    fun `toggling internal duplicate peer deselects previous peer and select all preserves a chosen peer`() {
         val incoming = listOf(
             BookSource(bookSourceUrl = "https://dup.example.com", bookSourceName = "弱版本"),
             fullSource("https://dup.example.com/", name = "强版本"),
@@ -93,10 +108,10 @@ class BookSourceImportFlowTest {
         assertTrue(switched[secondaryIdx].isSelected)
         assertEquals(BookSourceImportDecision.UseImport, switched[secondaryIdx].decision)
 
-        // 全选时恢复为每组仅选推荐主项，非法项不勾选
+        // 全选时保留已选择的副项，非法项不勾选
         val allSelected = toggleAllBookSourceImportItems(switched, selected = true)
-        assertTrue(allSelected[primaryIdx].isSelected)
-        assertFalse(allSelected[secondaryIdx].isSelected)
+        assertFalse(allSelected[primaryIdx].isSelected)
+        assertTrue(allSelected[secondaryIdx].isSelected)
         assertFalse(allSelected.first { it.data.bookSourceName == "空地址" }.isSelected)
     }
 
@@ -264,5 +279,58 @@ class BookSourceImportFlowTest {
             BookSourceImportItemStatus.InternalDuplicate,
         )
         assertEquals(1, selected.count { it.isSelected })
+    }
+
+    @Test
+    fun `duplicate filter and replacement selection use real analyzer output`() {
+        val incoming = listOf(
+            fullSource("https://a.test", "primary"),
+            fullSource("https://a.test/", "secondary"),
+            fullSource("https://b.test", "single"),
+        )
+        val items = buildBookSourceImportWrappers(analyzeBookSourceImport(incoming, emptyList()))
+        val filter = BookSourceImportStatusFilter.InternalDuplicate
+        assertEquals(2, countBookSourceImportFilter(items, filter))
+        assertFalse(isImportSelectionComplete(items, filter, "secondary"))
+        val selected = toggleAllBookSourceImportItems(items, true, filter, "secondary")
+        assertEquals(listOf("secondary"), selected.filter { it.isSelected }.map { it.data.bookSourceName })
+        assertTrue(isImportSelectionComplete(selected, filter, "secondary"))
+        assertTrue(isImportSelectionComplete(selected, filter, ""))
+        val forced = items.map { it.copy(isSelected = true, decision = BookSourceImportDecision.UseImport) }
+        assertTrue(prepareBookSourcesForSave(BookSourceImportUiState.Success("mem", forced.toImmutableList()))
+            is BookSourceSavePlan.DuplicateTargetUrls)
+    }
+
+    @Test
+    fun `replacement preserves keep both through commit planning`() {
+        val local = fullSource("https://a.test")
+        val incoming = listOf(fullSource("https://a.test/"), fullSource("https://b.test"))
+        val items = buildBookSourceImportWrappers(analyzeBookSourceImport(incoming, listOf(local)))
+        val kept = setBookSourceImportDecision(items, 0, BookSourceImportDecision.KeepBoth)
+        val selected = toggleAllBookSourceImportItems(kept, true, BookSourceImportStatusFilter.Conflict)
+        val plan = prepareBookSourcesForSave(BookSourceImportUiState.Success("mem", selected))
+            as BookSourceSavePlan.Ready
+        assertEquals("https://a.test/", plan.sources.single().bookSourceUrl)
+        assertEquals(1, plan.keepBothCount)
+    }
+
+    @Test
+    fun `edited primary cannot steal selection and display components split after rename`() {
+        val incoming = listOf(fullSource("https://a.test", "same"), fullSource("https://a.test/", "peer"),
+            fullSource("https://b.test", "same"))
+        val session = BookSourceImportSession(incoming, emptyList())
+        val initial = buildBookSourceImportWrappers(session.analysis())
+        val selected = toggleBookSourceImportItem(initial, initial.indexOfFirst { it.originalIndex == 1 })
+        val renamed = incoming.first().copy(bookSourceName = "changed")
+        session.edit(0, renamed)
+        val analysis = session.analysis()
+        val updated = reconcileImportItems(analysis, selected, 0)
+        assertEquals(setOf(1, 2), updated.filter { it.isSelected }.map { it.originalIndex }.toSet())
+        assertEquals("changed", updated.first().data.bookSourceName)
+        assertEquals(initial.first().entryId, updated.first().entryId)
+        assertTrue(initial.first() != updated.first())
+        val groups = analysis.candidates.map { it.displayGroupIndex }
+        assertEquals(groups[0], groups[1])
+        assertTrue(groups[0] != groups[2])
     }
 }

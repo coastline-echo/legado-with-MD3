@@ -1,5 +1,8 @@
 package io.legado.app.ui.book.source.manage
 
+import io.legado.app.data.repository.BookSourceImportDocument
+import io.legado.app.data.repository.BookSourceImportFormatException
+import io.legado.app.data.repository.parseBookSourceImport
 import java.io.StringReader
 import org.junit.Assert.assertEquals
 import org.junit.Assert.fail
