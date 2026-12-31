@@ -45,6 +45,7 @@ data class BookSourceEditUiState(
 )
 
 sealed interface BookSourceEditDialog {
+    data class ConfirmRename(val from: String, val to: String) : BookSourceEditDialog
     data object ConfirmDiscard : BookSourceEditDialog
 }
 
@@ -84,6 +85,7 @@ sealed interface BookSourceEditIntent {
     data class UpdateVariable(val value: String) : BookSourceEditIntent
     data object SaveVariable : BookSourceEditIntent
     data object RequestBack : BookSourceEditIntent
+    data object ConfirmRename : BookSourceEditIntent
     data object DismissDialog : BookSourceEditIntent
     data object DiscardChanges : BookSourceEditIntent
 }

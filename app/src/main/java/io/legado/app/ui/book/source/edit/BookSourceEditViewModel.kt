@@ -16,7 +16,7 @@ import io.legado.app.help.config.SourceConfig
 import io.legado.app.help.http.CookieStore
 import io.legado.app.help.http.newCallStrResponse
 import io.legado.app.help.http.okHttpClient
-import io.legado.app.help.source.SourceHelp
+import io.legado.app.data.repository.BookSourceEditor
 import io.legado.app.help.source.clearExploreKindsCache
 import io.legado.app.help.storage.ImportOldData
 import io.legado.app.model.SharedJsScope
@@ -44,6 +44,7 @@ import kotlinx.coroutines.withContext
 class BookSourceEditViewModel(
     private val application: Application,
     private val repository: BookSourceRepository,
+    private val editor: BookSourceEditor,
     private val checkGateway: BookSourceCheckGateway? = null,
 ) : ViewModel() {
     private val _uiState = MutableStateFlow(BookSourceEditUiState())
@@ -51,6 +52,7 @@ class BookSourceEditViewModel(
     private val _effects = MutableSharedFlow<BookSourceEditEffect>(extraBufferCapacity = 16)
     val effects = _effects.asSharedFlow()
 
+    private var renameAction: ((BookSource) -> BookSourceEditEffect)? = null
     private var originalSource: BookSource? = null
     private var draftJson = JsonObject()
     private var baselineJson = ""
@@ -108,6 +110,13 @@ class BookSourceEditViewModel(
                 }
             } else _effects.tryEmit(BookSourceEditEffect.Finish(""))
 
+            BookSourceEditIntent.ConfirmRename -> {
+                val dialog = _uiState.value.activeDialog as? BookSourceEditDialog.ConfirmRename ?: return
+                val action = renameAction ?: return
+                renameAction = null
+                _uiState.update { it.copy(activeDialog = null) }
+                save(dialog.to, action)
+            }
             BookSourceEditIntent.DismissDialog -> _uiState.update {
                 it.copy(activeDialog = null)
             }
@@ -242,11 +251,20 @@ class BookSourceEditViewModel(
         }
     }
 
-    private fun save(effect: (BookSource) -> BookSourceEditEffect) {
+    private fun save(confirmedTarget: String? = null, effect: (BookSource) -> BookSourceEditEffect) {
         val currentState = _uiState.value
         if (currentState.saving || currentState.loading || currentState.errorMessage != null) return
         val sourceSnapshot = currentSource(currentState)
         val oldSnapshot = originalSource
+        if (oldSnapshot != null && sourceSnapshot.bookSourceUrl.isNotBlank() &&
+            oldSnapshot.bookSourceUrl != sourceSnapshot.bookSourceUrl && confirmedTarget != sourceSnapshot.bookSourceUrl
+        ) {
+            renameAction = effect
+            _uiState.update { it.copy(activeDialog = BookSourceEditDialog.ConfirmRename(
+                oldSnapshot.bookSourceUrl, sourceSnapshot.bookSourceUrl
+            )) }
+            return
+        }
         _uiState.update { it.copy(saving = true) }
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
@@ -266,11 +284,14 @@ class BookSourceEditViewModel(
                     if (old.exploreUrl != sourceSnapshot.exploreUrl) old.clearExploreKindsCache()
                     if (old.jsLib != sourceSnapshot.jsLib) SharedJsScope.remove(old.jsLib)
                 }
-                // 修改主键地址时先写入新书源，确认写入成功后再删除旧书源并清理旧检测记录，避免写入失败丢源
-                repository.insert(sourceSnapshot)
+                try {
+                    editor.save(oldSnapshot, sourceSnapshot)
+                } catch (_: BookSourceEditor.Conflict) {
+                    throw NoStackTraceException(application.getString(R.string.source_rename_conflict))
+                }
                 if (oldSnapshot != null && oldSnapshot.bookSourceUrl != sourceSnapshot.bookSourceUrl) {
-                    SourceHelp.deleteBookSource(oldSnapshot.bookSourceUrl)
                     checkGateway?.clearResults(setOf(oldSnapshot.bookSourceUrl))
+                    concurrentRecordMap.remove(oldSnapshot.bookSourceUrl)
                 }
                 concurrentRecordMap.remove(sourceSnapshot.bookSourceUrl)
                 sourceSnapshot

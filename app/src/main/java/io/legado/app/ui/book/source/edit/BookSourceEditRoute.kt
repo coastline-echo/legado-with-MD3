@@ -71,6 +71,17 @@ fun BookSourceEditRoute(
         onIntent = viewModel::onIntent,
         onRetryLoad = { viewModel.onIntent(BookSourceEditIntent.Load(sourceUrl, forceReload = true)) },
     )
+    val rename = state.activeDialog as? BookSourceEditDialog.ConfirmRename
+    AppAlertDialog(
+        show = rename != null,
+        title = stringResource(R.string.edit),
+        text = stringResource(R.string.source_rename_confirmation, rename?.from.orEmpty(), rename?.to.orEmpty()),
+        onDismissRequest = { viewModel.onIntent(BookSourceEditIntent.DismissDialog) },
+        confirmText = stringResource(R.string.ok),
+        onConfirm = { viewModel.onIntent(BookSourceEditIntent.ConfirmRename) },
+        dismissText = stringResource(R.string.cancel),
+        onDismiss = { viewModel.onIntent(BookSourceEditIntent.DismissDialog) },
+    )
     AppAlertDialog(
         show = state.activeDialog == BookSourceEditDialog.ConfirmDiscard,
         onDismissRequest = { viewModel.onIntent(BookSourceEditIntent.DismissDialog) },

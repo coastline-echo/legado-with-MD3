@@ -43,6 +43,27 @@ class BookSourceEditViewModelTest {
         fixture = InMemoryAppDatabaseFixture(app)
     }
 
+    private fun editor() = io.legado.app.data.repository.BookSourceEditor(
+        db, io.legado.app.data.repository.DefaultBookSourceGovernancePreferencesRepository(app)
+    )
+
+    @Test
+    fun `renaming reassigns books and variables without transferring credentials`() = runBlocking {
+        val old = BookSource(bookSourceUrl = "https://a.org", bookSourceName = "A")
+        val new = old.copy(bookSourceUrl = "https://b.org")
+        db.bookSourceDao.insert(old)
+        db.bookDao.insert(io.legado.app.data.entities.Book(bookUrl = "b", origin = old.bookSourceUrl))
+        db.cacheDao.insert(
+            io.legado.app.data.entities.Cache("sourceVariable_${old.bookSourceUrl}", "val"),
+            io.legado.app.data.entities.Cache("loginHeader_${old.bookSourceUrl}", "private"),
+        )
+        editor().save(old, new)
+        assertNull(db.bookSourceDao.getBookSource(old.bookSourceUrl))
+        assertEquals("b", db.bookDao.getByOrigin(new.bookSourceUrl).single().bookUrl)
+        assertEquals("val", db.cacheDao.get("sourceVariable_${new.bookSourceUrl}")?.value)
+        assertNull(db.cacheDao.get("loginHeader_${new.bookSourceUrl}"))
+    }
+
     @After
     fun tearDown() {
         fixture.close()
@@ -51,7 +72,7 @@ class BookSourceEditViewModelTest {
 
     @Test
     fun `loading missing source exposes errorMessage instead of blank source`() = runBlocking {
-        val viewModel = BookSourceEditViewModel(app, BookSourceRepository(db.bookSourceDao))
+        val viewModel = BookSourceEditViewModel(app, BookSourceRepository(db.bookSourceDao), editor())
         viewModel.onIntent(BookSourceEditIntent.Load("https://missing.example.com"))
 
         val errorState = withTimeout(3_000) {
@@ -66,7 +87,7 @@ class BookSourceEditViewModelTest {
         val newUrl = "https://new-edit.example.com"
         db.bookSourceDao.insert(BookSource(bookSourceUrl = oldUrl, bookSourceName = "原书源"))
 
-        val viewModel = BookSourceEditViewModel(app, BookSourceRepository(db.bookSourceDao))
+        val viewModel = BookSourceEditViewModel(app, BookSourceRepository(db.bookSourceDao), editor())
         viewModel.onIntent(BookSourceEditIntent.Load(oldUrl))
         withTimeout(3_000) {
             viewModel.uiState.first { !it.loading && it.errorMessage == null }
@@ -74,6 +95,8 @@ class BookSourceEditViewModelTest {
 
         viewModel.onIntent(BookSourceEditIntent.UpdateField("bookSourceUrl", newUrl))
         viewModel.onIntent(BookSourceEditIntent.Save)
+        org.junit.Assert.assertTrue(viewModel.uiState.value.activeDialog is BookSourceEditDialog.ConfirmRename)
+        viewModel.onIntent(BookSourceEditIntent.ConfirmRename)
 
         withTimeout(3_000) {
             viewModel.uiState.first { !it.saving && !it.dirty && db.bookSourceDao.getBookSource(newUrl) != null }
@@ -92,7 +115,7 @@ class BookSourceEditViewModelTest {
             BookSource(bookSourceUrl = urlB, bookSourceName = "书源B"),
         )
 
-        val viewModel = BookSourceEditViewModel(app, BookSourceRepository(db.bookSourceDao))
+        val viewModel = BookSourceEditViewModel(app, BookSourceRepository(db.bookSourceDao), editor())
         viewModel.onIntent(BookSourceEditIntent.Load(urlA))
         withTimeout(3_000) {
             viewModel.uiState.first { !it.loading && it.errorMessage == null }
@@ -108,6 +131,8 @@ class BookSourceEditViewModelTest {
         // 将地址改为已存在的 urlB 并保存，不得静默覆写 书源B，且 书源A 与 书源B 均完整保留
         viewModel.onIntent(BookSourceEditIntent.UpdateField("bookSourceUrl", urlB))
         viewModel.onIntent(BookSourceEditIntent.Save)
+        org.junit.Assert.assertTrue(viewModel.uiState.value.activeDialog is BookSourceEditDialog.ConfirmRename)
+        viewModel.onIntent(BookSourceEditIntent.ConfirmRename)
         withTimeout(3_000) {
             viewModel.uiState.first { !it.saving }
         }
