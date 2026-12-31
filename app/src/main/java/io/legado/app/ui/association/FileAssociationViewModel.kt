@@ -60,7 +60,7 @@ class FileAssociationViewModel(application: Application) : BaseAssociationViewMo
     private fun dispatch(fileDoc: FileDoc) {
         kotlin.runCatching {
             if (fileDoc.openInputStream().getOrNull().isJson()) {
-                importJson(fileDoc.uri)
+                importJson(fileDoc.uri, forwardRssFile = true)
                 return
             }
         }.onFailure {

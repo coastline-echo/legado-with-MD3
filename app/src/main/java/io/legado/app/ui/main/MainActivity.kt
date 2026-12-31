@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
+import android.net.Uri
 import android.os.Bundle
 import android.text.format.DateUtils
 import android.view.InputDevice
@@ -80,6 +81,7 @@ import io.legado.app.domain.gateway.OtherSettingsGateway
 import io.legado.app.domain.gateway.PlaybackCapsuleGateway
 import io.legado.app.domain.model.PlaybackCapsuleSource
 import io.legado.app.domain.model.PlaybackCapsuleState
+import io.legado.app.feature.rss.source.RssSourceImportDialog
 import io.legado.app.help.LocalNetworkAccess
 import io.legado.app.help.book.BookHelp
 import io.legado.app.help.config.LocalConfig
@@ -91,10 +93,9 @@ import io.legado.app.lib.dialogs.alert
 import io.legado.app.model.AudioPlay
 import io.legado.app.model.VideoPlay
 import io.legado.app.service.WebService
-import io.legado.app.ui.widget.components.modalBottomSheet.MarkdownSheet
 import io.legado.app.ui.about.UpdateDialog
+import io.legado.app.data.repository.BOOK_SOURCE_IMPORT_CACHE_DIR
 import io.legado.app.ui.book.audio.AudioPlayViewModel
-import io.legado.app.ui.book.video.enterVideoPip
 import io.legado.app.ui.book.read.ReadAloudControlsRequestBus
 import io.legado.app.ui.book.read.ReadBookInputHandler
 import io.legado.app.ui.book.read.ReadBookRouteHost
@@ -106,12 +107,14 @@ import io.legado.app.ui.book.readaloud.morph.CapsuleAnchorKind
 import io.legado.app.ui.book.readaloud.morph.LocalReadAloudMorph
 import io.legado.app.ui.book.readaloud.morph.rememberReadAloudMorphState
 import io.legado.app.ui.book.readaloud.player.ReadAloudPlayerViewModel
+import io.legado.app.ui.book.video.enterVideoPip
 import io.legado.app.ui.main.bookshelf.BookshelfCoverPreloader
 import io.legado.app.ui.theme.ComposeEngine
 import io.legado.app.ui.theme.LegadoTheme
 import io.legado.app.ui.theme.LocalAppUiConfiguration
 import io.legado.app.ui.theme.ThemeResolver
 import io.legado.app.ui.welcome.WelcomeActivity
+import io.legado.app.ui.widget.components.modalBottomSheet.MarkdownSheet
 import io.legado.app.ui.widget.components.navigation.shouldUseRail
 import io.legado.app.ui.widget.components.privacy.PrivateAppStartGate
 import io.legado.app.utils.LogUtils
@@ -120,6 +123,9 @@ import io.legado.app.utils.showDialogFragment
 import io.legado.app.utils.startActivity
 import io.legado.app.utils.toastOnUi
 import io.legado.app.utils.toggleSystemBar
+import java.io.File
+import kotlin.coroutines.resume
+import kotlin.coroutines.suspendCoroutine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers.IO
 import kotlinx.coroutines.delay
@@ -135,8 +141,6 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.koin.android.ext.android.inject
 import org.koin.androidx.viewmodel.ext.android.viewModel
-import kotlin.coroutines.resume
-import kotlin.coroutines.suspendCoroutine
 
 /**
  * 主界面
@@ -150,6 +154,17 @@ open class MainActivity : BaseComposeActivity(), AudioPlay.CallBack {
 
     /** 当前激活的有声书播放器 ViewModel（由有声书路由在生命周期内设置/清理） */
     internal var activeAudioPlayViewModel: AudioPlayViewModel? = null
+
+    private var rssImports by mutableStateOf<List<String>>(emptyList())
+
+    private fun receiveRssImport(intent: Intent) {
+        val name = intent.getStringExtra(MainIntent.EXTRA_RSS_IMPORT_FILE) ?: return
+        // 仅允许文件关联入口生成的缓存文件名，拒绝任意路径或 URL。
+        intent.removeExtra(MainIntent.EXTRA_RSS_IMPORT_FILE)
+        if (name.matches(Regex("rss_[0-9a-f-]{36}[.]json")) && name !in rssImports) {
+            rssImports = rssImports + name
+        }
+    }
 
     /** 全局 Compose 文本弹层状态，供遗留命令式路径展示 Markdown/文本内容 */
     private val textSheetFlow = MutableStateFlow<TextSheetData?>(null)
@@ -437,6 +452,8 @@ open class MainActivity : BaseComposeActivity(), AudioPlay.CallBack {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         installSplashScreen()
+        rssImports = savedInstanceState?.getStringArrayList(MainIntent.EXTRA_RSS_IMPORT_FILE).orEmpty()
+        receiveRssImport(intent)
         shouldApplyDefaultToRead = savedInstanceState == null
         restoredReadBookRoute = savedInstanceState?.restoreReadBookRoute()
             ?: navRouteTracker.lastReadBookRoute()
@@ -526,6 +543,7 @@ open class MainActivity : BaseComposeActivity(), AudioPlay.CallBack {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        receiveRssImport(intent)
         if (intent.getBooleanExtra(MainIntent.EXTRA_OPEN_READ_ALOUD_PLAYER, false)) {
             ReadAloudPlayerOverlayBus.request()
             return
@@ -1133,6 +1151,13 @@ open class MainActivity : BaseComposeActivity(), AudioPlay.CallBack {
             }
         }
         TextSheetHost()
+        rssImports.firstOrNull()?.let { name ->
+            val file = File(File(cacheDir, BOOK_SOURCE_IMPORT_CACHE_DIR), name)
+            RssSourceImportDialog(Uri.fromFile(file).toString(), onClose = {
+                rssImports = rssImports - name
+                lifecycleScope.launch(IO) { file.delete() }
+            })
+        }
     }
 
     @Composable
@@ -1243,6 +1268,7 @@ open class MainActivity : BaseComposeActivity(), AudioPlay.CallBack {
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
+        outState.putStringArrayList(MainIntent.EXTRA_RSS_IMPORT_FILE, ArrayList(rssImports))
         super.onSaveInstanceState(outState)
         if (otherSettingsGateway.currentSettings.autoRefresh) {
             outState.putBoolean("isAutoRefreshedBook", true)

@@ -7,13 +7,13 @@ import com.google.gson.Strictness
 import com.google.gson.stream.JsonReader
 import com.google.gson.stream.JsonToken
 import io.legado.app.base.BaseViewModel
+import io.legado.app.data.repository.BOOK_SOURCE_IMPORT_CACHE_DIR
 import io.legado.app.utils.inputStream
 import io.legado.app.utils.isContentScheme
 import java.io.File
 import java.io.FileOutputStream
 import java.io.Reader
 
-internal const val BOOK_SOURCE_IMPORT_CACHE_DIR = "book_source_import"
 private const val IMPORT_CACHE_MAX_AGE_MILLIS = 24L * 60L * 60L * 1000L
 
 /**
@@ -74,7 +74,7 @@ abstract class BaseAssociationViewModel(application: Application) : BaseViewMode
     val successLive = MutableLiveData<Pair<String, String>>()
     val errorLive = MutableLiveData<String>()
 
-    fun importJson(uri: Uri) {
+    fun importJson(uri: Uri, forwardRssFile: Boolean = false) {
         val detectedType = uri.inputStream(context).getOrThrow().bufferedReader().use { reader ->
             sniffJsonAssociationType(reader)
         }
@@ -82,22 +82,27 @@ abstract class BaseAssociationViewModel(application: Application) : BaseViewMode
             errorLive.postValue("格式不对")
             return
         }
-        if (detectedType == "bookSource" && uri.isContentScheme()) {
+        val cacheRss = forwardRssFile && detectedType == "rssSource"
+        if ((detectedType == "bookSource" && uri.isContentScheme()) || cacheRss) {
             // 外部 FileProvider（如系统文件管理器）的临时授权仅限本 Activity，
             // 跨 Activity 传递字符串 URI 会触发 Permission Denial；趁持有权限流式拷入私有缓存。
-            val cachedUri = copyBookSourceToCache(uri)
+            val cachedUri = copySourceToCache(uri, cacheRss)
             successLive.postValue(detectedType to cachedUri.toString())
         } else {
             successLive.postValue(detectedType to uri.toString())
         }
     }
 
-    private fun copyBookSourceToCache(uri: Uri): Uri {
+    private fun copySourceToCache(uri: Uri, rss: Boolean): Uri {
         val cacheDir = File(context.cacheDir, BOOK_SOURCE_IMPORT_CACHE_DIR).apply {
             if (!exists()) mkdirs()
         }
         cleanupStaleImportCaches(cacheDir)
-        val target = File(cacheDir, "import_${System.currentTimeMillis()}.json")
+        val target = if (rss) {
+            File(cacheDir, "rss_${java.util.UUID.randomUUID()}.json")
+        } else {
+            File(cacheDir, "import_${java.util.UUID.randomUUID()}.json")
+        }
         return try {
             uri.inputStream(context).getOrThrow().use { input ->
                 FileOutputStream(target).use { output ->
