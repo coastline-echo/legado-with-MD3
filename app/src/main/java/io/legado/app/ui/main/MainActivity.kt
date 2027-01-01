@@ -32,6 +32,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
@@ -55,6 +56,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.doOnPreDraw
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
@@ -67,10 +69,12 @@ import androidx.navigation3.runtime.rememberSaveableStateHolderNavEntryDecorator
 import androidx.navigation3.scene.SinglePaneSceneStrategy
 import androidx.navigation3.ui.NavDisplay
 import androidx.window.core.layout.WindowSizeClass
+import io.legado.app.App
 import io.legado.app.BuildConfig
 import io.legado.app.R
 import io.legado.app.base.BaseComposeActivity
 import io.legado.app.constant.AppConst.appInfo
+import io.legado.app.constant.AppLog
 import io.legado.app.constant.EventBus
 import io.legado.app.core.ui.player.playerUnderlaySemantics
 import io.legado.app.data.repository.BookRepository
@@ -109,6 +113,7 @@ import io.legado.app.ui.book.readaloud.morph.rememberReadAloudMorphState
 import io.legado.app.ui.book.readaloud.player.ReadAloudPlayerViewModel
 import io.legado.app.ui.book.video.enterVideoPip
 import io.legado.app.ui.main.bookshelf.BookshelfCoverPreloader
+import io.legado.app.ui.rss.read.MainRouteRssRead
 import io.legado.app.ui.theme.ComposeEngine
 import io.legado.app.ui.theme.LegadoTheme
 import io.legado.app.ui.theme.LocalAppUiConfiguration
@@ -118,6 +123,8 @@ import io.legado.app.ui.widget.components.modalBottomSheet.MarkdownSheet
 import io.legado.app.ui.widget.components.navigation.shouldUseRail
 import io.legado.app.ui.widget.components.privacy.PrivateAppStartGate
 import io.legado.app.utils.LogUtils
+import io.legado.app.utils.applyAppSystemBarAppearance
+import io.legado.app.utils.applyAppSystemBars
 import io.legado.app.utils.eventBus.FlowEventBus
 import io.legado.app.utils.showDialogFragment
 import io.legado.app.utils.startActivity
@@ -419,17 +426,66 @@ open class MainActivity : BaseComposeActivity(), AudioPlay.CallBack {
     }
     private var shouldApplyDefaultToRead = true
     private var restoredReadBookRoute: MainRouteReadBook? = null
-    internal var activeReadBookInputHandler: ReadBookInputHandler? = null
-    internal var activeReadBookRoute: MainRouteReadBook? = null
+    private val readBookHostRegistry = ReadBookHostRegistry()
+    /** RSS 阅读页 WebView 自定义全屏视频的宿主状态；仅在对应路由位于栈顶时参与统一系统栏策略。 */
+    private var rssReadFullscreenRoute: MainRouteRssRead? = null
     internal var activeMangaKeyHandler: ((Int) -> Boolean)? = null
 
     /** 听书/朗读浮层及其退场动画期间，由浮层接管窗口交互。 */
     private var isPlaybackOverlayVisible = false
 
-    private val foregroundReadBookInputHandler: ReadBookInputHandler?
-        get() = activeReadBookInputHandler?.takeIf {
-            !isPlaybackOverlayVisible && activeReadBookRoute == navRouteTracker.currentRoute
+    internal val activeReadBookRoute: MainRouteReadBook?
+        get() = readBookHostRegistry.lastActiveRoute
+
+    internal fun registerReadBookHost(
+        route: MainRouteReadBook,
+        handler: ReadBookInputHandler,
+    ) {
+        readBookHostRegistry.register(route, handler)
+        hasActiveReadBookRoute = readBookHostRegistry.hasActive
+    }
+
+    internal fun unregisterReadBookHost(
+        route: MainRouteReadBook,
+        handler: ReadBookInputHandler,
+    ) {
+        readBookHostRegistry.unregister(route, handler)
+        hasActiveReadBookRoute = readBookHostRegistry.hasActive
+    }
+
+    internal fun isForegroundReadBookHost(host: ReadBookRouteHost): Boolean =
+        readBookHostRegistry.isForeground(
+            host = host,
+            currentRoute = navRouteTracker.currentRoute,
+            isPlaybackOverlayVisible = isPlaybackOverlayVisible,
+        )
+
+    private val isRssReadFullscreen: Boolean
+        get() = rssReadFullscreenRoute != null &&
+            rssReadFullscreenRoute == navRouteTracker.currentRoute
+
+    internal fun updateRssReadFullscreen(route: MainRouteRssRead, fullscreen: Boolean) {
+        val previous = rssReadFullscreenRoute
+        val next = when {
+            fullscreen -> route
+            previous == route -> null
+            else -> previous
         }
+        if (previous == next) return
+        rssReadFullscreenRoute = next
+        if (navRouteTracker.currentRoute == route) {
+            setupSystemBar()
+        }
+    }
+
+    private val foregroundReadBookInputHandler: ReadBookInputHandler?
+        get() = readBookHostRegistry.foregroundHandler(
+            currentRoute = navRouteTracker.currentRoute,
+            isPlaybackOverlayVisible = isPlaybackOverlayVisible,
+        )
+
+    private val foregroundReadBookRouteHost: ReadBookRouteHost?
+        get() = foregroundReadBookInputHandler as? ReadBookRouteHost
 
     override fun onPictureInPictureModeChanged(
         isInPictureInPictureMode: Boolean,
@@ -458,6 +514,7 @@ open class MainActivity : BaseComposeActivity(), AudioPlay.CallBack {
         restoredReadBookRoute = savedInstanceState?.restoreReadBookRoute()
             ?: navRouteTracker.lastReadBookRoute()
         super.onCreate(savedInstanceState)
+        window.decorView.doOnPreDraw { App.notifyMainFirstFrame() }
 
         if (checkStartupRoute()) return
         val shouldAutoCheckUpdate = startupUpdateCheckGate.consume(
@@ -488,6 +545,7 @@ open class MainActivity : BaseComposeActivity(), AudioPlay.CallBack {
             }
             //版本更新
             upVersion()
+            App.awaitMainFirstFrameForStartup()
             //备份同步
             backupSync()
             //自动更新书籍
@@ -522,10 +580,9 @@ open class MainActivity : BaseComposeActivity(), AudioPlay.CallBack {
         super.onResume()
         requestLocalNetworkPermissionIfBlocked()
         if (isPlaybackOverlayVisible) {
-            // 阅读器在 ON_RESUME 里会按自己的菜单状态重设系统栏（可能重新隐藏），
-            // 播放浮层盖在它上面，晚一帧再把系统栏抢回来。
+            // 播放浮层盖在顶层时，回到前台确保系统栏可见且图标色跟随应用主题。
             window.decorView.post {
-                if (isPlaybackOverlayVisible) toggleSystemBar(true)
+                if (isPlaybackOverlayVisible) setupSystemBar()
             }
         }
     }
@@ -569,6 +626,7 @@ open class MainActivity : BaseComposeActivity(), AudioPlay.CallBack {
         val navigationAnimationEnabled = configuration.appShell.navigationAnimationEnabled
         val navigationLayoutDirection = LocalLayoutDirection.current
         val navigationDisplayLeft = remember { mutableFloatStateOf(0f) }
+        val readerTransitionState = remember { ReaderSharedTransitionState() }
         val navigationSceneDecorators = remember { listOf(NavigationPageSceneDecorator(navigationDisplayLeft)) }
         val predictiveBackEnabled by rememberUpdatedState(configuration.appShell.predictiveBackEnabled)
         val tabletInterface = configuration.appShell.tabletInterface
@@ -644,7 +702,7 @@ open class MainActivity : BaseComposeActivity(), AudioPlay.CallBack {
         }
         val backStack = rememberNavBackStack(*startRoutes)
         val paneStack = backStack.dropLastWhile {
-            it is MainRouteSourceLogin || it is MainRouteSearchContent ||
+            it is MainRouteSourceLogin || it is MainRouteSearchContent || it is MainRouteBookSourceEditOverlay ||
                     it is MainRouteAudioPlay || it == MainRouteReadAloudPlayer
         }
         val paneParentIsHome = paneStack.getOrNull(paneStack.lastIndex - 1) == MainRouteHome ||
@@ -656,7 +714,7 @@ open class MainActivity : BaseComposeActivity(), AudioPlay.CallBack {
         val activeRoute = backStack.lastOrNull()
         val fullScreenContent =
             activeRoute is MainRouteReadBook || activeRoute is MainRouteReadManga ||
-                    activeRoute is MainRouteWebView || activeRoute is io.legado.app.ui.rss.read.MainRouteRssRead ||
+                    activeRoute is MainRouteWebView || activeRoute is MainRouteRssRead ||
                     activeRoute is MainRouteAudioPlay || activeRoute is MainRouteVideoPlay ||
                     activeRoute == MainRouteReadAloudPlayer
         val singleRegion = if (!hasAdaptivePair && !fullScreenContent &&
@@ -752,34 +810,43 @@ open class MainActivity : BaseComposeActivity(), AudioPlay.CallBack {
 
         /**
          * 听书/朗读播放页是全屏浮层而不是导航栈上的页面：从阅读器进来时系统栏可能已被
-         * 阅读器按设置收起（见 ReadBookController.upSystemUiVisibility），浮层不会触发
-         * Activity 重建或阅读器重新布局，必须自己把系统栏叫回来；收起时再还原进入前的
-         * 可见性，否则阅读器不会因为浮层消失重新执行自己的系统栏逻辑。
+         * 阅读器按设置收起或改写图标色（见 ReadBookController.upSystemUiVisibility），浮层不会触发
+         * Activity 重建或阅读器重新布局，必须主动切回应用主题图标色并显示系统栏；收起时再按
+         * 当前栈顶路由还原，避免离场后残留阅读器的白色图标或隐藏态。
          */
         var systemBarsBeforePlayer by remember { mutableStateOf<Boolean?>(null) }
+        var routeBeforePlayer by remember { mutableStateOf<NavKey?>(null) }
+        LaunchedEffect(activeRoute) {
+            if (!isPlaybackOverlayVisible) {
+                setupSystemBar()
+            }
+        }
         LaunchedEffect(playerVisible, morphPresent) {
             if (playerVisible) {
                 if (systemBarsBeforePlayer == null) {
                     systemBarsBeforePlayer = ViewCompat.getRootWindowInsets(window.decorView)
                         ?.isVisible(WindowInsetsCompat.Type.systemBars()) ?: true
+                    routeBeforePlayer = activeRoute
                 }
-                toggleSystemBar(true)
+                applyAppSystemBars(
+                    isLightBar = !isAppDarkTheme(),
+                    showSystemBars = true,
+                )
                 return@LaunchedEffect
             }
             if (morphPresent) return@LaunchedEffect
             val restoreVisible = systemBarsBeforePlayer ?: return@LaunchedEffect
+            val capturedRoute = routeBeforePlayer
             // 收起动画也可能是「听书 ⇄ 朗读」切换的中转（先收起再展开），
             // 短暂不可见时先缓一缓，交由随后的展开取消这次还原。
             delay(SYSTEM_BARS_RESTORE_DELAY_MILLIS)
             systemBarsBeforePlayer = null
-            if (playerVisible) return@LaunchedEffect
-            // 阅读页能按当前菜单状态算出权威结果，交给它；其他页面按进入前的可见性还原。
-            val readBookHost = activeReadBookInputHandler as? ReadBookRouteHost
-            if (readBookHost != null) {
-                readBookHost.upSystemUiVisibility()
-            } else {
-                toggleSystemBar(restoreVisible)
-            }
+            routeBeforePlayer = null
+            if (isPlaybackOverlayVisible) return@LaunchedEffect
+            restoreSystemBarsAfterPlaybackOverlay(
+                capturedRoute = capturedRoute,
+                restoreVisible = restoreVisible,
+            )
         }
         val matchingCapsule = !playerVisible || capsuleMatchesPlayer(
             playbackCapsuleState, playerSource, audioPlayerBookUrl,
@@ -798,6 +865,7 @@ open class MainActivity : BaseComposeActivity(), AudioPlay.CallBack {
         // 两种胶囊互斥：主页悬浮底栏用圆形胶囊，其余页面用全局可拖拽胶囊。
         val currentRoute = backStack.lastOrNull()
         val onMainRoute = currentRoute is MainRouteHome
+        var homeFullScreenOverlayVisible by remember { mutableStateOf(false) }
         val useFloatingBottomBar = ThemeResolver.useFloatingBottomBar(
             LegadoTheme.composeEngine, configuration.appShell.useFloatingBottomBar,
         )
@@ -806,7 +874,7 @@ open class MainActivity : BaseComposeActivity(), AudioPlay.CallBack {
             ThemeResolver.resolveComposeEngine(configuration.appShell.composeEngine) ==
                 ComposeEngine.Oxygen && configuration.appShell.usePagerTopBar
         val useHomeCapsule = shouldUseHomePlaybackCapsule(
-            onMainRoute,
+            onMainRoute && !homeFullScreenOverlayVisible,
             configuration.appShell.showBottomView && !pagerTopBarActive,
             useFloatingBottomBar,
             useRail,
@@ -866,6 +934,8 @@ open class MainActivity : BaseComposeActivity(), AudioPlay.CallBack {
                     MainNavigator.onBackStackChanged()
                 }
         }
+        val subPageBackConsumers = remember { mutableIntStateOf(0) }
+        CompositionLocalProvider(LocalSubPageBackSuppression provides subPageBackConsumers) {
         SharedTransitionLayout {
             // 启动验证做成单独的 screen：门槛未过时完全不组合应用界面，
             // 因此验证页背后看不到书架/阅读界面，也没有可交互的入口
@@ -876,42 +946,48 @@ open class MainActivity : BaseComposeActivity(), AudioPlay.CallBack {
                             .fillMaxSize()
                             .playerUnderlaySemantics(playerVisible || morphPresent)
                     ) {
+                        val saveableDecorator = rememberSaveableStateHolderNavEntryDecorator<NavKey>()
+                        val viewModelDecorator = rememberViewModelStoreNavEntryDecorator<NavKey>()
+                        val navEntryDecorators = remember(saveableDecorator, viewModelDecorator) {
+                            listOf(saveableDecorator, viewModelDecorator)
+                        }
+                        val modalOverlayStrategy = remember {
+                            ModalOverlaySceneStrategy(
+                                isTopEntry = isTopEntry,
+                                predictiveBackEnabled = { predictiveBackEnabled },
+                            )
+                        }
+                        val listDetailStrategy = remember(listDetailEnabled) {
+                            ListDetailSceneStrategy(
+                                isEnabled = { listDetailEnabled },
+                                isEntryRetained = { contentKey ->
+                                    backStack.any { NavEntry(it) {}.contentKey == contentKey }
+                                },
+                                stackSize = { backStack.size },
+                                environment = { currentAdaptiveEnvironment },
+                                canCollapse = { !currentHasAdaptivePair },
+                            )
+                        }
+                        val singlePaneStrategy = remember { SinglePaneSceneStrategy<NavKey>() }
+                        val navSceneStrategies = remember(
+                            modalOverlayStrategy,
+                            listDetailStrategy,
+                            singlePaneStrategy,
+                        ) {
+                            listOf(modalOverlayStrategy, listDetailStrategy, singlePaneStrategy)
+                        }
                         NavDisplay(
                             modifier = adaptiveDisplayModifier.onGloballyPositioned {
                                 navigationDisplayLeft.floatValue = it.positionInRoot().x
                             },
                             backStack = backStack,
-                            // 交给 nav3 装上 SharedEntryInSceneNavEntryDecorator：这是跨 scene 保持
-                            // 共享元素登记的官方机制。少了它，书架 scene 一被销毁封面的登记就没了——
-                            // 打开书后「马上返回」还有封面转场、'待一会儿再返回'会退化成
-                            // 普通淡入淡出。
-                            sharedTransitionScope = this@SharedTransitionLayout,
-                            entryDecorators = listOf(
-                                rememberSaveableStateHolderNavEntryDecorator(),
-                                rememberViewModelStoreNavEntryDecorator(),
-                            ),
-                            sceneStrategies = listOf(
-                                remember {
-                                    ModalOverlaySceneStrategy(
-                                        isTopEntry = isTopEntry,
-                                        predictiveBackEnabled = { predictiveBackEnabled },
-                                    )
-                                },
-                                // 必须在 SinglePane 之前：宽窗口下把「列表/首页 → 详情」
-                                // 合成一个双栏场景，窄窗口自己 return null 退回单栏。
-                                remember(listDetailEnabled) {
-                                    ListDetailSceneStrategy(
-                                        isEnabled = { listDetailEnabled },
-                                        isEntryRetained = { contentKey ->
-                                            backStack.any { NavEntry(it) {}.contentKey == contentKey }
-                                        },
-                                        stackSize = { backStack.size },
-                                        environment = { currentAdaptiveEnvironment },
-                                        canCollapse = { !currentHasAdaptivePair },
-                                    )
-                                },
-                                SinglePaneSceneStrategy(),
-                            ),
+                            // 分栏场景自行控制两侧宽度，不再叠加 Nav3 的整页共享变换。
+                            // 页面内的封面仍使用显式传入的共享作用域。
+                            sharedTransitionScope = if (hasAdaptivePair ||
+                                (listDetailEnabled && paneStack.lastOrNull() == MainRouteHome)
+                            ) null else this@SharedTransitionLayout,
+                            entryDecorators = navEntryDecorators,
+                            sceneStrategies = navSceneStrategies,
                             sceneDecoratorStrategies = navigationSceneDecorators,
                             transitionSpec = {
                                 navigationPreset(
@@ -958,13 +1034,13 @@ open class MainActivity : BaseComposeActivity(), AudioPlay.CallBack {
                                     navigationLayoutDirection,
                                     enabled = navigationAnimationEnabled,
                                 ) ?: if (initialState is ListDetailScene) {
-                                    // 返回时双栏要做「右栏滑出、左栏回满」的收拢动画，所以离场场景
-                                    // 必须活到动画结束；淡出叠加在收拢之上，下方已经恢复成单栏的同一页面。
+                                    // 返回时双栏场景快速淡出（与右栏滑出同步，见 PaneSceneMetadata）；
+                                    // 到达的整页主页在下方保持静止，避免重复重排。
                                     EnterTransition.None togetherWith
                                             fadeOut(
                                                 animationSpec = tween(
-                                                    durationMillis = NAV_SLIDE_DURATION_MILLIS,
-                                                    easing = LinearOutSlowInEasing
+                                                    durationMillis = PANE_COLLAPSE_DURATION_MILLIS,
+                                                    easing = PaneEasing
                                                 )
                                             )
                                 } else {
@@ -1012,8 +1088,12 @@ open class MainActivity : BaseComposeActivity(), AudioPlay.CallBack {
                                 showMangaUi = mangaSettings.showMangaUi,
                                 useRail = useRail,
                                 sharedTransitionScope = this@SharedTransitionLayout,
+                                readerTransitionState = readerTransitionState,
                                 panesEnabled = listDetailEnabled,
                                 onNavigationRailWidthChanged = { navigationRailWidth = it },
+                                onHomeFullScreenOverlayVisibleChanged = {
+                                    homeFullScreenOverlayVisible = it
+                                },
                                 navigateToRoute = { route ->
                                     if (route is MainRouteAudioPlay) {
                                         pageShellCapsuleScope.launch {
@@ -1144,11 +1224,12 @@ open class MainActivity : BaseComposeActivity(), AudioPlay.CallBack {
                     enabled = shouldHandleActivityBack(
                         predictiveBackEnabled = configuration.appShell.predictiveBackEnabled,
                         playerPresent = playerVisible || morphPresent,
-                    )
+                    ) && subPageBackConsumers.intValue == 0
                 ) {
                     MainNavigator.navigateBack(this@MainActivity, backStack)
                 }
             }
+        }
         }
         TextSheetHost()
         rssImports.firstOrNull()?.let { name ->
@@ -1247,20 +1328,27 @@ open class MainActivity : BaseComposeActivity(), AudioPlay.CallBack {
         if (!backupSettingsGateway.currentSettings.autoCheckNewBackup) {
             return
         }
+        if (viewModel.startupBackupSyncChecked || viewModel.isStartupRestoreInFlight) {
+            return
+        }
+        viewModel.startupBackupSyncChecked = true
         lifecycleScope.launch {
             val lastBackupFile = try {
                 withContext(IO) { viewModel.getLatestWebDavBackup() }
             } catch (error: CancellationException) {
+                viewModel.startupBackupSyncChecked = false
                 throw error
             } catch (_: Exception) {
                 return@launch
             } ?: return@launch
             if (lastBackupFile.lastModify - LocalConfig.lastBackup > DateUtils.MINUTE_IN_MILLIS) {
-                LocalConfig.lastBackup = lastBackupFile.lastModify
                 alert(R.string.restore, R.string.webdav_after_local_restore_confirm) {
-                    cancelButton()
+                    cancelButton {
+                        LocalConfig.lastBackup = lastBackupFile.lastModify
+                    }
                     okButton {
-                        viewModel.restoreWebDav(lastBackupFile.name)
+                        toastOnUi(R.string.on_restore)
+                        viewModel.startStartupRestore(lastBackupFile.name, lastBackupFile.lastModify)
                     }
                 }
             }
@@ -1350,18 +1438,54 @@ open class MainActivity : BaseComposeActivity(), AudioPlay.CallBack {
         return super.onKeyUp(keyCode, event)
     }
 
-    override fun setupSystemBar() {
-        if (isPlaybackOverlayVisible) {
-            // 配置变化重建窗口后阅读器会重新按自己的策略藏栏，播放浮层要保持在最上面。
-            super.setupSystemBar()
-            toggleSystemBar(true)
-            return
+    private fun restoreSystemBarsAfterPlaybackOverlay(
+        capturedRoute: NavKey?,
+        restoreVisible: Boolean,
+    ) {
+        when (
+            resolvePlaybackOverlayRestoreAction(
+                currentRoute = navRouteTracker.currentRoute,
+                capturedRoute = capturedRoute,
+                isPlaybackOverlayVisible = isPlaybackOverlayVisible,
+                isRssReadFullscreen = isRssReadFullscreen,
+            )
+        ) {
+            PlaybackOverlayRestoreAction.Skip -> Unit
+            PlaybackOverlayRestoreAction.RestoreCapturedVisibility -> {
+                applyAppSystemBarAppearance(isLightBar = !isAppDarkTheme())
+                toggleSystemBar(restoreVisible)
+            }
+            PlaybackOverlayRestoreAction.SyncCurrentRoute -> setupSystemBar()
         }
-        val host = activeReadBookInputHandler as? ReadBookRouteHost
-        if (host != null) {
-            host.upSystemUiVisibility()
-        } else {
-            super.setupSystemBar()
+    }
+
+    override fun setupSystemBar() {
+        when (
+            resolveMainSystemBarMode(
+                currentRoute = navRouteTracker.currentRoute,
+                isPlaybackOverlayVisible = isPlaybackOverlayVisible,
+                hasForegroundReadBookHost = foregroundReadBookRouteHost != null,
+                isRssReadFullscreen = isRssReadFullscreen,
+            )
+        ) {
+            MainSystemBarMode.PlaybackOverlay -> {
+                applyAppSystemBars(
+                    isLightBar = !isAppDarkTheme(),
+                    showSystemBars = true,
+                )
+            }
+            MainSystemBarMode.ReadBook -> {
+                foregroundReadBookRouteHost?.upSystemUiVisibility()
+            }
+            MainSystemBarMode.SelfManagedVisibility -> {
+                // 仅同步图标明暗，避免从自定义状态栏图标色的文本阅读页切入漫画/视频页时残留旧颜色；
+                // 系统栏显隐分别由 MangaReaderRouteScreen、VideoPlayerScreen 与 RSS 全屏自定义视图
+                // 单点控制，也避免全屏视频旋转触发 onConfigurationChanged 时被强行拉出系统栏。
+                applyAppSystemBarAppearance(isLightBar = !isAppDarkTheme())
+            }
+            MainSystemBarMode.AppShell -> {
+                super.setupSystemBar()
+            }
         }
     }
 
@@ -1389,6 +1513,88 @@ open class MainActivity : BaseComposeActivity(), AudioPlay.CallBack {
         // 歌词暂不在界面展示
     }
 
+}
+
+internal class ReadBookHostRegistry {
+    private val hosts = LinkedHashMap<MainRouteReadBook, ReadBookInputHandler>()
+
+    val hasActive: Boolean
+        get() = hosts.isNotEmpty()
+
+    val lastActiveRoute: MainRouteReadBook?
+        get() = hosts.keys.lastOrNull()
+
+    fun register(route: MainRouteReadBook, handler: ReadBookInputHandler) {
+        hosts[route] = handler
+    }
+
+    fun unregister(route: MainRouteReadBook, handler: ReadBookInputHandler) {
+        if (hosts[route] === handler) {
+            hosts.remove(route)
+        }
+    }
+
+    fun foregroundHandler(
+        currentRoute: NavKey?,
+        isPlaybackOverlayVisible: Boolean,
+    ): ReadBookInputHandler? {
+        if (isPlaybackOverlayVisible) return null
+        val topRoute = currentRoute as? MainRouteReadBook ?: return null
+        return hosts[topRoute]
+    }
+
+    fun isForeground(
+        host: ReadBookRouteHost,
+        currentRoute: NavKey?,
+        isPlaybackOverlayVisible: Boolean,
+    ): Boolean = foregroundHandler(currentRoute, isPlaybackOverlayVisible) === host
+}
+
+internal enum class MainSystemBarMode {
+    PlaybackOverlay,
+    ReadBook,
+    SelfManagedVisibility,
+    AppShell,
+}
+
+internal fun resolveMainSystemBarMode(
+    currentRoute: NavKey?,
+    isPlaybackOverlayVisible: Boolean,
+    hasForegroundReadBookHost: Boolean,
+    isRssReadFullscreen: Boolean,
+): MainSystemBarMode = when {
+    isPlaybackOverlayVisible -> MainSystemBarMode.PlaybackOverlay
+    currentRoute is MainRouteReadBook && hasForegroundReadBookHost -> MainSystemBarMode.ReadBook
+    isSelfManagedSystemBarVisibility(currentRoute, isRssReadFullscreen) ->
+        MainSystemBarMode.SelfManagedVisibility
+    else -> MainSystemBarMode.AppShell
+}
+
+internal fun isSelfManagedSystemBarVisibility(
+    currentRoute: NavKey?,
+    isRssReadFullscreen: Boolean,
+): Boolean = currentRoute is MainRouteReadManga ||
+    currentRoute is MainRouteVideoPlay ||
+    (currentRoute is MainRouteRssRead && isRssReadFullscreen)
+
+internal enum class PlaybackOverlayRestoreAction {
+    Skip,
+    RestoreCapturedVisibility,
+    SyncCurrentRoute,
+}
+
+internal fun resolvePlaybackOverlayRestoreAction(
+    currentRoute: NavKey?,
+    capturedRoute: NavKey?,
+    isPlaybackOverlayVisible: Boolean,
+    isRssReadFullscreen: Boolean,
+): PlaybackOverlayRestoreAction = when {
+    isPlaybackOverlayVisible -> PlaybackOverlayRestoreAction.Skip
+    currentRoute != null &&
+        currentRoute == capturedRoute &&
+        isSelfManagedSystemBarVisibility(currentRoute, isRssReadFullscreen) ->
+        PlaybackOverlayRestoreAction.RestoreCapturedVisibility
+    else -> PlaybackOverlayRestoreAction.SyncCurrentRoute
 }
 
 data class TextSheetData(

@@ -94,6 +94,8 @@ class BookSourceSafeDeleteUseCaseTest {
             otherSettingsGateway = FakeOtherSettingsGateway(),
             readSettingsGateway = FakeReadSettingsGateway(),
             readRecordRepository = ReadRecordRepository(db.readRecordDao, db, SettingsRepository()),
+            changeSourceSettingsGateway = io.legado.app.data.repository.ChangeSourceSettingsRepository(),
+            sessionMigration = ChangeSourceSessionMigration { _, _ -> },
         )
         impactUseCase = BookSourceDeleteImpactUseCase(
             bookDao = db.bookDao,

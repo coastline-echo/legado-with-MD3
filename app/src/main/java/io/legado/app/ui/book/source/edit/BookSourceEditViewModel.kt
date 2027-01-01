@@ -53,6 +53,7 @@ class BookSourceEditViewModel(
     val effects = _effects.asSharedFlow()
 
     private var renameAction: ((BookSource) -> BookSourceEditEffect)? = null
+    private var savedSourceUrl = ""
     private var originalSource: BookSource? = null
     private var draftJson = JsonObject()
     private var baselineJson = ""
@@ -108,7 +109,7 @@ class BookSourceEditViewModel(
                 _uiState.update {
                     it.copy(activeDialog = BookSourceEditDialog.ConfirmDiscard)
                 }
-            } else _effects.tryEmit(BookSourceEditEffect.Finish(""))
+            } else _effects.tryEmit(BookSourceEditEffect.Finish(savedSourceUrl))
 
             BookSourceEditIntent.ConfirmRename -> {
                 val dialog = _uiState.value.activeDialog as? BookSourceEditDialog.ConfirmRename ?: return
@@ -120,7 +121,7 @@ class BookSourceEditViewModel(
             BookSourceEditIntent.DismissDialog -> _uiState.update {
                 it.copy(activeDialog = null)
             }
-            BookSourceEditIntent.DiscardChanges -> _effects.tryEmit(BookSourceEditEffect.Finish(""))
+            BookSourceEditIntent.DiscardChanges -> _effects.tryEmit(BookSourceEditEffect.Finish(savedSourceUrl))
         }
     }
 
@@ -297,6 +298,7 @@ class BookSourceEditViewModel(
                 sourceSnapshot
             }.onSuccess { savedSource ->
                 withContext(Dispatchers.Main) {
+                    savedSourceUrl = savedSource.bookSourceUrl
                     applySource(savedSource, asOriginal = true)
                     _uiState.update { it.copy(saving = false, dirty = false) }
                 }

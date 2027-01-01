@@ -11,12 +11,15 @@ import io.legado.app.data.repository.SettingsRepository
 import io.legado.app.domain.gateway.ReadingProgressGateway
 import io.legado.app.domain.model.ReadingProgress
 import io.legado.app.domain.usecase.ChangeBookSourceUseCase
+import io.legado.app.domain.usecase.ChangeSourceSearchUseCase
 import io.legado.app.domain.usecase.GetReadingProgressUseCase
 import io.legado.app.domain.usecase.UploadReadingProgressUseCase
 import io.legado.app.help.config.AppConfigStore
 import io.legado.app.model.ReadBook
 import io.legado.app.service.BaseReadAloudService
 import io.legado.app.support.InMemoryAppDatabaseFixture
+import io.legado.app.ui.book.changesource.ChangeSourceSearchSessionManager
+import io.legado.app.ui.book.changesource.ChangeSourceValidSourceCache
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -169,6 +172,8 @@ class ReadBookLoadDelegateProgressUploadTest {
             override val isConfiguredFlow = flowOf(true)
             override suspend fun ensureConfigured() = Unit
             override suspend fun getProgress(name: String, author: String) = error("Unexpected read")
+            override suspend fun pullProgress(name: String, author: String): Result<ReadingProgress?> =
+                error("Unexpected read")
             override suspend fun uploadProgress(progress: ReadingProgress): Long? {
                 requests += progress
                 return upload()
@@ -190,6 +195,11 @@ class ReadBookLoadDelegateProgressUploadTest {
             changeBookSourceUseCase = ChangeBookSourceUseCase(
                 appDb, appDb.bookDao, appDb.bookChapterDao, unused(), readSettings,
                 ReadRecordRepository(appDb.readRecordDao, appDb, settings),
+                unused(), unused(),
+            ),
+            changeSourceSessions = ChangeSourceSearchSessionManager(
+                ChangeSourceSearchUseCase(unused(), unused(), unused()),
+                unused(), unused(), ChangeSourceValidSourceCache(RuntimeEnvironment.getApplication()),
             ),
             getReadingProgressUseCase = GetReadingProgressUseCase(gateway),
             uploadReadingProgressUseCase = UploadReadingProgressUseCase(gateway),

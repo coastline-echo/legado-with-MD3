@@ -11,14 +11,10 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.movableContentOf
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.node.DelegatableNode
@@ -100,19 +96,7 @@ private fun AppThemeActual(
     val paletteStyleValue = themeSettings.paletteStyle
     val materialVersion = themeSettings.materialVersion
     val customContrast = themeSettings.customContrast
-    val targetComposeEngine = ThemeResolver.resolveComposeEngine(appShellSettings.composeEngine)
-    var renderedEngine by remember { mutableStateOf(targetComposeEngine) }
-    val isLeavingMiuix = renderedEngine == ComposeEngine.Miuix && targetComposeEngine != ComposeEngine.Miuix
-    if (!isLeavingMiuix && renderedEngine != targetComposeEngine) {
-        renderedEngine = targetComposeEngine
-    }
-    LaunchedEffect(targetComposeEngine) {
-        if (renderedEngine == ComposeEngine.Miuix && targetComposeEngine != ComposeEngine.Miuix) {
-            withFrameNanos { }
-            renderedEngine = targetComposeEngine
-        }
-    }
-    val composeEngine = renderedEngine
+    val composeEngine = ThemeResolver.resolveComposeEngine(appShellSettings.composeEngine)
     // Oxygen 关闭「自定义主题色」时始终使用默认系列；COUI 保留 Dynamic 档内置预设。
     // 开启后首项
     // （AppThemeMode.Dynamic）恢复真正的系统动态取色，其余档位仍按 appTheme 正常解析。
@@ -223,7 +207,6 @@ private fun AppThemeActual(
     CompositionLocalProvider(
         LocalLegadoThemeColors provides themeColors,
         LocalDensity provides appDensity,
-        LocalSuppressMiuixBackdrop provides isLeavingMiuix,
     ) {
         when (themeColors.composeEngine) {
             ComposeEngine.Miuix -> {
